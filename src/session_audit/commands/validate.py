@@ -263,6 +263,14 @@ def _read_facts(ctx: Context) -> Facts:
     return read_store(ctx, work)
 
 
+def _unreadable(ctx: Context, report: Report, exc: CliError) -> None:
+    """The ``store`` check failed. The reason stays ``store_unreadable``; a read that a writer
+    disturbed (retryable) says so on stderr, because the store itself may be fine."""
+    report.add("store", "store_unreadable")
+    if exc.details.get("retryable") is True:
+        ctx.note("session-audit: the store changed while it was read; run validate again")
+
+
 def _store(ctx: Context, report: Report) -> Facts | None:
     """The ``store`` check; the facts when the store can be read (None: not readable, or a newer
     one that is never read)."""
@@ -272,8 +280,8 @@ def _store(ctx: Context, report: Report) -> Facts | None:
         return None
     try:
         status: StoreStatus = inspect_store(ctx.gateway, ctx.state_path())
-    except CliError:
-        report.add("store", "store_unreadable")
+    except CliError as exc:
+        _unreadable(ctx, report, exc)
         return None
     if status.state == "newer":
         report.add("store", "store_newer")
@@ -285,7 +293,10 @@ def _store(ctx: Context, report: Report) -> Facts | None:
         return Facts()
     try:
         facts = _read_facts(ctx)
-    except (CliError, OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
+    except CliError as exc:
+        _unreadable(ctx, report, exc)
+        return None
+    except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
         # A lease whose liveness cannot be read (or whose stored values are not a lease at
         # all) is an error, never a dead holder.
         report.add("store", "store_unreadable")

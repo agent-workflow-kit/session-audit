@@ -915,7 +915,7 @@ def test_an_empty_state_db_is_a_store_error_for_both_commands(
         assert json.loads(result.out)["error"]["details"]["reason"] == "store_unwritable"
 
 
-def test_a_torn_read_is_retried_once(
+def test_a_torn_read_is_retried_until_it_settles(
     gw: TickGateway,
     corpus: Corpus,
     capsys: pytest.CaptureFixture[str],

@@ -22,10 +22,12 @@ What opening guarantees (interface.md, Files and Upgrades; design.md, Store):
 * ``inspect_store`` is the read-only view for ``validate``: it creates nothing, applies nothing
   and reports ``missing``, ``ok``, ``pending`` or ``newer``.
 * Every read-only open (``inspect_store``, ``open_read_only``, ``read_consistent``) follows one
-  rule, ``_open_view``: ``mode=ro`` when a ``-wal`` file exists (SQLite reads through the log, so
-  it sees the committed state and is consistent whatever a writer does, and creates nothing), and
-  ``mode=ro&immutable=1`` when none exists (so a read creates no ``-wal`` or ``-shm``), guarded:
-  the files are compared after the read and a change makes the read start again.
+  rule, ``_open_view``: ``mode=ro`` when a log is in use (SQLite reads through the log, so it sees
+  the committed state and is consistent whatever a writer does) and ``mode=ro&immutable=1`` when
+  none is (so a read creates no ``-wal`` or ``-shm``), guarded: the files are compared after the
+  read and a change makes the read start again. A read never writes ``state.db`` or the ``-wal``,
+  never checkpoints, migrates or creates a file; SQLite may rebuild the wal-index inside an
+  existing ``-shm``.
 
 Every failure that is about the store being unusable (permissions, ownership, corruption, a lock
 held too long, a full or read-only disk) is a ``CliError`` ``failed`` with reason
@@ -56,8 +58,12 @@ FILE_MODE = 0o600
 BUSY_TIMEOUT_MS = 30_000
 LEDGER = "schema_migrations"
 _SIDE_FILES = ("-wal", "-shm", "-journal")
-_RETRY_SECONDS = 0.02
+RETRY_SECONDS = 0.02
 READ_ATTEMPTS = 3
+# An immutable view trusts a stamp only when ``state.db`` was last changed more than this long ago,
+# so a later write gets a different timestamp even on a file system with a coarse clock tick.
+STAMP_MARGIN_SECONDS = 0.05
+_STAMP_LOOKS = 4
 _LOG_LOOKS = 5
 _LOG_LOOK_SECONDS = 0.05
 
@@ -65,6 +71,8 @@ __all__ = [
     "BUSY_TIMEOUT_MS",
     "DB_NAME",
     "READ_ATTEMPTS",
+    "RETRY_SECONDS",
+    "STAMP_MARGIN_SECONDS",
     "ReadConnection",
     "StaleRead",
     "Store",
@@ -194,7 +202,7 @@ def _retry_busy[T](gateway: Gateway, budget_ms: int, action: Callable[[int], T])
         except sqlite3.Error as exc:
             if not _is_busy(exc) or gateway.monotonic() >= deadline:
                 raise
-        gateway.sleep(_RETRY_SECONDS)
+        gateway.sleep(RETRY_SECONDS)
 
 
 # --- the directory and the files ------------------------------------------------------------
@@ -545,7 +553,7 @@ def check_read(conn: sqlite3.Connection | None) -> None:
 
 def _file_stamp(gateway: Gateway, db_path: str) -> tuple[object, ...]:
     """What a writer cannot change without it showing: the identity, size and times of
-    ``state.db``, and whether a ``-wal`` or ``-shm`` file exists."""
+    ``state.db``, whether the ``-wal`` exists and holds data, and whether the ``-shm`` exists."""
     parts: list[object] = []
     for suffix in ("", "-wal", "-shm"):
         try:
@@ -553,27 +561,44 @@ def _file_stamp(gateway: Gateway, db_path: str) -> tuple[object, ...]:
         except FileNotFoundError:
             parts.append(None)
             continue
-        if suffix:
-            parts.append(True)
-        else:
+        if suffix == "":
             parts.append((info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        elif suffix == "-wal":
+            parts.append(info.st_size > 0)
+        else:
+            parts.append(True)
     return tuple(parts)
 
 
-def _log_in_use(gateway: Gateway, db_path: str) -> bool:
-    """A ``-wal`` file that holds data, or that a writer holds open (its ``-shm`` exists). An empty
-    ``-wal`` with no ``-shm`` is what an earlier read-only open left behind: no log to read."""
-    try:
-        size = gateway.lstat(db_path + "-wal").st_size
-    except FileNotFoundError:
+def _log_in_use(stamp: tuple[object, ...]) -> bool:
+    """A ``-wal`` file that holds data, or an empty one a writer holds open (its ``-shm`` exists).
+    An empty ``-wal`` with no ``-shm`` is what an earlier read-only open left behind: no log."""
+    wal, shm = stamp[1], stamp[2]
+    return wal is True or (wal is False and shm is True)
+
+
+def _is_recent(gateway: Gateway, stamp: tuple[object, ...]) -> bool:
+    """True when ``state.db`` changed less than ``STAMP_MARGIN_SECONDS`` before now."""
+    main = stamp[0]
+    if not isinstance(main, tuple):
         return False
-    if size > 0:
-        return True
-    try:
-        gateway.lstat(db_path + "-shm")
-    except FileNotFoundError:
-        return False
-    return True
+    changed_ns = max(main[2], main[3])
+    now_ns = int(gateway.now().timestamp() * 1_000_000_000)
+    return 0 <= now_ns - changed_ns < int(STAMP_MARGIN_SECONDS * 1_000_000_000)
+
+
+def _settled_stamp(gateway: Gateway, db_path: str) -> tuple[object, ...]:
+    """One stamp of the files, the one both the choice of view and the guard use. A view that will
+    be immutable waits until ``state.db`` is older than the margin (the racy-stamp rule of git's
+    index), so any later write shows in the stamp whatever the file system's clock tick; the wait
+    is bounded and looks again, because a writer that appears meanwhile changes the choice."""
+    stamp = _file_stamp(gateway, db_path)
+    for _ in range(_STAMP_LOOKS):
+        if _log_in_use(stamp) or not _is_recent(gateway, stamp):
+            break
+        gateway.sleep(STAMP_MARGIN_SECONDS)
+        stamp = _file_stamp(gateway, db_path)
+    return stamp
 
 
 def _open_view(gateway: Gateway, db_path: str, timeout: float) -> ReadConnection:
@@ -582,19 +607,22 @@ def _open_view(gateway: Gateway, db_path: str, timeout: float) -> ReadConnection
     With a log (``_log_in_use``): ``mode=ro``. SQLite then reads through the log under the
     shared-memory index, so it sees every committed transaction and is consistent whatever a
     writer does; the ``-shm`` file exists (``open_read_only`` refuses a log without one), so
-    nothing is created.
+    nothing is created. If the writer closes between the stamp and the open, SQLite recreates an
+    empty ``-wal`` and ``-shm`` (inherent to a plain read-only open); the next read counts them as
+    no log and ``ingest`` removes them.
 
     Without one: ``mode=ro&immutable=1``. A plain read-only open of a WAL database creates and
     leaves behind an empty ``-wal`` and ``-shm`` (a read-only connection cannot delete them), and a
     read must leave none that was not there. An immutable open takes no lock, so the view carries a
-    ``guard``: the caller checks it after reading, and a change since the open is ``StaleRead``."""
-    return _connect_view(gateway, db_path, timeout, immutable=not _log_in_use(gateway, db_path))
+    ``guard``: the caller checks it after reading, and a change since the stamp is ``StaleRead``."""
+    return _connect_view(gateway, db_path, timeout, _settled_stamp(gateway, db_path))
 
 
 def _connect_view(
-    gateway: Gateway, db_path: str, timeout: float, *, immutable: bool
+    gateway: Gateway, db_path: str, timeout: float, stamp: tuple[object, ...]
 ) -> ReadConnection:
-    before = _file_stamp(gateway, db_path) if immutable else None
+    """Open the view that ``stamp`` calls for; an immutable one is guarded against that stamp."""
+    immutable = not _log_in_use(stamp)
     options = "mode=ro&immutable=1" if immutable else "mode=ro"
     conn = sqlite3.connect(
         f"file:{quote(db_path)}?{options}",
@@ -604,7 +632,7 @@ def _connect_view(
         factory=ReadConnection,
     )
     if immutable:
-        conn.guard = lambda: _file_stamp(gateway, db_path) == before
+        conn.guard = lambda: _file_stamp(gateway, db_path) == stamp
     return conn
 
 
@@ -612,9 +640,10 @@ def _read_ledger_read_only(gateway: Gateway, db_path: str) -> set[int] | None:
     """Read the ledger read-only, again when the view may have been torn by a writer."""
     for attempt in range(1, READ_ATTEMPTS + 1):
         conn = None
-        immutable = not _log_in_use(gateway, db_path)
+        stamp = _settled_stamp(gateway, db_path)
+        immutable = not _log_in_use(stamp)
         try:
-            conn = _connect_view(gateway, db_path, 1.0, immutable=immutable)
+            conn = _connect_view(gateway, db_path, 1.0, stamp)
             applied = _read_ledger(conn)
             conn.check()
             return applied
@@ -631,7 +660,7 @@ def _read_ledger_read_only(gateway: Gateway, db_path: str) -> set[int] | None:
         finally:
             if conn is not None:
                 conn.close()
-        gateway.sleep(_RETRY_SECONDS)
+        gateway.sleep(RETRY_SECONDS)
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -668,12 +697,14 @@ def inspect_store(
 
 
 def wal_without_shm(gateway: Gateway, directory: str) -> bool:
-    """A non-empty ``state.db-wal`` with no ``state.db-shm``: a log no writer holds (a writer that
-    stopped without closing, or one that is closing right now). Opening it, even read-only, would
-    create a persistent ``-shm``."""
+    """A non-empty, regular ``state.db-wal`` with no ``state.db-shm``: a log no writer holds right
+    now (one that is closing, or whose ``-shm`` was removed). Opening it, even read-only, would
+    create a persistent ``-shm``. Anything else about the ``-wal`` (a symlink, a device) is not
+    this case: ``inspect_store`` refuses it for good."""
     db = os.path.join(directory, DB_NAME)
     try:
-        if gateway.lstat(db + "-wal").st_size <= 0:
+        info = gateway.lstat(db + "-wal")
+        if not statmod.S_ISREG(info.st_mode) or info.st_size <= 0:
             return False
     except OSError:
         return False
@@ -690,21 +721,23 @@ def open_read_only(
     gateway: Gateway, directory: str, *, migrations: Sequence[Migration] = MIGRATIONS
 ) -> ReadConnection | None:
     """A read-only connection to ``state.db`` for a command that must write nothing, or None when
-    there is no store yet. Nothing is created, applied, recovered or checkpointed (a pending
-    migration is left pending: the tables a read needs exist since migration 800); a store written
-    by a newer version is refused as ``store_newer`` like any other open. The connection is a
-    ``ReadConnection``: use it through ``read_consistent`` (or call ``check`` after reading), which
-    is what makes the data safe against a writer that starts meanwhile.
+    there is no store yet. Nothing is created, applied or checkpointed, and ``state.db`` and the
+    ``-wal`` are never written (SQLite may rebuild the wal-index inside an existing ``-shm``). A
+    pending migration is left pending: the tables a read needs exist since migration 800. A store
+    written by a newer version is refused as ``store_newer`` like any other open. The connection is
+    a ``ReadConnection``: use it through ``read_consistent`` (or call ``check`` after reading),
+    which is what makes the data safe against a writer that starts meanwhile.
 
     A log with no shared-memory file is refused (retryable) after a short wait: reading it would
-    create the ``-shm``, and ``ingest`` recovers it."""
+    create the ``-shm``. That is mostly transient (a writer that is closing); ``ingest`` recovers
+    it when it is not."""
     for look in range(_LOG_LOOKS):
         if not wal_without_shm(gateway, directory):
             break
         if look == _LOG_LOOKS - 1:
             raise unwritable(
-                "state.db-wal has no state.db-shm (a writer stopped without closing); "
-                "run ingest to recover it, then try again",
+                "state.db-wal has no state.db-shm (a writer is closing, or the -shm was removed); "
+                "try again, or run ingest to recover it",
                 retryable=True,
             )
         gateway.sleep(_LOG_LOOK_SECONDS)  # a writer that is closing deletes the -shm first
@@ -716,7 +749,11 @@ def open_read_only(
     db_path = f"{directory}/{DB_NAME}"
     try:
         conn = _open_view(gateway, db_path, 5.0)
-        conn.execute("PRAGMA query_only=ON")
+        try:
+            conn.execute("PRAGMA query_only=ON")
+        except BaseException:
+            conn.close()
+            raise
         return conn
     except (OSError, sqlite3.Error) as exc:
         raise storage_error(exc) from None
@@ -755,7 +792,7 @@ def read_consistent[T](
         finally:
             if conn is not None:
                 conn.close()
-        gateway.sleep(_RETRY_SECONDS)
+        gateway.sleep(RETRY_SECONDS)
     raise AssertionError("unreachable")  # pragma: no cover
 
 

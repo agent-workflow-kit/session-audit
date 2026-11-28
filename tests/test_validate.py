@@ -19,6 +19,7 @@ from session_audit.commands.validate import env_file_of
 from session_audit.config import ScheduleRetro, ScheduleScope
 from session_audit.gateway import CallResult, CallStatus
 from session_audit.grammar import IngestEvery
+from session_audit.store import stale_read
 
 from .fake_claude_session import FakeClaudeSession, error_doc, kinds_doc, step, version_step
 from .golden import assert_golden
@@ -266,6 +267,34 @@ def test_a_store_with_a_live_wal_is_left_byte_identical(
         # an existing -shm is shared memory readers touch (inherent): only its content may move
     finally:
         close()
+
+
+def test_a_store_read_a_writer_disturbed_says_to_run_validate_again(
+    capsys: pytest.CaptureFixture[str],
+    gw: ValidateGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_store(home)
+
+    def disturbed(*args: object, **kwargs: object) -> object:
+        raise stale_read()
+
+    monkeypatch.setattr(validate_module, "inspect_store", disturbed)
+    run = validate(capsys, gw)
+    assert run.code == 12, run.out + run.err
+    assert reasons(run.doc) == {"store": "store_unreadable"}  # the closed reason does not change
+    assert "changed while it was read" in run.err and "validate again" in run.err
+
+
+def test_a_corrupt_store_does_not_say_to_run_validate_again(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    make_store(home)
+    (state_dir_of(home) / "state.db").write_bytes(b"not a database" * 100)
+    run = validate(capsys, gw)
+    assert reasons(run.doc) == {"store": "store_unreadable"}
+    assert "validate again" not in run.err
 
 
 def test_a_wal_without_a_shm_fails_store_unreadable_and_creates_nothing(

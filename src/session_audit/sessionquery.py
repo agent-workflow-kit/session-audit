@@ -38,6 +38,7 @@ from .grammar import (
 )
 from .store import (
     READ_ATTEMPTS,
+    RETRY_SECONDS,
     StaleRead,
     check_read,
     disturbed,
@@ -551,14 +552,14 @@ def read_stream[T](
                     check_read(conn)
                     produced = True
                     yield item
-                if not produced:
-                    check_read(conn)  # an empty result can be torn too
+                check_read(conn)  # the rows fetched after the last item (or none) can be torn too
                 return
         except (StaleRead, sqlite3.DatabaseError) as exc:
             if attempt == READ_ATTEMPTS or produced:
                 if isinstance(exc, StaleRead) or disturbed(view):
                     raise stale_read() from None
                 raise storage_error(exc) from None
+            ctx.gateway.sleep(RETRY_SECONDS)  # nothing was produced: wait, then start again
         except sqlite3.Error as exc:
             raise storage_error(exc) from None
 

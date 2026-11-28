@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from session_audit import retroscope
+from session_audit import store as store_module
 from session_audit.command import Context
 from session_audit.errors import CliError
+from session_audit.gateway import SystemGateway
 from session_audit.sessionquery import read_stream
 from session_audit.store import (
     READ_ATTEMPTS,
+    RETRY_SECONDS,
+    STAMP_MARGIN_SECONDS,
     StaleRead,
     inspect_store,
     open_read_only,
@@ -21,6 +28,37 @@ from session_audit.store import (
 )
 
 from .storehelp import V1, V2, ClockedGateway, state_path
+
+
+class StampGateway(ClockedGateway):
+    """A gateway whose clock is set by the test and moves only when something sleeps; every sleep
+    is recorded."""
+
+    def __init__(self, at: datetime) -> None:
+        super().__init__()
+        self.at = at
+        self.sleeps: list[float] = []
+
+    def now(self) -> datetime:
+        return self.at
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.at += timedelta(seconds=seconds)
+
+
+class SleepGateway(ClockedGateway):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+
+def last_change(directory: str) -> datetime:
+    info = os.stat(f"{directory}/state.db")
+    return datetime.fromtimestamp(max(info.st_mtime_ns, info.st_ctime_ns) / 1e9, UTC)
 
 
 def listing(directory: str) -> list[str]:
@@ -112,7 +150,7 @@ def test_a_read_that_a_writer_disturbed_starts_again_and_returns_the_new_state(
             set_marker(directory, 2)  # a whole ingest runs in the middle of the first read
         return value
 
-    assert read_consistent(ClockedGateway(), directory, work) == 2
+    assert read_consistent(SystemGateway(), directory, work) == 2
     assert calls == [1, 2]
     assert listing(directory) == ["state.db"]
 
@@ -128,10 +166,58 @@ def test_a_read_that_never_settles_is_the_retryable_store_error(tmp_path: Path) 
         return len(calls)
 
     with pytest.raises(CliError) as caught:
-        read_consistent(ClockedGateway(), directory, work)
+        read_consistent(SystemGateway(), directory, work)
     assert caught.value.exit_code == 12
     assert caught.value.details == {"reason": "store_unwritable", "retryable": True}
     assert len(calls) == READ_ATTEMPTS
+
+
+def test_a_database_written_just_now_makes_the_open_wait_out_the_margin(tmp_path: Path) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    gateway = StampGateway(last_change(directory) + timedelta(milliseconds=10))
+    assert read_consistent(gateway, directory, marker) == 1
+    assert gateway.sleeps  # it did not trust the stamp inside one timestamp tick
+    assert sum(gateway.sleeps) >= STAMP_MARGIN_SECONDS - 0.01
+
+
+def test_an_old_database_is_trusted_at_once(tmp_path: Path) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    gateway = StampGateway(last_change(directory) + timedelta(seconds=5))
+    assert read_consistent(gateway, directory, marker) == 1
+    assert gateway.sleeps == []
+
+
+class WriterAppearsGateway(ClockedGateway):
+    """Starts a writer (which commits a marker and stays open) when the ``-shm`` file is looked at
+    for the first time: after the decision about the log would have been taken."""
+
+    def __init__(self, directory: str) -> None:
+        super().__init__()
+        self.directory = directory
+        self.writer: object | None = None
+
+    def lstat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result:
+        if str(path).endswith("state.db-shm") and self.writer is None:
+            store = open_store(ClockedGateway(), self.directory)
+            with store.transaction() as conn:
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('marker', 9)")
+            self.writer = store
+        return super().lstat(path)
+
+
+def test_a_writer_that_starts_while_the_files_are_looked_at_is_never_read_around(
+    tmp_path: Path,
+) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    gateway = WriterAppearsGateway(directory)
+    try:
+        assert read_consistent(gateway, directory, marker) == 9  # through the log, not the file
+    finally:
+        if gateway.writer is not None:
+            gateway.writer.close()  # type: ignore[attr-defined]
 
 
 def test_a_log_with_no_shm_is_refused_and_no_shm_is_created(tmp_path: Path) -> None:
@@ -146,6 +232,52 @@ def test_a_log_with_no_shm_is_refused_and_no_shm_is_created(tmp_path: Path) -> N
     assert caught.value.exit_code == 12 and caught.value.details["retryable"] is True
     assert listing(directory) == before  # no -shm created, nothing recovered
     assert wal.read_bytes() == b"\x00" * 64
+    hint = caught.value.hint or ""
+    assert "writer is closing" in hint and "run ingest" in hint
+    assert "crashed" not in hint and "stopped" not in hint
+
+
+def test_a_symlinked_log_with_no_shm_is_refused_for_good_without_waiting(tmp_path: Path) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    target = tmp_path / "elsewhere"
+    target.write_bytes(b"\x00" * 64)
+    os.symlink(target, f"{directory}/state.db-wal")
+    gateway = SleepGateway()
+    with pytest.raises(CliError) as caught:
+        read_consistent(gateway, directory, marker)
+    assert caught.value.exit_code == 12
+    assert caught.value.details == {"reason": "store_unwritable", "retryable": False}
+    assert gateway.sleeps == []
+
+
+def test_a_failing_pragma_closes_the_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    opened: list[sqlite3.Connection] = []
+    real = store_module._connect_view
+
+    def spy(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = real(*args, **kwargs)  # type: ignore[arg-type]
+        opened.append(conn)
+        original = conn.execute
+
+        def execute(sql: str, *a: Any) -> sqlite3.Cursor:
+            if sql.startswith("PRAGMA query_only"):
+                raise sqlite3.OperationalError("injected")
+            return original(sql, *a)
+
+        conn.execute = execute  # type: ignore[method-assign,assignment]
+        return conn
+
+    monkeypatch.setattr(store_module, "_connect_view", spy)
+    with pytest.raises(CliError):
+        open_read_only(ClockedGateway(), directory)
+    assert opened
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")  # closed
 
 
 def test_an_empty_log_with_no_shm_is_no_log_and_a_read_creates_no_shm(tmp_path: Path) -> None:
@@ -191,10 +323,30 @@ def test_a_stream_that_is_disturbed_after_an_item_ends_with_the_retryable_error(
     assert caught.value.exit_code == 12 and caught.value.details["retryable"] is True
 
 
-def test_a_stream_disturbed_before_its_first_item_starts_again(tmp_path: Path) -> None:
+def test_a_stream_disturbed_after_its_last_item_ends_with_the_retryable_error(
+    tmp_path: Path,
+) -> None:
     directory = state_path(tmp_path)
     set_marker(directory, 1)
     ctx = Context(ClockedGateway(), out=None, state_directory=directory)  # type: ignore[arg-type]
+
+    def work(conn: sqlite3.Connection | None) -> object:
+        yield 0
+        set_marker(directory, 2)  # a writer changes the store after the last row was produced
+
+    items: list[int] = []
+    with pytest.raises(CliError) as caught:
+        for item in read_stream(ctx, work):  # type: ignore[arg-type]
+            items.append(item)  # type: ignore[arg-type]
+    assert items == [0]
+    assert caught.value.exit_code == 12 and caught.value.details["retryable"] is True
+
+
+def test_a_stream_disturbed_before_its_first_item_waits_and_starts_again(tmp_path: Path) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    gateway = SleepGateway()
+    ctx = Context(gateway, out=None, state_directory=directory)  # type: ignore[arg-type]
     runs: list[int] = []
 
     def work(conn: sqlite3.Connection | None) -> object:
@@ -205,3 +357,28 @@ def test_a_stream_disturbed_before_its_first_item_starts_again(tmp_path: Path) -
 
     assert list(read_stream(ctx, work)) == [2]  # type: ignore[arg-type]
     assert len(runs) == 2
+    assert RETRY_SECONDS in gateway.sleeps
+
+
+def test_a_lookup_that_is_read_again_does_not_repeat_its_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    ctx = Context(ClockedGateway(), out=None, state_directory=directory)  # type: ignore[arg-type]
+    full = "a" * retroscope.FULL_ID_LENGTH
+    other = "b" * retroscope.FULL_ID_LENGTH
+    calls: list[str] = []
+
+    def resolve(conn: object, prefix: str) -> str:
+        calls.append(prefix)
+        if len(calls) == 2:
+            raise StaleRead  # the first read breaks halfway
+        if prefix == other:
+            raise retroscope.PrefixNotFoundError("not found", "SESSION")
+        return prefix
+
+    monkeypatch.setattr(retroscope, "resolve_session", resolve)
+    found, unknown = retroscope._lookup(ctx, [full, other])
+    assert found == [full]
+    assert unknown == [other]
