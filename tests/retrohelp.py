@@ -24,6 +24,7 @@ from session_audit.retroview import (
     encode_session_map,
     scope_text,
 )
+from session_audit.store import STAMP_MARGIN_SECONDS
 
 from .digesthelp import OLD, make_ctx, prompt, say, write
 from .fake_claude_session import FakeClaudeSession
@@ -68,7 +69,10 @@ class RetroGateway(TickGateway):
         if threading.current_thread() is not threading.main_thread():
             time.sleep(0.001)  # a lease renewal thread: neither recorded nor moving the clock
             return
-        self.sleeps.append(seconds)
+        if seconds != STAMP_MARGIN_SECONDS:
+            # The store's racy-stamp wait (a real ctime against this fake clock looks "recent") is
+            # not the retro's own waiting: not recorded.
+            self.sleeps.append(seconds)
         self.clock.advance(seconds)
 
 

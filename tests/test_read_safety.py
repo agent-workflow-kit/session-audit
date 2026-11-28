@@ -56,9 +56,21 @@ class SleepGateway(ClockedGateway):
         self.sleeps.append(seconds)
 
 
+class RealSleepGateway(SystemGateway):
+    """The real clock and real sleeps (the racy-stamp wait needs both); records the sleeps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        super().sleep(seconds)
+
+
 def last_change(directory: str) -> datetime:
     info = os.stat(f"{directory}/state.db")
-    return datetime.fromtimestamp(max(info.st_mtime_ns, info.st_ctime_ns) / 1e9, UTC)
+    return datetime.fromtimestamp(info.st_ctime_ns / 1e9, UTC)
 
 
 def listing(directory: str) -> list[str]:
@@ -189,6 +201,28 @@ def test_an_old_database_is_trusted_at_once(tmp_path: Path) -> None:
     assert gateway.sleeps == []
 
 
+def test_a_future_ctime_waits_only_a_bounded_number_of_looks(tmp_path: Path) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    gateway = StampGateway(last_change(directory) - timedelta(seconds=30))  # clock stepped back
+    assert read_consistent(gateway, directory, marker) == 1
+    # at most four looks per settled stamp (the open takes two), not a wait for the clock
+    assert 0 < len(gateway.sleeps) <= 8
+
+
+def test_a_recent_mtime_with_an_old_ctime_does_not_make_the_open_wait(tmp_path: Path) -> None:
+    directory = state_path(tmp_path)
+    set_marker(directory, 1)
+    path = f"{directory}/state.db"
+    old = os.stat(path).st_ctime_ns
+    now = datetime.fromtimestamp(old / 1e9, UTC) + timedelta(seconds=5)
+    gateway = StampGateway(now)
+    mtime_ns = int(now.timestamp() * 1e9) - 1_000_000  # 1 ms before "now"
+    os.utime(path, ns=(mtime_ns, mtime_ns))  # a program can set the mtime, not the ctime
+    assert read_consistent(gateway, directory, marker) == 1
+    assert gateway.sleeps == []
+
+
 class WriterAppearsGateway(ClockedGateway):
     """Starts a writer (which commits a marker and stays open) when the ``-shm`` file is looked at
     for the first time: after the decision about the log would have been taken."""
@@ -207,14 +241,18 @@ class WriterAppearsGateway(ClockedGateway):
         return super().lstat(path)
 
 
-def test_a_writer_that_starts_while_the_files_are_looked_at_is_never_read_around(
+def test_a_writer_that_appears_between_the_log_lstats_is_caught_by_the_guard_and_retried(
     tmp_path: Path,
 ) -> None:
+    # The three lstats of a stamp are not atomic. The writer starts after the -wal lstat saw no
+    # log, so the first view is immutable (the log decision was taken without it); the guard sees
+    # the changed files and the read starts again. What is proved: the result is the new state,
+    # reached through a retry, not that the log decision itself was right.
     directory = state_path(tmp_path)
     set_marker(directory, 1)
     gateway = WriterAppearsGateway(directory)
     try:
-        assert read_consistent(gateway, directory, marker) == 9  # through the log, not the file
+        assert read_consistent(gateway, directory, marker) == 9  # the new state, via a retry
     finally:
         if gateway.writer is not None:
             gateway.writer.close()  # type: ignore[attr-defined]
@@ -306,7 +344,7 @@ def test_a_stream_that_is_disturbed_after_an_item_ends_with_the_retryable_error(
 ) -> None:
     directory = state_path(tmp_path)
     set_marker(directory, 1)
-    ctx = Context(ClockedGateway(), out=None, state_directory=directory)  # type: ignore[arg-type]
+    ctx = Context(SystemGateway(), out=None, state_directory=directory)  # type: ignore[arg-type]
 
     def work(conn: sqlite3.Connection | None) -> object:
         assert conn is not None
@@ -328,7 +366,7 @@ def test_a_stream_disturbed_after_its_last_item_ends_with_the_retryable_error(
 ) -> None:
     directory = state_path(tmp_path)
     set_marker(directory, 1)
-    ctx = Context(ClockedGateway(), out=None, state_directory=directory)  # type: ignore[arg-type]
+    ctx = Context(SystemGateway(), out=None, state_directory=directory)  # type: ignore[arg-type]
 
     def work(conn: sqlite3.Connection | None) -> object:
         yield 0
@@ -345,7 +383,7 @@ def test_a_stream_disturbed_after_its_last_item_ends_with_the_retryable_error(
 def test_a_stream_disturbed_before_its_first_item_waits_and_starts_again(tmp_path: Path) -> None:
     directory = state_path(tmp_path)
     set_marker(directory, 1)
-    gateway = SleepGateway()
+    gateway = RealSleepGateway()
     ctx = Context(gateway, out=None, state_directory=directory)  # type: ignore[arg-type]
     runs: list[int] = []
 

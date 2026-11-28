@@ -553,7 +553,11 @@ def check_read(conn: sqlite3.Connection | None) -> None:
 
 def _file_stamp(gateway: Gateway, db_path: str) -> tuple[object, ...]:
     """What a writer cannot change without it showing: the identity, size and times of
-    ``state.db``, whether the ``-wal`` exists and holds data, and whether the ``-shm`` exists."""
+    ``state.db``, whether the ``-wal`` exists and holds data, and whether the ``-shm`` exists.
+
+    The three ``lstat`` calls are not atomic: a writer that appears between them can be missed by
+    this stamp alone. The guard (the same stamp compared after the read) covers that case: the
+    stamp then differs and the read starts again."""
     parts: list[object] = []
     for suffix in ("", "-wal", "-shm"):
         try:
@@ -578,13 +582,14 @@ def _log_in_use(stamp: tuple[object, ...]) -> bool:
 
 
 def _is_recent(gateway: Gateway, stamp: tuple[object, ...]) -> bool:
-    """True when ``state.db`` changed less than ``STAMP_MARGIN_SECONDS`` before now."""
+    """True when ``state.db``'s ctime is less than ``STAMP_MARGIN_SECONDS`` before now. Only the
+    ctime counts: a program cannot set it, while it can set the mtime to any value. A ctime in the
+    future (the clock was stepped back) is recent too; the wait stays bounded by the caller."""
     main = stamp[0]
     if not isinstance(main, tuple):
         return False
-    changed_ns = max(main[2], main[3])
     now_ns = int(gateway.now().timestamp() * 1_000_000_000)
-    return 0 <= now_ns - changed_ns < int(STAMP_MARGIN_SECONDS * 1_000_000_000)
+    return now_ns - main[3] < int(STAMP_MARGIN_SECONDS * 1_000_000_000)
 
 
 def _settled_stamp(gateway: Gateway, db_path: str) -> tuple[object, ...]:

@@ -19,10 +19,11 @@ from pathlib import Path
 
 from session_audit.command import Context
 from session_audit.errors import CliError
+from session_audit.gateway import SystemGateway
 from session_audit.sessionquery import read_store, read_stream
 from session_audit.store import open_store
 
-from .storehelp import ClockedGateway, state_path
+from .storehelp import state_path
 
 KEYS = tuple(f"torn{n}" for n in range(6))
 PAD = "x" * 3900  # one row per 4 KiB page
@@ -58,7 +59,7 @@ WRITER = textwrap.dedent(
 
 
 def seed(directory: str) -> None:
-    store = open_store(ClockedGateway(), directory)
+    store = open_store(SystemGateway(), directory)
     with store.transaction() as conn:
         for key in KEYS:
             conn.execute(
@@ -136,7 +137,7 @@ def hammer(
 
 
 def ctx_of(tmp_path: Path) -> Context:
-    return Context(ClockedGateway(), out=None, state_directory=state_path(tmp_path))  # type: ignore[arg-type]
+    return Context(SystemGateway(), out=None, state_directory=state_path(tmp_path))  # type: ignore[arg-type]
 
 
 def test_read_store_is_never_torn_while_a_writer_opens_writes_and_closes(tmp_path: Path) -> None:
