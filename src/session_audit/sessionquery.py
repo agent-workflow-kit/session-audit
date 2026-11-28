@@ -36,7 +36,16 @@ from .grammar import (
     parse_label,
     parse_when,
 )
-from .store import open_read_only, storage_error
+from .store import (
+    READ_ATTEMPTS,
+    StaleRead,
+    check_read,
+    disturbed,
+    open_read_only,
+    read_consistent,
+    stale_read,
+    storage_error,
+)
 from .textsafe import show
 
 SELF_IMPROVE_LABEL = "owner=self-improve"
@@ -68,7 +77,9 @@ def put(ctx: Context, text: str) -> None:
 def open_reader(ctx: Context) -> Iterator[sqlite3.Connection | None]:
     """A read-only connection inside one read transaction (the command sees one consistent
     state while an ``ingest`` writes), or None when there is no store yet. A store written by a
-    newer version raises ``store_newer`` (exit 20)."""
+    newer version raises ``store_newer`` (exit 20). The caller must call ``check_read`` on the
+    connection after reading and before it uses what it read (``read_store`` and ``read_stream``
+    do): a view opened ``immutable`` is only as good as that check."""
     if ctx.memory is not None:  # a dry run reads its private copy (see ``Context.memory``)
         yield ctx.memory.conn
         return
@@ -86,21 +97,17 @@ def open_reader(ctx: Context) -> Iterator[sqlite3.Connection | None]:
 
 def read_store[T](ctx: Context, work: Callable[[sqlite3.Connection | None], T]) -> T:
     """Run the read phase of a command in one read transaction (``work`` gets the connection, or
-    None without a store) and return its result. A read-only view opened ``immutable`` can meet a
-    writer that started after the ``-wal`` check and read a torn page (``sqlite3.DatabaseError``):
-    the view is then reopened, checking for ``-wal`` again, and the work retried once. A second
-    failure, or any other ``sqlite3.Error`` (an empty or unmigrated ``state.db``), is the store
-    error (exit 12 ``store_unwritable``). ``work`` must have no side effect outside its result."""
-    for attempt in (1, 2):
+    None without a store) and return its result. A writer that starts, checkpoints or closes
+    during the read makes it start again (``store.read_consistent``, up to ``READ_ATTEMPTS``
+    times), so the result is never torn; one that cannot settle, and any other ``sqlite3.Error``
+    (an empty or unmigrated ``state.db``), is the store error (exit 12 ``store_unwritable``).
+    ``work`` must have no side effect outside its result."""
+    if ctx.memory is not None:  # a dry run reads its private copy (see ``Context.memory``)
         try:
-            with open_reader(ctx) as conn:
-                return work(conn)
-        except sqlite3.DatabaseError as exc:
-            if attempt == 2:
-                raise storage_error(exc) from None
+            return work(ctx.memory.conn)
         except sqlite3.Error as exc:
             raise storage_error(exc) from None
-    raise AssertionError("unreachable")  # pragma: no cover
+    return read_consistent(ctx.gateway, ctx.state_path(), work)
 
 
 def freshness(conn: sqlite3.Connection | None) -> dict[str, str | None]:
@@ -529,19 +536,28 @@ def read_stream[T](
     ctx: Context, work: Callable[[sqlite3.Connection | None], Iterator[T]]
 ) -> Generator[T]:
     """``read_store`` for a command that streams: the items of ``work`` are yielded as they are
-    produced inside one read transaction. A torn read before the first item reopens the store
-    and retries once (as ``read_store``); after an item was yielded nothing can be retried
-    without repeating output, so any ``sqlite3.Error`` is the store error (exit 12)."""
+    produced inside one read transaction. The view is checked before every item is yielded, so an
+    item is never torn. A writer that disturbs the read before the first item makes it start
+    again (as ``read_store``); after an item was yielded nothing can be repeated without
+    repeating output, so the stream then ends with the retryable store error (exit 12) and the
+    items already yielded are a consistent prefix."""
     produced = False
-    for attempt in (1, 2):
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        view: sqlite3.Connection | None = None
         try:
             with open_reader(ctx) as conn:
+                view = conn
                 for item in work(conn):
+                    check_read(conn)
                     produced = True
                     yield item
+                if not produced:
+                    check_read(conn)  # an empty result can be torn too
                 return
-        except sqlite3.DatabaseError as exc:
-            if attempt == 2 or produced:
+        except (StaleRead, sqlite3.DatabaseError) as exc:
+            if attempt == READ_ATTEMPTS or produced:
+                if isinstance(exc, StaleRead) or disturbed(view):
+                    raise stale_read() from None
                 raise storage_error(exc) from None
         except sqlite3.Error as exc:
             raise storage_error(exc) from None

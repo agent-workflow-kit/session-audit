@@ -959,5 +959,5 @@ def test_a_read_that_keeps_failing_is_the_store_error(
     monkeypatch.setattr("session_audit.commands.show.snapshot_for", torn)
     result = run(capsys, gw, "show", "--json", S1)
     assert result.code == 12
-    assert len(calls) == 2
+    assert len(calls) == 3  # READ_ATTEMPTS
     assert json.loads(result.out)["error"]["details"]["reason"] == "store_unwritable"

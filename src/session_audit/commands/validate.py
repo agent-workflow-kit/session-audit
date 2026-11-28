@@ -42,7 +42,7 @@ from ..reader import open_root_checked
 from ..retroartifact import bundled_marker
 from ..retrorecovery import planned
 from ..sessionquery import read_store, whole_ms
-from ..store import StoreStatus, inspect_store
+from ..store import StoreStatus, inspect_store, wal_without_shm
 from . import cron
 
 PRICE_MAX_AGE_DAYS = 180
@@ -263,27 +263,10 @@ def _read_facts(ctx: Context) -> Facts:
     return read_store(ctx, work)
 
 
-def _wal_without_shm(gateway: Gateway, directory: str) -> bool:
-    """A non-empty ``state.db-wal`` with no ``state.db-shm``: an unrecovered log."""
-    db = os.path.join(directory, "state.db")
-    try:
-        if gateway.lstat(db + "-wal").st_size <= 0:
-            return False
-    except OSError:
-        return False
-    try:
-        gateway.lstat(db + "-shm")
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return False
-
-
 def _store(ctx: Context, report: Report) -> Facts | None:
     """The ``store`` check; the facts when the store can be read (None: not readable, or a newer
     one that is never read)."""
-    if _wal_without_shm(ctx.gateway, ctx.state_path()):
+    if wal_without_shm(ctx.gateway, ctx.state_path()):
         # Opening it read-only would create a persistent ``-shm``; a writer command recovers it.
         report.add("store", "store_unreadable")
         return None

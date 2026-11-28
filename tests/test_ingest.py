@@ -736,12 +736,13 @@ def test_a_dry_run_holds_no_connection_to_the_store_during_the_scan(
 ) -> None:
     import sqlite3
 
+    from session_audit import store as store_module
     from session_audit.commands import ingest as ingest_module
 
     seed_basic(corpus)
     ingest(capsys, gw)
     opened: list[sqlite3.Connection] = []
-    real_open = ingest_module.open_read_only
+    real_open = store_module.open_read_only
     real_scan = ingest_module.scan
 
     def tracking(*args: object, **kwargs: object) -> sqlite3.Connection | None:
@@ -756,7 +757,7 @@ def test_a_dry_run_holds_no_connection_to_the_store_during_the_scan(
             opened[0].execute("SELECT 1")
         return real_scan(ctx, args, discovery, conn, *rest, **kwargs)
 
-    monkeypatch.setattr(ingest_module, "open_read_only", tracking)
+    monkeypatch.setattr(store_module, "open_read_only", tracking)
     monkeypatch.setattr(ingest_module, "scan", checking)
     corpus.append_main(S1, [message("late", 7, t=5)])
     doc = ingest(capsys, gw, "--dry-run").doc
