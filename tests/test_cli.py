@@ -1311,7 +1311,8 @@ def test_a_second_signal_while_the_first_unwinds_does_not_traceback(tmp_path: Pa
         "    try:\n"
         "        time.sleep(60)\n"
         "    finally:\n"
-        "        time.sleep(1)\n"  # slow cleanup: the second signal lands while unwinding
+        "        time.sleep(3)\n"  # slow cleanup: the second signal lands while unwinding (wide
+        # margin: under load the test process can be late by more than a second)
         "    return 0\n"
         "c = Command(('w',), 'x', lambda p: None, lambda c, a: None, run)\n"
         "raise SystemExit(main(['w', '--json'], commands=(c,)))\n",

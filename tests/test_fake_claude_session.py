@@ -336,6 +336,24 @@ def test_a_call_killed_while_it_sleeps_is_logged_but_never_as_printed(tmp_path: 
     fake.assert_outputs_valid()
 
 
+def test_a_call_killed_at_the_output_cap_never_leaves_a_partial_log_line(tmp_path: Path) -> None:
+    # The gateway kills the fake at the cap while the fake logs its large output; a SIGTERM
+    # landing mid-write used to leave truncated JSON in the log (issue #71).
+    for n in range(4):
+        (tmp_path / f"run{n}").mkdir()
+        fake = FakeClaudeSession(tmp_path / f"run{n}")
+        fake.script("list", step({"sessions": ["x" * 50] * 20_000}, unvalidated=True))
+        result = SystemGateway(kill_grace=2).run(
+            [str(fake.program), "list", "--json"],
+            env=fake.env(),
+            timeout=10,
+            stdout_limit=20_000,
+        )
+        assert result.status is CallStatus.OUTPUT_LIMIT
+        for logged in fake.calls():  # json.loads of every line: a partial one raises
+            assert logged["printed"] is None or logged["printed"]["exit"] == 0
+
+
 def test_a_finished_call_is_logged_as_printed(tmp_path: Path) -> None:
     fake = FakeClaudeSession(tmp_path)
     fake.script("list", step(list_doc(), exit=0))

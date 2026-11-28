@@ -278,8 +278,11 @@ def test_a_signal_at_every_step_ends_in_the_documented_state(
     if point in ("start", "record_session"):
         assert len(called_ids(cs, "stop")) == 1  # a session started: stopped by its recorded id
     if point == "exec":
-        child = int(pid_file.read_text())
-        assert wait_until_gone(child)  # the forwarded signal ended the exec child
+        # The signal is forwarded the moment the child is spawned, so under load the fake can
+        # die before it writes its pid file: then it is already gone.
+        pid_text = pid_file.read_text() if pid_file.exists() else ""
+        if pid_text:
+            assert wait_until_gone(int(pid_text))  # the signal ended the exec child
         assert called_ids(cs, "stop") == []  # it ended in time: no stop needed
         assert "status" in keys(cs)  # collected
     if point in ("insert", "pre_retro_hook", "mark_running", "write_files"):
@@ -361,6 +364,11 @@ def test_a_stuck_exec_child_gets_the_signal_once_then_stop_then_its_group_ended(
             return bool(real_signal(signum))
 
         handle.signal = counting  # type: ignore[method-assign]
+        # The child must be ignoring TERM before the signal comes: the fake writes its pid file
+        # after it does, so wait for the file (a child killed first would need no stop).
+        wait_deadline = time.monotonic() + 15
+        while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < wait_deadline:
+            time.sleep(0.01)
         fire(signal.SIGTERM)
         return handle
 
