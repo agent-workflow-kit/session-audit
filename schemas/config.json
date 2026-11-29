@@ -199,6 +199,40 @@
       "required": [],
       "additionalProperties": false
     },
+    "rollup": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, the daily prune runs the rollup pass (interface, Counting rules 9); the rollup command runs it whatever this says."
+        },
+        "after": {
+          "$ref": "#/$defs/duration_d",
+          "default": "30d",
+          "description": "Minimum session age before its events may be rolled up, 1 d to 3650 d; the session's transcripts must also be gone from disk."
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 3600
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^(?!0+(\\.0+)?(ms|s|m)?(?![\\s\\S]))[0-9]{1,9}(\\.[0-9]+)?(ms|s|m)?(?![\\s\\S])"
+            }
+          ],
+          "description": "Time budget of one rollup pass, at most 3600 s.",
+          "default": "120s"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
     "limits": {
       "type": "object",
       "properties": {

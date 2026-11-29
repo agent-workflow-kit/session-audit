@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "session-audit/cli/rollup.json",
+  "title": "rollup output",
+  "description": "One rollup pass (interface, rollup and Counting rules 9): the counts of rollup_counts, the cutoff, whether the ingest lease was busy, and the optional vacuum. With dry_run true, what a pass would do now.",
+  "type": "object",
+  "properties": {
+    "dry_run": {
+      "type": "boolean"
+    },
+    "already_running": {
+      "type": "boolean",
+      "description": "The ingest lease was held: every count is 0, complete is false and nothing was vacuumed."
+    },
+    "cutoff": {
+      "$ref": "../defs.json#/$defs/timestamp",
+      "description": "now - after; sessions whose age is before it are candidates."
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "sessions": {
+      "$ref": "../defs.json#/$defs/rollup_counts/properties/sessions"
+    },
+    "waiting": {
+      "$ref": "../defs.json#/$defs/rollup_counts/properties/waiting"
+    },
+    "events": {
+      "$ref": "../defs.json#/$defs/rollup_counts/properties/events"
+    },
+    "rows": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "vacuum": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ran": {
+              "type": "boolean"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "incomplete",
+                    "retro_running",
+                    "too_large",
+                    "no_space"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bytes_before": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "bytes_after": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "ran",
+            "reason",
+            "bytes_before",
+            "bytes_after"
+          ],
+          "additionalProperties": false,
+          "description": "reason is null exactly when ran is true; bytes are page_count x page_size."
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Null without --vacuum and in a dry run."
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "no_clean_ingest"
+        ]
+      },
+      "maxItems": 1,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "dry_run",
+    "already_running",
+    "cutoff",
+    "complete",
+    "sessions",
+    "waiting",
+    "events",
+    "rows",
+    "vacuum",
+    "warnings"
+  ],
+  "additionalProperties": false
+}
