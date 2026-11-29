@@ -579,8 +579,9 @@ turn: one item per turn that starts with a prompt item (turn 0 has none), unless
 outcome: one item per session that has a harness snapshot (session.harness of Harness enrichment), none otherwise
   text  = "kind=<k> outcome=<o> end_reason=<r> turns=<n> skill=<s>"
           k, o, r, s: the snapshot's kind, outcome, end_reason and skill, each through digest_text with cap 128,
-          then every run of spaces replaced by one "_"; k is "unknown" when null or empty after that, o, r and s
-          are "-" (as Snapshot.shown_kind gives "unknown" for a null kind); n: the snapshot's num_turns, "-" when null
+          then leading and trailing spaces removed; when that is empty k is "unknown" and o, r and s are "-"
+          (as Snapshot.shown_kind gives "unknown" for a null kind), otherwise every remaining run of spaces is
+          replaced by one "_"; n: the snapshot's num_turns, "-" when null
   time  = "-"; order: after every other item of the session (also after subagent items with no parent call time)
   turn  = none; labels, repo, cost_usd, run and updated_at of the snapshot are never shown
 agent_error: from the subagent transcripts, only of agents that have a subagent item (the first 1,000, Item details)
@@ -599,14 +600,20 @@ agent_error: from the subagent transcripts, only of agents that have a subagent 
   caps    = per agent the first 5 in file order (line offset, then block); per session at most 20, taking agents in
             the subagent item order (tokens descending, then agent id); applied before numbering, never by the budget
   reads   = bounded cost: agents are tried in subagent item order and at most 50 agent files are opened per session
-            per pass (an unreadable file counts); an agent not tried gets neither items nor a marker, because the
+            (an unreadable file counts); an agent not tried gets neither items nor a marker, because the
             cap is a source cap; an agent file's read stops after its 5th agent_error item, and no more files are
-            tried once 20 items are collected for the session; pass 2 stops at the same point
-  text  = "<agent_type> <source> <text>": agent_type through digest_text with cap 128, every run of spaces replaced
-          by one "_" ("unknown" when null or empty after that); source is the fixed word tool_error, denial,
-          rejection or interruption, so it follows the agent_type token and cannot be forged; text through
-          digest_text with cap digest.error_chars, keeping its spaces (it is the last field, so it cannot forge
-          a field; empty text: the line ends after <source>)
+            tried once 20 items are collected for the session; pass 2 stops at the same point; the 50-open cap
+            counts opens per session across all passes and restarts; a restart reuses pass 1's tried set (an
+            agent marked unread keeps its slot and no agent that pass 1 did not try is opened); at most 2
+            restarts per session, after which every agent whose file still differs is marked unread without
+            another restart
+  text  = "<agent_type> <source> <text>": agent_type through digest_text with cap 128, leading and trailing spaces
+          removed, "unknown" when empty after that (null included), otherwise every remaining run of spaces
+          replaced by one "_"; source is the fixed word tool_error, denial, rejection or interruption, so it
+          follows the agent_type token and cannot be forged; text through digest_text with cap
+          digest.error_chars, then leading and trailing spaces removed, its internal spaces kept (it is the last
+          field after a fixed source word, so it cannot forge a field); when empty after that the line ends after
+          <source> with no trailing space
   time  = the line's ts, else the agent file's last usable timestamp so far (Counting rules 3), else the time of
           its subagent item
   order: merged with the other items by time; at an equal time after every main-file item of that time; among
@@ -617,14 +624,16 @@ agent_error: from the subagent transcripts, only of agents that have a subagent 
           item text ends with " transcript=unread"; the session is not skipped for it (only the main file decides
           transcript_missing and transcript_changed; a main file with files.rereading set keeps transcript_changed)
   pass 2: a selected agent file that no longer gives exactly the items of pass 1 restarts the build of that session
-          with that agent marked unread (no agent_error items, transcript=unread), at most once per agent; only a
-          main-file change restarts the build without the session (transcript_changed)
+          with that agent marked unread (no agent_error items, transcript=unread), at most once per agent and
+          within the restart bound of reads (at most 2 per session); only a main-file change restarts the
+          build without the session (transcript_changed)
 names and numbers: every value that comes from a transcript, a meta file or a snapshot goes through digest_text
-  (Text pipeline) and then every run of spaces in it is replaced by one "_"; a value that is empty or only spaces
-  after that renders as "-" ("unknown" for an agent_type, and for a kind as above), so a value never contains a
-  space and text that looks like another field ("x outcome=ok") is part of the value. This also applies to the
-  existing subagent item's agent_type (a format 4 rendering change). The agent_error text is the one exception
-  (last field, above). The field names, the "=" signs, the source words, " transcript=unread" and every number
+  (Text pipeline), then leading and trailing spaces are removed; if that is empty the value renders as "-"
+  ("unknown" for an agent_type, and for a null snapshot kind as above), otherwise every remaining run of spaces
+  is replaced by one "_"; so an outcome value, a skill name and an agent_type never contain a space and text
+  that looks like another field ("x outcome=ok") is part of the value. This also applies to the existing
+  subagent item's agent_type (a format 4 rendering change). The agent_error text is the one exception (last
+  field, above). The field names, the "=" signs, the source words, " transcript=unread" and every number
   are the tool's own text, joined after the pipeline (as the subagent item's counts are), so a redaction pattern
   never rewrites a count
 ```
@@ -639,13 +648,14 @@ priority(item) = 0 if kind in {tool_error, denial, interruption, rejection, outc
                = 3 if kind is turn (and its turn is not one of the 3 most expensive)
                = 2 otherwise
 turn and turn cost: as defined under Items; a turn item lies in the turn it summarizes
-per session: sort items by (priority, newest first); an agent with no parent call time, an outcome item and an
-    agent_error item placed after such an agent count as newest; keep while session bytes + rendered size <= digest.session_max_bytes
+per session: sort items by (priority, newest first); an item with no time at all (an outcome item, an agent with
+    no parent call time, an agent_error whose subagent item has none) counts as newest; keep while session bytes
+    + rendered size <= digest.session_max_bytes
 total: sort every kept item of every session by (priority, newest first, ref); the same items count as newest;
     keep while total + size <= digest.max_bytes
 per session, "newest first" is the reverse of the time order under Items; in the total cap, "newest first"
-    compares the item's time only (an item with no time of its own counts as newest) and equal times keep ref order
-    (an agent_error item without a time of its own takes its subagent item's)
+    compares the item's effective time as under Items (an agent_error takes the time its time rule gives it);
+    only an item with no time at all counts as newest, and equal times keep ref order
 render each session's kept items in time order; coverage counts the drops per cap
 ```
 
