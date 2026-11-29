@@ -108,6 +108,7 @@ class PruneTables(_Closed):
     retro_starts: _Count
     retro_sessions: _Count
     pruned_sessions: _Count
+    rollups: _Count
 
 
 class IngestEntry(_Closed):
