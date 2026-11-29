@@ -1315,3 +1315,32 @@ def test_a_list_over_the_output_cap_is_failed_not_truncated(
     run = ingest(capsys, Recording())
     assert run.code == 0 and run.doc["records"]["agent_spawn"]["state"] == "failed"
     assert scalar(_private_environment, "SELECT COUNT(*) FROM agent_records") == 0
+
+
+def test_a_capped_agent_table_recovers_as_prune_removes_old_rows(
+    gw: Script, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from session_audit import retention
+
+    monkeypatch.setattr(records, "ROW_CAP", 2)
+    publish_many(gw, 2)
+    collect(gw, store)
+    publish_many(gw, 3)
+    assert collect(gw, store).agent_spawn.state == "partial"
+    stored = rows(store)
+    assert len(stored) == 2
+    old = NOW_MS - 401 * DAY_MS
+    store.conn.execute(
+        "UPDATE agent_records SET updated_at = ? WHERE agent_id = ?", (old, stored[0])
+    )
+    store.conn.commit()
+    day = timedelta(days=400)
+    config = retention.Settings(day, day, day, day, (), ZoneInfo("UTC"), ("agent-spawn",))
+    retention.record_rows(store.conn, store.transaction, NOW_MS, config, retention.Report())
+    assert rows(store) == [stored[1]]
+    gw.listing = list_doc([e for e in gw.listing["agents"] if e["agent_id"] != stored[0]])
+    counts = collect(gw, store)
+    assert counts.agent_spawn.state == "ok" and len(rows(store)) == 2
