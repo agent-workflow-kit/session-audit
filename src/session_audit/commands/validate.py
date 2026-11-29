@@ -13,8 +13,10 @@ Exec-bearing config (``harness.claude_session_cmd``, ``harness.agent_spawn_cmd``
 ``harness.review_run_cmd``, ``hooks``, ``retro.plugin_dirs``, ``retro.permission_profile``) is
 applied by the loader even when the config is unsafe (``ctx.config_issues`` not empty).
 ``validate`` honors it only while the config is safe: under an unsafe config the ``claude_session``
-check runs the default command and ``--probe`` runs nothing. It never runs a record source
-(``harness.records``, 1.x Record enrichment): the probe of those arrives with the collection.
+check runs the default command and ``--probe`` runs nothing. A record source
+(``harness.records``, 1.x Record enrichment) is run only under ``--probe`` and only for its
+``--version`` (``probe_records``); without ``--probe`` the warning ``records_unusable`` is read from
+the stored collection state and nothing is started.
 Hooks are never run (a parsed config already holds only well-formed entries).
 """
 
@@ -31,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from .. import asversion, lease, plugins, publishtarget
+from .. import asversion, lease, plugins, publishtarget, records, rrversion
 from ..command import Command, Context
 from ..config import (
     DEFAULT_AGENT_SPAWN_CMD,
@@ -64,6 +66,7 @@ SKILL_LIMIT = 1024 * 1024
 BUNDLED_SKILL = "skills/audit/SKILL.md"
 DEFAULT_CS = DEFAULT_CLAUDE_SESSION_CMD
 DEFAULT_AS = DEFAULT_AGENT_SPAWN_CMD
+UNUSABLE_STATES = (records.ABSENT, records.TOO_OLD, records.FAILED)
 SANDBOX_FALLBACK_KIND = "review"  # a sandbox-capable built-in kind
 
 WARNING_ORDER = (
@@ -78,6 +81,7 @@ WARNING_ORDER = (
     "claude_session_missing",
     "agent_spawn_too_old",
     "publish_unknown",
+    "records_unusable",
 )
 
 
@@ -232,6 +236,7 @@ class Facts:
     unrecovered: bool = False
     cleanup_incomplete: bool = False
     publish_unknown: bool = False
+    records_unusable: bool = False
 
 
 def _meta(conn: sqlite3.Connection, key: str) -> object:
@@ -280,11 +285,20 @@ def _read_facts(ctx: Context) -> Facts:
                 ).fetchone()
                 is not None
             )
+        if "meta" in tables:
+            facts.records_unusable = _records_unusable(conn, ctx.settings.harness.records)
         if "retro_publications" in tables:
             facts.publish_unknown = _publish_unknown(conn, gateway)
         return facts
 
     return read_store(ctx, work)
+
+
+def _records_unusable(conn: sqlite3.Connection, listed: tuple[str, ...]) -> bool:
+    """A source listed in ``harness.records`` whose stored collection state says the last ``ingest``
+    could not use it (read from ``meta``; nothing is executed)."""
+    stored = records.store_records(conn, listed)
+    return any(one["state"] in UNUSABLE_STATES for one in stored.values())
 
 
 def _publish_unknown(conn: sqlite3.Connection, gateway: Gateway) -> bool:
@@ -384,6 +398,8 @@ def _warn_retro_state(report: Report, facts: Facts | None) -> None:
         return
     if facts.publish_unknown:
         report.warn("publish_unknown")
+    if facts.records_unusable:
+        report.warn("records_unusable")
     if facts.unrecovered:
         report.warn("retros_unrecovered")
     if facts.cleanup_incomplete:
@@ -547,6 +563,28 @@ def _probe(ctx: Context, report: Report) -> None:
         report.add("probe_sandbox", "probe_failed")
 
 
+def _probe_records(ctx: Context, report: Report) -> None:
+    """The informational ``probe_records`` check: each listed source's ``--version`` must start and
+    reach its floor, else ``records_unusable``. Always ``ok``: no record state changes ``ok`` or
+    the exit code. Under an unsafe config (exec-bearing commands are not honored) nothing is run."""
+    listed = ctx.settings.harness.records
+    if not listed:  # a config that does not parse leaves the default settings: nothing listed
+        return
+    report.add("probe_records")
+    if ctx.config_issues:
+        return
+    harness = ctx.settings.harness
+    for source in listed:
+        if source == records.AGENT_SPAWN:
+            found = asversion.check_version(
+                ctx.gateway, harness.agent_spawn_cmd, asversion.MIN_AS_RECORDS
+            )
+        else:
+            found = rrversion.check_version(ctx.gateway, harness.review_run_cmd)
+        if found.presence is not Presence.OK:
+            report.warn("records_unusable")
+
+
 # --- the command -------------------------------------------------------------------------------
 
 
@@ -573,6 +611,7 @@ def build_report(ctx: Context, args: argparse.Namespace) -> Report:
     _publish(ctx, report, invalid)
     if args.probe:
         _probe(ctx, report)
+        _probe_records(ctx, report)
 
     _warn_retro_state(report, facts)
     if not broken and ctx.settings.retro.sandbox != "required":

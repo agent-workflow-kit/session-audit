@@ -103,6 +103,8 @@ class PruneTables(_Closed):
     events: _Count
     files: _Count
     harness_runs: _Count
+    agent_records: _Count = 0  # optional in the schema: an older entry has none
+    review_records: _Count = 0  # optional in the schema: an older entry has none
     retros: _Count
     digests: _Count
     log_entries: _Count

@@ -25,7 +25,8 @@
               "claude_session",
               "probe_kinds",
               "probe_sandbox",
-              "publish"
+              "publish",
+              "probe_records"
             ]
           },
           "ok": {
@@ -108,7 +109,8 @@
           "env_file_unsafe",
           "claude_session_missing",
           "agent_spawn_too_old",
-          "publish_unknown"
+          "publish_unknown",
+          "records_unusable"
         ]
       },
       "maxItems": 16,
