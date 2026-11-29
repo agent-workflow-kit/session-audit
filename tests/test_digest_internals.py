@@ -200,24 +200,24 @@ def test_a_value_through_the_pipeline_then_trimmed_cannot_forge_a_field() -> Non
 
 def test_opens_are_capped_per_session() -> None:
     books = _AgentBooks()
-    opened = [books.open(i) for i in range(digest.MAX_AGENT_OPENS + 5)]
+    opened = [books.take(i) for i in range(digest.MAX_AGENT_OPENS + 5)]
     assert opened.count(True) == digest.MAX_AGENT_OPENS and opened[-1] is False
 
 
 def test_an_unread_agent_is_not_opened_again_and_keeps_its_slot() -> None:
     books = _AgentBooks()
-    assert books.open(0)
+    assert books.take(0)
     assert books.fail([0]) is True
-    assert books.open(0) is False
+    assert books.take(0) is False
     assert books.opens == 1 and books.tried == {0}
 
 
 def test_a_restart_never_opens_an_agent_pass_1_did_not_try() -> None:
     books = _AgentBooks()
-    assert books.open(0) and books.open(1)
-    assert books.open(2) is True  # before any restart the tried set grows
+    assert books.take(0) and books.take(1)
+    assert books.take(2) is True  # before any restart the tried set grows
     assert books.fail([1])
-    assert books.open(5) is False and books.open(0) is True
+    assert books.take(5) is False and books.take(0) is True
 
 
 def test_at_most_two_restarts_and_one_per_agent() -> None:
@@ -233,9 +233,9 @@ def test_at_most_two_restarts_and_one_per_agent() -> None:
 def test_cap_counts_opens_across_restarts() -> None:
     books = _AgentBooks()
     for i in range(30):
-        assert books.open(i)
+        assert books.take(i)
     books.fail([0])
-    spent = sum(books.open(i) for i in range(1, 30))
+    spent = sum(books.take(i) for i in range(1, 30))
     assert books.opens == 30 + spent and books.opens <= digest.MAX_AGENT_OPENS
 
 

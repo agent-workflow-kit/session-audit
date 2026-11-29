@@ -597,7 +597,7 @@ class _AgentBooks:
         self.unread: set[int] = set()
         self.frozen = False  # set by the first restart: the tried set no longer grows
 
-    def open(self, index: int) -> bool:
+    def take(self, index: int) -> bool:
         """Spend one open on agent ``index``; False (no open) when it is unread, was not tried
         before a restart, or the session has used its ``MAX_AGENT_OPENS``."""
         if index in self.unread or (self.frozen and index not in self.tried):
@@ -996,7 +996,7 @@ def _render_kept(run: _Run, scan: _Scan, wanted: set[int]) -> _Pass2:
         path = scan.agents[index].path
         got = (
             _render_file(run, scan, path, False, seqs_of[index], wanted)
-            if path is not None and scan.books.open(index)
+            if path is not None and scan.books.take(index)
             else None
         )
         if got is None:
