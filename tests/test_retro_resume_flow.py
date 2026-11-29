@@ -667,6 +667,35 @@ def test_a_second_resume_with_the_stale_snapshot_loses_at_r12(failed: Failed) ->
         ctx.close()
 
 
+@pytest.mark.parametrize(
+    "change",
+    [{"reason": "no_artifact"}, {"model": "other-model"}, {"run_token": "t" * 32}],
+    ids=["reason", "model", "run-token"],
+)
+def test_a_row_that_changed_but_is_still_eligible_loses_at_r12(
+    failed: Failed, change: dict[str, Any]
+) -> None:
+    """The comparison of the snapshot is what refuses a retro that is still failed but is no
+    longer the row R6 read (the other refusals of R12 would let it through)."""
+    ctx = retro_ctx(failed.gw, failed.corpus)
+    store = ctx.store()
+    conn = connect(failed.corpus.home)
+    try:
+        snapshot = retroresume.read_snapshot(ctx, conn, failed.id)
+    finally:
+        conn.close()
+    set_row(failed.corpus.home, failed.id, **change)
+    try:
+        with pytest.raises(CliError) as lost:
+            retroresume.begin_attempt(ctx, store, snapshot)
+        assert lost.value.details["reason"] == "not_resumable"
+        assert rows(failed.corpus.home, "retro_attempts") == []
+        assert rows(failed.corpus.home, "retro_resume_starts") == []
+        assert retro_row(failed.corpus.home, failed.id)["state"] == "failed"
+    finally:
+        ctx.close()
+
+
 def test_a_delete_that_wins_the_race_makes_r12_exit_10(failed: Failed) -> None:
     ctx = retro_ctx(failed.gw, failed.corpus)
     store = ctx.store()

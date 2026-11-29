@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -245,6 +246,38 @@ def test_a_directory_in_place_of_a_file_is_digest_mismatch(stored: Stored) -> No
     path.unlink()
     path.mkdir(mode=0o700)
     stored.refused("digest_mismatch")
+
+
+@pytest.mark.parametrize("name", ["context.json", "digest.md", "manifest.json"])
+@pytest.mark.parametrize("mode", [0o000, 0o200])
+def test_an_unreadable_file_is_an_io_error_not_digest_mismatch(
+    stored: Stored, name: str, mode: int
+) -> None:
+    (stored.dir / name).chmod(mode)
+    with pytest.raises(FilesError):
+        stored.check()
+
+
+def test_an_unopenable_retro_directory_is_an_io_error(stored: Stored) -> None:
+    stored.dir.chmod(0o000)
+    try:
+        with pytest.raises(FilesError):
+            stored.check()
+    finally:
+        stored.dir.chmod(0o700)
+
+
+def test_a_unix_socket_in_place_of_a_file_is_an_io_error(stored: Stored) -> None:
+    path = stored.dir / "digest.md"
+    path.unlink()
+    stored.monkeypatch.chdir(stored.dir)  # a socket path is limited to about 100 bytes
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.bind("digest.md")
+        with pytest.raises(FilesError):
+            stored.check()
+    finally:
+        sock.close()
 
 
 # --- the context -------------------------------------------------------------------------------

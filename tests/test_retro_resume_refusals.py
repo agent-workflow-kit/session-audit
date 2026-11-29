@@ -260,6 +260,7 @@ def test_the_sandbox_rule_of_the_current_attempt(
     else:
         envelope = failed.refused(reason="not_resumable")
         assert envelope["details"]["retro_id"] == failed.id
+        assert "hint: retro run --again" in failed.err
 
 
 @pytest.mark.parametrize(
@@ -287,6 +288,7 @@ def test_the_sandbox_rule_reads_every_archived_attempt(
         assert resume(failed.capsys, failed.gw, failed.id, "--dry-run").code == 0
     else:
         failed.refused(reason="not_resumable")
+        assert "hint: retro run --again" in failed.err
 
 
 def test_a_failed_retro_with_a_stored_artifact_is_not_resumable(failed: Failed) -> None:
@@ -388,6 +390,7 @@ def test_a_done_retro_of_the_key_is_key_answered_and_names_the_newest(failed: Fa
         add_retro(failed.corpus.home, key_of(failed), retro_id=retro_id, created=created)
     envelope = failed.refused(reason="key_answered")
     assert envelope["details"]["retro_id"] == "ra-cccccccc"
+    assert "hint: retro run --again" in failed.err
 
 
 def test_a_done_row_that_does_not_fit_is_not_counted(failed: Failed) -> None:

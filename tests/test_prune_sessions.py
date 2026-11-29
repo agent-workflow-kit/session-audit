@@ -551,3 +551,54 @@ def test_retros_are_deleted_a_page_per_transaction_not_one_by_one(
 
 def test_a_marker_with_a_non_ascii_digit_start_falls_back_to_legacy() -> None:
     assert retention.parse_marker("abc|²") == ("abc|²", None)
+
+
+def test_a_retro_made_non_final_after_the_page_was_read_keeps_its_row_and_digest(
+    env: Env,
+) -> None:
+    """A resume that commits its R12 between the select of a page and the delete must lose
+    neither the row nor the digest (#44)."""
+    with env.store.transaction() as conn:
+        conn.execute(
+            "INSERT INTO retros (id, key, state, created_at) "
+            "VALUES ('ra-aaaaaaaa', ?, 'failed', 0)",
+            ("a" * 64,),
+        )
+    digest = Path(env.store.directory) / "digests" / "ra-aaaaaaaa"
+    digest.mkdir(parents=True, mode=0o700)
+    (digest / "digest.md").write_text("digest", encoding="utf-8")
+    real = env.store.transaction
+
+    def resumed():  # noqa: ANN202
+        with real() as conn:  # the resume commits before the prune's own transaction
+            conn.execute("UPDATE retros SET state = 'digesting' WHERE id = 'ra-aaaaaaaa'")
+        return real()
+
+    report = Report()
+    retention.retros(
+        env.conn, resumed, env.gateway, env.store.directory, now_ms(env), settings(), report
+    )
+    assert rows(env, "SELECT id, state FROM retros") == [("ra-aaaaaaaa", "digesting")]
+    assert (digest / "digest.md").exists()
+    assert report.tables["retros"] == 0 and report.tables["digests"] == 0
+
+
+def test_a_final_retro_with_a_live_lease_is_not_pruned(env: Env) -> None:
+    with env.store.transaction() as conn:
+        conn.execute(
+            "INSERT INTO retros (id, key, state, created_at, lease_pid, lease_start, "
+            "lease_expires_at) VALUES ('ra-aaaaaaaa', ?, 'failed', 0, 1, 1, ?)",
+            ("a" * 64, now_ms(env) + 60_000),
+        )
+    report = Report()
+    retention.retros(
+        env.conn,
+        env.store.transaction,
+        env.gateway,
+        env.store.directory,
+        now_ms(env),
+        settings(),
+        report,
+    )
+    assert rows(env, "SELECT id FROM retros") == [("ra-aaaaaaaa",)]
+    assert report.tables["retros"] == 0

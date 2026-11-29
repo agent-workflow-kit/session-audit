@@ -83,9 +83,17 @@ class RunFilesError(Exception):
         self.reason = reason
 
 
-def _refused(reason: str, message: str, retro_id: str, **extra: Any) -> errors.CliError:
+_AGAIN_HINT = "retro run --again"
+
+
+def _refused(
+    reason: str, message: str, retro_id: str, *, hint: str | None = None, **extra: Any
+) -> errors.CliError:
     return errors.CliError(
-        "refused", message, details={"reason": reason, "retro_id": retro_id, **extra}
+        "refused",
+        message,
+        details={"reason": reason, "retro_id": retro_id, **extra},
+        hint=hint,
     )
 
 
@@ -166,14 +174,33 @@ def _facts(conn: sqlite3.Connection, found: Mapping[str, Any]) -> tuple[RowFacts
 # ``_collected_columns``, though no status was collected and ``sandbox`` stays null).
 LAUNCH_OUTCOMES = ("not-started", "vetoed", "escalated")
 
+# A failed attempt that left neither ``sandbox`` nor ``outcome`` is proven to have stopped before
+# the model only by its reason: ``session_not_started`` (a launch-phase end, or the R16 staged-input
+# mismatch, both before ``exec``). ``claude_session_error`` is any result outside the outcome table,
+# so ``exec`` may have run and its state been lost (a timeout, an output that does not parse, a
+# ``status`` that failed), and ``runner_lost`` with a recorded session is a crash that may have been
+# mid-run: both fail closed.
 
-def _ran_unsandboxed(sandbox_active: object, outcome: object) -> bool:
+
+def _ran_unsandboxed(
+    sandbox_active: object, outcome: object, state: object, reason: object, csession_id: object
+) -> bool:
     """The sandbox rule (Retro resume, Eligibility): ``sandbox`` false, or null while the session
-    ran (``outcome`` set to a session-phase outcome), is not resumable. A launch-phase end (null
-    ``sandbox`` and no outcome, or one of ``LAUNCH_OUTCOMES``) is."""
+    ran (``outcome`` set to a session-phase outcome), or null with no outcome on a failed attempt
+    whose run state was lost (``claude_session_error``, or ``runner_lost`` with a recorded
+    session), is not resumable. A launch-phase end (null ``sandbox`` and no outcome with another
+    reason, or one of ``LAUNCH_OUTCOMES``) is."""
     if sandbox_active is False:
         return True
-    return sandbox_active is None and outcome is not None and outcome not in LAUNCH_OUTCOMES
+    if sandbox_active is not None:
+        return False
+    if outcome is not None:
+        return outcome not in LAUNCH_OUTCOMES
+    if state != "failed":
+        return False
+    if reason == "claude_session_error":
+        return True
+    return reason == "runner_lost" and csession_id is not None
 
 
 def read_snapshot(ctx: Context, conn: sqlite3.Connection, retro_id: str) -> Snapshot:
@@ -199,14 +226,18 @@ def read_snapshot(ctx: Context, conn: sqlite3.Connection, retro_id: str) -> Snap
         raise _refused(
             "resume_limit", "the retro has reached retro.max_attempts", retro_id, limit=limit
         )
-    ran_bare = _ran_unsandboxed(found["sandbox_active"], found["outcome"]) or any(
-        _ran_unsandboxed(a["sandbox_active"], a["outcome"]) for a in found["attempts"]
+    ran_bare = any(
+        _ran_unsandboxed(
+            a["sandbox_active"], a["outcome"], a["state"], a["reason"], a["csession_id"]
+        )
+        for a in (found, *found["attempts"])
     )
     if ran_bare:
         raise _refused(
             "not_resumable",
             "an attempt of the retro ran without a confirmed sandbox; run it again with --again",
             retro_id,
+            hint=_AGAIN_HINT,
         )
     if conn.execute(
         "SELECT 1 FROM retro_artifacts WHERE retro_id = ?", (retro_id,)
@@ -226,7 +257,10 @@ def read_snapshot(ctx: Context, conn: sqlite3.Connection, retro_id: str) -> Snap
         raise _refused("already_running", "a retro with the same key is running", key_state.running)
     if key_state.reused is not None:
         raise _refused(
-            "key_answered", "a done retro with the same key answers it", key_state.reused["id"]
+            "key_answered",
+            "a done retro with the same key answers it",
+            key_state.reused["id"],
+            hint=_AGAIN_HINT,
         )
     return Snapshot(found, facts)
 

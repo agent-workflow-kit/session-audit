@@ -250,6 +250,7 @@ class Failed:
         self.id = first_attempt(capsys, gw, corpus, cs, tmp_path, outcome, **script)
         self.pre.unlink(missing_ok=True)  # the first attempt's own hook entry
         self.calls = len(cs.calls())
+        self.err = ""
 
     def refused(
         self,
@@ -265,6 +266,7 @@ class Failed:
         flags = ("--dry-run",) if dry else ()
         result = resume(self.capsys, self.gw, *flags, *(argv or (self.id,)))
         envelope = error_of(result, code, reason)
+        self.err = result.err  # the hint is on stderr, not in the envelope
         assert dump(self.corpus.home) == before
         assert payloads(self.pre) == []
         new = [c["key"] for c in self.cs.calls()[self.calls :]]
