@@ -1302,24 +1302,25 @@ def test_any_other_base_exception_is_an_internal_error_without_a_traceback(
 
 def test_a_second_signal_while_the_first_unwinds_does_not_traceback(tmp_path: Path) -> None:
     script = tmp_path / "twice.py"
+    marker = tmp_path / "unwinding"
     script.write_text(
         "import sys, time\n"
         "from session_audit.cli import main\n"
         "from session_audit.command import Command\n"
         "def run(ctx, args):\n"
-        "    print('ready', file=sys.stderr, flush=True)\n"
         "    try:\n"
-        "        time.sleep(60)\n"
+        "        print('ready', file=sys.stderr, flush=True)\n"  # inside the try: a signal after
+        "        time.sleep(60)\n"  # 'ready' always unwinds through the finally below
         "    finally:\n"
-        "        time.sleep(3)\n"  # slow cleanup: the second signal lands while unwinding (wide
-        # margin: under load the test process can be late by more than a second)
+        "        open(sys.argv[1], 'w').close()\n"  # the unwinding marker the test waits for
+        "        time.sleep(2)\n"  # slow cleanup: the second signal lands while unwinding
         "    return 0\n"
         "c = Command(('w',), 'x', lambda p: None, lambda c, a: None, run)\n"
         "raise SystemExit(main(['w', '--json'], commands=(c,)))\n",
         encoding="utf-8",
     )
     process = subprocess.Popen(  # noqa: S603
-        [sys.executable, str(script)],
+        [sys.executable, str(script), str(marker)],
         env=_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -1329,7 +1330,10 @@ def test_a_second_signal_while_the_first_unwinds_does_not_traceback(tmp_path: Pa
         assert process.stderr is not None
         assert process.stderr.readline() == b"ready\n"
         process.send_signal(signal.SIGTERM)  # the exact PID we started
-        time.sleep(0.3)
+        deadline = time.monotonic() + 15
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)  # the first signal has unwound into the slow cleanup
+        assert marker.exists()
         process.send_signal(signal.SIGINT)
         out, err = process.communicate(timeout=30)
     finally:

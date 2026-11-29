@@ -173,6 +173,14 @@ def call_key(argv):
 
 
 def append(path, entry):
+    """Append one line under the log lock: a reader counting calls (``log_start``) holds the lock
+    too, so it never sees a line another call is still writing."""
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_line(path, entry)
+
+
+def write_line(path, entry):
     """Append one log line whole. A kill that lands mid-write leaves a partial line (the kernel
     ends a large write short on a fatal signal), and the next reader fails on the truncated JSON:
     the gateway kills the fake at its output cap just as the fake logs its (large) output. So the
@@ -202,7 +210,7 @@ def log_start(log_path, key, argv, entry):
                 for line in handle:
                     if json.loads(line).get("key") == key:
                         seen += 1
-        append(log_path, entry)
+        write_line(log_path, entry)
     return seen
 
 
@@ -218,7 +226,7 @@ def refuse(log_path, argv, message):
     entry["printed"] = {"stdout": text, "exit": USAGE}
     with open(log_path + ".lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        append(log_path, entry)
+        write_line(log_path, entry)
     return USAGE
 
 

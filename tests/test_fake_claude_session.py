@@ -336,22 +336,41 @@ def test_a_call_killed_while_it_sleeps_is_logged_but_never_as_printed(tmp_path: 
     fake.assert_outputs_valid()
 
 
-def test_a_call_killed_at_the_output_cap_never_leaves_a_partial_log_line(tmp_path: Path) -> None:
-    # The gateway kills the fake at the cap while the fake logs its large output; a SIGTERM
-    # landing mid-write used to leave truncated JSON in the log (issue #71).
-    for n in range(4):
-        (tmp_path / f"run{n}").mkdir()
-        fake = FakeClaudeSession(tmp_path / f"run{n}")
-        fake.script("list", step({"sessions": ["x" * 50] * 20_000}, unvalidated=True))
-        result = SystemGateway(kill_grace=2).run(
-            [str(fake.program), "list", "--json"],
-            env=fake.env(),
-            timeout=10,
-            stdout_limit=20_000,
-        )
-        assert result.status is CallStatus.OUTPUT_LIMIT
-        for logged in fake.calls():  # json.loads of every line: a partial one raises
-            assert logged["printed"] is None or logged["printed"]["exit"] == 0
+_APPEND_THEN_TERM = """
+import importlib.machinery, importlib.util, os, signal, sys
+loader = importlib.machinery.SourceFileLoader("fake", sys.argv[1])
+fake = importlib.util.module_from_spec(importlib.util.spec_from_loader("fake", loader))
+loader.exec_module(fake)
+real_write, sent = os.write, []
+
+def write_half_then_term(fd, data):  # the signal lands in the middle of the line
+    if sent:
+        return real_write(fd, data)
+    sent.append(1)
+    written = real_write(fd, data[: len(data) // 2])
+    os.kill(os.getpid(), signal.SIGTERM)
+    return written
+
+os.write = write_half_then_term
+fake.append(sys.argv[2], {"done": "x", "printed": {"stdout": "y" * 100_000, "exit": 0}})
+"""
+
+
+def test_a_log_line_is_whole_even_when_a_terminating_signal_lands_mid_write(tmp_path: Path) -> None:
+    # The gateway kills the fake at its output cap just as the fake logs its large output; a
+    # SIGTERM landing mid-write used to leave truncated JSON in the log (issue #71). Here the
+    # signal is sent from inside the write, so the timing is exact: the line must still be
+    # complete when the process dies of it.
+    log = tmp_path / "log.jsonl"
+    fake = FakeClaudeSession(tmp_path)
+    result = SystemGateway(kill_grace=1).run(
+        [sys.executable, "-I", "-c", _APPEND_THEN_TERM, str(fake.program), str(log)],
+        env=fake.env(),
+        timeout=30,
+    )
+    assert result.status is CallStatus.SIGNALED  # it did die of the SIGTERM, after the write
+    record = json.loads(log.read_text("utf-8"))
+    assert record["printed"]["stdout"] == "y" * 100_000
 
 
 def test_a_finished_call_is_logged_as_printed(tmp_path: Path) -> None:
