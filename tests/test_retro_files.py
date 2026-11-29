@@ -103,10 +103,17 @@ def test_the_prompt_holds_ids_a_token_a_hash_and_relative_paths_only(state: Path
     )
 
 
+def private_dirs(*paths: Path) -> None:
+    """Create each path (parents first) as an explicit 0700 directory, whatever the umask."""
+    for path in paths:
+        path.mkdir(mode=0o700)
+        path.chmod(0o700)
+
+
 def test_an_existing_retro_directory_is_refused_and_left_alone(state: Path) -> None:
-    (state / "digests" / RETRO).mkdir(parents=True, mode=0o700)
+    private_dirs(state / "digests", state / "digests" / RETRO)
     (state / "digests" / RETRO / "mine").write_text("keep")
-    with pytest.raises(FilesError):
+    with pytest.raises(FilesError, match="already exists"):
         write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
     assert (state / "digests" / RETRO / "mine").read_text() == "keep"
     assert not (state / "prompts" / RETRO).exists()
@@ -116,11 +123,12 @@ def test_an_existing_prompt_directory_is_refused_and_the_digest_directory_kept(
     state: Path,
 ) -> None:
     write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
-    (state / "prompts" / RETRO).mkdir(parents=True, mode=0o700)
-    with pytest.raises(FilesError):
+    private_dirs(state / "prompts", state / "prompts" / RETRO)
+    (state / "prompts" / RETRO / "mine").write_text("keep")
+    with pytest.raises(FilesError, match="already exists"):
         prompt(SystemGateway(), state)
     assert (state / "digests" / RETRO / "context.json").is_file()  # a resume still has its inputs
-    assert (state / "prompts" / RETRO).is_dir()  # not made by this call, left
+    assert (state / "prompts" / RETRO / "mine").read_text() == "keep"  # not this call's: left
 
 
 def test_a_symlink_at_the_retro_directory_is_never_followed(state: Path, tmp_path: Path) -> None:
@@ -191,6 +199,63 @@ def test_a_full_disk_in_the_digest_files_removes_what_was_made_and_is_retryable(
     assert caught.value.retryable
     assert not (state / "digests" / RETRO).exists()
     assert sorted(p.name for p in (state / "digests").iterdir()) == []
+
+
+def test_the_directories_are_fsynced_after_the_three_files_exist(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = SystemGateway()
+    real_open_root = gateway.open_root
+    events: list[tuple[str, list[str]]] = []
+
+    class Spy:
+        def __init__(self, inner: Any, path: str) -> None:
+            self._inner, self._path = inner, path
+
+        def fsync(self) -> None:
+            names = sorted(p.name for p in (state / "digests" / RETRO).iterdir())
+            events.append((self._path, names))
+            self._inner.fsync()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    def open_root(path: Any) -> Any:
+        return Spy(real_open_root(path), os.fspath(path))
+
+    monkeypatch.setattr(gateway, "open_root", open_root)
+    write_digest_files(gateway, str(state), RETRO, fenced(), CONTEXT)
+    files = ["context.json", "digest.md", "manifest.json"]
+    assert events == [
+        (str(state / "digests" / RETRO), files),
+        (str(state / "digests"), files),
+    ]
+
+
+def test_a_failed_directory_fsync_removes_what_was_made(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = SystemGateway()
+    real_open_root = gateway.open_root
+
+    class Failing:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def fsync(self) -> None:
+            raise OSError(errno.EIO, "I/O error")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    def open_root(path: Any) -> Any:
+        handle = real_open_root(path)
+        return Failing(handle) if os.fspath(path).endswith(RETRO) else handle
+
+    monkeypatch.setattr(gateway, "open_root", open_root)
+    with pytest.raises(FilesError):
+        write_digest_files(gateway, str(state), RETRO, fenced(), CONTEXT)
+    assert not (state / "digests" / RETRO).exists()
 
 
 def test_a_full_disk_at_the_prompt_removes_the_prompt_and_keeps_the_digest(

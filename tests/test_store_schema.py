@@ -672,9 +672,10 @@ def test_the_attempt_of_a_retro_is_one_to_twenty_and_defaults_to_one(
     assert conn.execute("SELECT attempt, context_sha256 FROM retros").fetchall() == [(1, None)]
     for retro_id, good in (("ra-aaaaaaaa", 1), ("ra-bbbbbbbb", 20)):
         conn.execute(sql, (retro_id, "k" * 64, good))
-    for bad in (0, 21, -1, None):
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(sql, ("ra-bbbbbbbb", "k" * 64, bad))
+    # every bad value gets its own fresh id so only the CHECK (or NOT NULL) can refuse it
+    for n, bad in enumerate((0, 21, -1, None)):
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK|NOT NULL"):
+            conn.execute(sql, (f"ra-cccccc0{n}", "k" * 64, bad))
 
 
 def test_the_context_hash_of_a_retro_is_null_or_sixty_four_characters(
@@ -804,7 +805,15 @@ def test_an_old_store_migrates_with_attempt_one_and_a_null_context_hash(tmp_path
         store.close()
 
 
-@pytest.mark.parametrize("order", [(4000, 4400), (4400, 4000)])
+@pytest.mark.parametrize(
+    "order",
+    [
+        pair
+        for other in (4000, 4200, 4300, 4500)
+        if other in {m.number for m in MIGRATIONS}
+        for pair in ((other, 4400), (4400, other))
+    ],
+)
 def test_migrations_4000_and_4400_apply_in_either_ledger_order(
     tmp_path: Path, order: tuple[int, int]
 ) -> None:
@@ -817,7 +826,7 @@ def test_migrations_4000_and_4400_apply_in_either_ledger_order(
     store = open_store(ClockedGateway(), directory)
     try:
         applied = {r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")}
-        assert {4000, 4400} <= applied
+        assert set(order) <= applied
         names = {c for c, _ in column_names(store.conn)["retros"]}
         assert {"mode", "agent_id", "attempt", "context_sha256"} <= names
     finally:

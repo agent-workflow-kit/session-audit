@@ -515,6 +515,39 @@ def test_the_refund_of_a_later_attempt_never_removes_the_first_attempts_start(
     assert [r["retro_id"] for r in rows(corpus.home, "retro_starts")] == [row["id"]]  # kept
 
 
+def test_the_refund_of_attempt_three_keeps_the_start_of_attempt_two_and_of_attempt_one(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared_corpus(gw, corpus, capsys)
+    refuse_start(cs)
+    day = gw.now().strftime("%Y-%m-%d")
+    as_attempt(monkeypatch, corpus.home, 3, day)  # also seeds the retro_starts row
+    seeding: Any = retrolaunch.insert_retro
+
+    def inserted(*args: Any, **kwargs: Any) -> Any:
+        found = seeding(*args, **kwargs)
+        conn = connect(corpus.home)
+        conn.execute(
+            "INSERT INTO retro_resume_starts (day, retro_id, attempt) VALUES (?, ?, 2)",
+            (day, found.retro.id),
+        )
+        conn.commit()
+        conn.close()
+        return found
+
+    monkeypatch.setattr(retrolaunch, "insert_retro", inserted)
+    launch(capsys, gw)
+    row = the_retro(corpus.home)
+    assert row["reason"] == "claude_session_error"
+    # only attempt 3's own row is refunded
+    assert [r["attempt"] for r in rows(corpus.home, "retro_resume_starts")] == [2]
+    assert [r["retro_id"] for r in rows(corpus.home, "retro_starts")] == [row["id"]]
+
+
 def test_the_refund_of_a_first_attempt_never_removes_a_resume_start_row(
     corpus: Corpus,
     gw: RetroGateway,
@@ -697,6 +730,30 @@ def test_a_retro_with_an_archive_row_that_does_not_fit_does_not_fit(
         archive(corpus.home, "ra-aaaaaaaa", **change)
     except sqlite3.IntegrityError:  # a value the CHECKs refuse never reaches the reader
         return
+    conn = connect(corpus.home)
+    try:
+        assert load_retro(conn, "ra-aaaaaaaa") is None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("attempt", "archived"),
+    [
+        (2, [2]),  # an archive row at the row's own attempt
+        (2, [1, 2]),  # one above the row's attempt
+        (3, [2]),  # a gap: attempt 1 is missing
+        (3, [1]),  # a gap: attempt 2 is missing
+        (1, [1]),  # a first attempt has no archive
+    ],
+)
+def test_a_retro_whose_archive_is_not_the_attempts_before_it_does_not_fit(
+    corpus: Corpus, attempt: int, archived: list[int]
+) -> None:
+    ensure_store(corpus.home)
+    add_retro(corpus.home, "a" * 64, retro_id="ra-aaaaaaaa", state="done", attempt=attempt)
+    for number in archived:
+        archive(corpus.home, "ra-aaaaaaaa", number)
     conn = connect(corpus.home)
     try:
         assert load_retro(conn, "ra-aaaaaaaa") is None

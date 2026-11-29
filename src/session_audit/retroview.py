@@ -427,10 +427,14 @@ def _attempt_number(value: object, high: int) -> int:
     return value
 
 
-def _archived_attempts(conn: sqlite3.Connection, retro_id: str) -> list[dict[str, Any]]:
+def _archived_attempts(
+    conn: sqlite3.Connection, retro_id: str, row_attempt: int
+) -> list[dict[str, Any]]:
     """The ``attempts`` of the Retro object: the archived earlier attempts of a resumed retro,
     oldest first (``retro_attempts``), each row checked like the columns of the retro row (a row
-    that does not fit makes the retro not fit). A retro with one attempt has none."""
+    that does not fit makes the retro not fit). A retro with one attempt has none; the archive of
+    the row at ``row_attempt`` is exactly the attempts 1 to ``row_attempt - 1`` in order; a gap, a
+    repeat or an attempt at or above the row's makes the retro not fit."""
     found: list[dict[str, Any]] = []
     if not conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'retro_attempts'"
@@ -463,15 +467,16 @@ def _archived_attempts(conn: sqlite3.Connection, retro_id: str) -> list[dict[str
                 "finished_at": _maybe_stamp(finished),
             }
         )
-    if len(found) > MAX_ATTEMPT - 1:
+    if [a["attempt"] for a in found] != list(range(1, row_attempt)):
         raise _Bad
     return found
 
 
 def _check_row(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
     """The checks of the columns of one ``retros`` row, shared by ``load_retro`` and ``list_row``
-    so that a row is listed exactly when it can be shown (the artifact envelope and the cleanup
-    state of the retro are checked by the caller). Returns the fields both print."""
+    so that both read the same row fields (the artifact envelope, the archive and the cleanup state
+    of the retro are checked only by ``load_retro`` and the export, so ``list`` reads the row only
+    and a row it lists can still fail to show). Returns the fields both print."""
     state, reason = _state(row)
     _text(row["scope"], 0, SCOPE_TEXT_MAX)  # descriptive only: its content is never used
     resolved = _object(_json(row["resolved_scope"]))
@@ -600,7 +605,7 @@ def _build(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "mode": f["mode"],
         "agent_id": f["agent_id"],
         "attempt": f["attempt"],
-        "attempts": _archived_attempts(conn, row["id"]),
+        "attempts": _archived_attempts(conn, row["id"], f["attempt"]),
         "cost_usd": f["cost_usd"],
         "num_turns": f["num_turns"],
         "outcome": f["outcome"],

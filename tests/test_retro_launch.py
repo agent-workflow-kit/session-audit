@@ -6,6 +6,7 @@ The fake validates every document it prints against claude-session's pinned sche
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -1021,6 +1022,28 @@ def test_a_failing_log_after_the_insert_does_not_strand_the_row(
     assert result.code != 0
     row = the_retro(corpus.home)
     assert row["state"] == "digesting" and row["lease_pid"] is None  # recovery may take it at once
+
+
+def test_a_failing_identity_write_removes_the_digest_directory_this_call_made(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared_corpus(gw, corpus, capsys)
+    session_run(cs)
+
+    def boom(self: Any, columns: Any) -> None:
+        raise OSError(errno.EIO, "scripted write failure")
+
+    monkeypatch.setattr(retrostate.Retro, "set_columns", boom)
+    result = launch(capsys, gw)
+    assert result.code != 0  # the failure propagates: no exit 0
+    row = the_retro(corpus.home)
+    assert row["state"] == "digesting" and row["lease_pid"] is None  # recovery may take it at once
+    assert not (state_dir_of(corpus.home) / "digests" / row["id"]).exists()
+    assert keys(cs) == []
 
 
 def test_a_term_ignoring_exec_child_is_killed_after_the_grace_and_only_it(

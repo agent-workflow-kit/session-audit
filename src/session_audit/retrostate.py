@@ -14,11 +14,17 @@ log entry after the commit (hash-only fields: ids, hashes, closed tokens and cou
 States written here and what recovery (#27) must handle (a crash or an exit between two writes
 leaves exactly one of them; the lease columns stay set until ``Retro.release``):
 
-``digesting``   row inserted, no files, no session: delete_local, final ``failed/runner_lost``.
-``running``     ``retro_starts`` row, ``run_token`` and ``digest_sha256`` stored, files written or
-                being written, a claude-session session maybe launched: ``csession_id`` is set once
-                ``start`` returned (``retro_sessions`` row ``pending`` in the same transaction);
-                recovery stops the run by that id and cleans up, or just deletes the local files.
+``digesting``   row inserted; step 14 then writes ``digests/<id>/`` (``digest.md``,
+                ``manifest.json``, ``context.json``) and, once the files exist, the identity columns
+                ``run_token``, ``digest_sha256`` and ``context_sha256``; no session yet. A crash
+                here leaves a row that housekeeping ends ``failed/runner_lost``; the digest stays
+                until its retention expires.
+``running``     the ``retro_starts`` row is inserted and step 15 writes ``prompts/<id>/``; the
+                files of step 14 and the identity columns are already there (``running`` does not
+                write them). A claude-session session may be launched: ``csession_id`` is set
+                once ``start`` returned (``retro_sessions`` row ``pending`` in the same
+                transaction); recovery stops the run by that id and cleans up, or just deletes the
+                local files.
 ``validating``  the session ended and was collected; the artifact check (``retroartifact``) runs.
 final states    ``done`` (the artifact check), ``failed``, ``escalated``, ``canceled``:
                 ``finished_at`` set. The lease stays held (and renewed) until cleanup and the post

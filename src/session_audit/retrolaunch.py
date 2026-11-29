@@ -270,13 +270,19 @@ class Launcher:
         self.digest_written = True
         # the identity columns are written with the files, before the hook: a retro that ends at
         # its hook (or crashes in ``digesting``) keeps a digest the row anchors (a resume reads it)
-        row.set_columns(
-            {
-                "run_token": run_token,
-                "digest_sha256": fenced.digest_sha256,
-                "context_sha256": context.sha256,
-            }
-        )
+        try:
+            row.set_columns(
+                {
+                    "run_token": run_token,
+                    "digest_sha256": fenced.digest_sha256,
+                    "context_sha256": context.sha256,
+                }
+            )
+        except BaseException:
+            # the row does not anchor the directory (lease lost, disk error): it is this call's
+            # own, so it goes before the exception does
+            retrofiles.remove_digest(gw, self.state_dir, row.id)
+            raise
         self.hook = self._pre_retro(fenced)
         row.lease.raise_if_lost()
         if self.signals.pending:  # the hook was ended by the signal (or the signal came after it)
@@ -774,6 +780,8 @@ class Launcher:
             self._cleanup_agents()  # after the session row: its purge comes first
         if delete_files:
             retrofiles.delete_local(self.gw, self.state_dir, row.id)
+        # todo(#44): PR 2 (resume) must let a canceled resumed attempt remove the stored digest it
+        # validated; today only the step-14 writer owns the removal
         if mapped.state == "canceled" and self.session is None and self.digest_written:
             # a retro that ends canceled before a session was recorded has no use for its digest;
             # a failed or escalated one keeps it until ``retention.digests``, so it can be resumed

@@ -180,6 +180,18 @@ def _unlink(gateway: Gateway, directory: str, name: str) -> None:
         handle.close()
 
 
+def _sync_directory(gateway: Gateway, path: str) -> None:
+    """``fsync`` of the directory ``path`` (its entries: created and replaced names)."""
+    try:
+        handle = gateway.open_root(path)
+        try:
+            handle.fsync()
+        finally:
+            handle.close()
+    except OSError as exc:
+        raise _disk(exc) from exc
+
+
 def _make_directory(gateway: Gateway, parent: str, name: str, made: list[str]) -> str:
     path = os.path.join(parent, name)
     try:
@@ -230,6 +242,9 @@ def write_digest_files(
         _write_file(gateway, digest_dir, "digest.md", fenced.digest_bytes)
         _write_file(gateway, digest_dir, "manifest.json", fenced.manifest_bytes)
         _write_file(gateway, digest_dir, CONTEXT_NAME, context)
+        # the names themselves must survive a crash before the row anchors the directory
+        _sync_directory(gateway, digest_dir)
+        _sync_directory(gateway, os.path.dirname(digest_dir))
     except BaseException:
         _remove_made(gateway, made)
         raise

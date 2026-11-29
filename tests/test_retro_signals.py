@@ -631,6 +631,63 @@ def test_a_signal_wins_over_a_files_error(
     assert keys(cs) == []
 
 
+def test_a_signal_with_a_foreign_file_in_the_digest_directory_keeps_it_and_runs_no_hook(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    prepared_corpus(gw, corpus, capsys)
+    session_run(cs, "blocked")
+    pre = tmp_path / "pre"
+    write_config(corpus.home, hook_config(pre_retro=recorder(pre)))
+    digests = state_dir_of(corpus.home) / "digests"
+    seen: list[Path] = []
+
+    def refuse(_gateway: Any, state: str, retro_id: str, *args: Any, **kwargs: Any) -> Any:
+        # a directory this call did not make (and so does not own), then the signal and the error
+        digests.mkdir(mode=0o700, exist_ok=True)
+        (digests / retro_id).mkdir(mode=0o700)
+        (digests / retro_id / "mine").write_text("keep")
+        seen.append(digests / retro_id / "mine")
+        fire(signal.SIGINT)
+        raise retrofiles.FilesError("a directory of the retro already exists")
+
+    monkeypatch.setattr(retrofiles, "write_digest_files", refuse)
+    result = launch(capsys, gw)
+    assert (result.code, result.out) == (130, "")
+    [row] = rows(corpus.home)
+    assert (row["state"], row["reason"]) == ("canceled", "interrupted")
+    assert seen[0].read_text() == "keep"
+    assert payloads(pre) == [] and keys(cs) == []
+
+
+@pytest.mark.parametrize("point", ["start", "record_session"])
+def test_a_retro_canceled_after_its_session_exists_keeps_its_digest_directory(
+    point: str,
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared_corpus(gw, corpus, capsys)
+    session_run(cs, "blocked")
+    arm(monkeypatch, gw, point, signal.SIGTERM)
+    result = launch(capsys, gw)
+    assert (result.code, result.out) == (143, "")
+    [row] = rows(corpus.home)
+    assert (row["state"], row["reason"]) == ("canceled", "interrupted")
+    [session] = rows(corpus.home, "retro_sessions")  # a session was recorded
+    assert session["csession_id"] == CSID
+    # the session may have read the digest: it stays until retention
+    names = sorted(p.name for p in (state_dir_of(corpus.home) / "digests" / row["id"]).iterdir())
+    assert names == ["context.json", "digest.md", "manifest.json"]
+    assert not (state_dir_of(corpus.home) / "prompts" / row["id"]).exists()
+
+
 def test_a_signal_before_the_cleanup_still_bounds_a_slow_call_from_the_cleanup_start(
     corpus: Corpus,
     gw: RetroGateway,
