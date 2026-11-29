@@ -157,6 +157,7 @@ class FakeGateway:
         on_start: Callable[[int], None] | None = None,
         cancel: threading.Event | None = None,
         reap_group: bool = False,
+        umask: int | None = None,
     ) -> CallResult:
         self.calls.append(
             {
@@ -167,6 +168,8 @@ class FakeGateway:
                 "env": None if env is None else dict(env),
                 "cancel": cancel,
                 "reap_group": reap_group,
+                "umask": umask,
+                "stdout_limit": stdout_limit,
             }
         )
         for prefix, results in self._rules:
