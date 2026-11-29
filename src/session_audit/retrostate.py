@@ -104,6 +104,7 @@ class Retro:
         key: str,
         again_of: str | None,
         mode: str = "headless",
+        attempt: int = 1,
     ) -> None:
         self.ctx = ctx
         self.store = store
@@ -112,6 +113,7 @@ class Retro:
         self.key = key
         self.again_of = again_of
         self.mode = mode
+        self.attempt = attempt  # the attempt the row describes (1 until ``retro resume``, #44)
         self.agent_id: str | None = None
         self.digest_sha256: str | None = None
         self.csession_id: str | None = None
@@ -186,6 +188,7 @@ class Retro:
             findings=findings,
             candidates=candidates,
             mode=self.mode,
+            attempt=self.attempt,
         )
 
     def set_columns(self, columns: Mapping[str, Any]) -> None:
@@ -194,6 +197,8 @@ class Retro:
         names = ", ".join(f"{name} = ?" for name in columns)
         with self.store.transaction() as conn:
             self.lease.guarded_update(conn, names, tuple(columns.values()))
+        if "digest_sha256" in columns:
+            self.digest_sha256 = columns["digest_sha256"]
         if "cost_usd" in columns:
             self.cost_usd = columns["cost_usd"]
 
@@ -218,6 +223,7 @@ class Retro:
             candidates=candidates,
             cost_usd=self.cost_usd,
             mode=self.mode,
+            attempt=self.attempt,
         )
         for line in hooks.warning_text(
             hooks.run_hooks(gw, settings, payload, cancel=cancel), hooks.POST_RETRO
@@ -230,6 +236,7 @@ class Retro:
                 retro_id=self.id,
                 failure_reason=reason or "",
                 csession_id=csid if is_csession_id(csid) else None,
+                attempt=self.attempt,
             )
             for line in hooks.warning_text(
                 hooks.run_hooks(gw, settings, failure, cancel=cancel), hooks.POST_ATTENTION

@@ -301,6 +301,49 @@ def test_retro_starts_follow_the_configured_time_zone(
     assert run.doc["tables"]["retro_starts"] == 0
 
 
+def test_retro_resume_starts_keep_today_and_the_two_days_before(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    conn = open_db(home)
+    for attempt, day in enumerate(
+        ("2025-12-28", "2025-12-29", "2025-12-30", "2025-12-31", "2026-01-01"), start=2
+    ):
+        conn.execute(
+            "INSERT INTO retro_resume_starts (day, retro_id, attempt) VALUES (?, ?, ?)",
+            (day, "ra-aaaaaaaa", attempt),
+        )
+    dry = prune(capsys, gw, "--dry-run")
+    assert dry.doc["tables"]["retro_resume_starts"] == 2
+    assert conn.execute("SELECT COUNT(*) FROM retro_resume_starts").fetchone()[0] == 5
+    run = prune(capsys, gw)
+    assert run.doc["tables"]["retro_resume_starts"] == 2
+    assert run.doc["tables"]["retro_starts"] == 0  # its own table, counted apart
+    left = [r[0] for r in conn.execute("SELECT day FROM retro_resume_starts ORDER BY day")]
+    assert left == ["2025-12-30", "2025-12-31", "2026-01-01"]
+
+
+def test_the_attempts_of_a_pruned_retro_go_with_it_and_are_counted(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    conn = open_db(home)
+    conn.isolation_level = None
+    add_retro(conn, "ra-aaaaaaaa", "failed", 0)  # older than retention.retros: pruned
+    add_retro(conn, "ra-bbbbbbbb", "failed", NOW_MS)  # recent: kept with its archive
+    for retro_id in ("ra-aaaaaaaa", "ra-bbbbbbbb"):
+        for attempt in (1, 2):
+            conn.execute(
+                "INSERT INTO retro_attempts (retro_id, attempt, state, reason, archived_at) "
+                "VALUES (?, ?, 'failed', 'session_failed', 0)",
+                (retro_id, attempt),
+            )
+    dry = prune(capsys, gw, "--dry-run")
+    assert (dry.doc["tables"]["retros"], dry.doc["tables"]["retro_attempts"]) == (1, 2)
+    assert conn.execute("SELECT COUNT(*) FROM retro_attempts").fetchone()[0] == 4
+    run = prune(capsys, gw)
+    assert (run.doc["tables"]["retros"], run.doc["tables"]["retro_attempts"]) == (1, 2)
+    assert {r[0] for r in conn.execute("SELECT retro_id FROM retro_attempts")} == {"ra-bbbbbbbb"}
+
+
 # --- retro_sessions ---------------------------------------------------------------------------
 
 
@@ -487,6 +530,14 @@ def seed_everything(
     )
     add_retro(conn, "ra-aaaaaaaa", "done", 0)
     conn.execute("INSERT INTO retro_starts (day, retro_id) VALUES ('2000-01-01', 'ra-aaaaaaaa')")
+    conn.execute(
+        "INSERT INTO retro_resume_starts (day, retro_id, attempt) "
+        "VALUES ('2000-01-01', 'ra-aaaaaaaa', 2)"
+    )
+    conn.execute(
+        "INSERT INTO retro_attempts (retro_id, attempt, state, reason, archived_at) "
+        "VALUES ('ra-aaaaaaaa', 1, 'failed', 'session_failed', 0)"
+    )
     add_retro_session(conn, "cs-aaaaaaaa", "-gone", "done", NOW_MS)
     conn.execute("INSERT INTO pruned_sessions (session_id, pruned_at) VALUES ('old', 0)")
     conn.close()
@@ -530,6 +581,8 @@ def test_the_dry_run_reports_what_the_real_run_deletes_and_writes_nothing(
         "digests": 2,
         "log_entries": 1,
         "retro_starts": 1,
+        "retro_resume_starts": 1,
+        "retro_attempts": 1,
         "retro_sessions": 1,
         "retro_agents": 0,
         "pruned_sessions": 1,

@@ -1,8 +1,9 @@
-"""The retro's files under the state directory (Order of checks step 15; issue #26).
+"""The retro's files under the state directory (Order of checks steps 14 and 15; issues #26, #44).
 
-``digests/<retro_id>/digest.md`` and ``manifest.json``, ``prompts/<retro_id>/prompt.md``, and the
-path of ``outcomes/<retro_id>.json`` (written by claude-session, never by the tool). Every
-directory is created 0700 and every file 0600 through the gateway, never through a symlink:
+``digests/<retro_id>/digest.md``, ``manifest.json`` and ``context.json`` (step 14, before the
+``pre-retro`` hook: the stored run files a resume reads), ``prompts/<retro_id>/prompt.md`` (step
+15), and the path of ``outcomes/<retro_id>.json`` (written by claude-session, never by the tool).
+Every directory is created 0700 and every file 0600 through the gateway, never through a symlink:
 
 * an existing parent (``digests``, ``prompts``, ``outcomes``) must be a real directory of this
   user with mode exactly 0700; the retro's own directory must not exist yet (a random id never
@@ -31,19 +32,22 @@ from .errors import CliError
 from .fencing import FencedDigest
 from .gateway import DirHandle, Gateway
 from .removal import remove_tree
+from .retrocontext import CONTEXT_NAME
 from .store import DIR_MODE, FILE_MODE
 
 __all__ = [
     "DIGESTS",
     "OUTCOMES",
     "PROMPTS",
+    "DigestFiles",
     "FilesError",
     "RunFiles",
     "delete_local",
     "outcome_path",
     "read_digest",
     "prompt_text",
-    "write_run_files",
+    "write_digest_files",
+    "write_prompt_file",
 ]
 
 DIGESTS = "digests"
@@ -59,6 +63,13 @@ class FilesError(Exception):
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+@dataclass(frozen=True)
+class DigestFiles:
+    digest: str
+    manifest: str
+    context: str
 
 
 @dataclass(frozen=True)
@@ -204,32 +215,45 @@ def check_digest_hash(fenced: FencedDigest) -> None:
         raise CliError("internal", "the digest hash does not match its manifest")
 
 
-def write_run_files(
-    gateway: Gateway, state: str, retro_id: str, run_token: str, fenced: FencedDigest
-) -> RunFiles:
-    """Step 15's files. ``digest_sha256`` of the manifest equals the SHA-256 of the written digest
-    bytes (checked here, an internal error otherwise). Raises ``FilesError`` after removing what
-    this call created."""
+def write_digest_files(
+    gateway: Gateway, state: str, retro_id: str, fenced: FencedDigest, context: bytes
+) -> DigestFiles:
+    """Step 14's files: ``digests/<retro_id>/`` with ``digest.md``, ``manifest.json`` and
+    ``context.json``, written before the ``pre-retro`` hook. ``digest_sha256`` of the manifest
+    equals the SHA-256 of the written digest bytes (checked here, an internal error otherwise).
+    Raises ``FilesError`` after removing what this call created."""
     check_digest_hash(fenced)
     made: list[str] = []
     try:
-        for parent in (DIGESTS, PROMPTS, OUTCOMES):
-            _ensure_parent(gateway, os.path.join(state, parent))
+        _ensure_parent(gateway, os.path.join(state, DIGESTS))
         digest_dir = _make_directory(gateway, os.path.join(state, DIGESTS), retro_id, made)
-        prompt_dir = _make_directory(gateway, os.path.join(state, PROMPTS), retro_id, made)
         _write_file(gateway, digest_dir, "digest.md", fenced.digest_bytes)
         _write_file(gateway, digest_dir, "manifest.json", fenced.manifest_bytes)
-        text = prompt_text(retro_id, run_token, fenced.digest_sha256)
+        _write_file(gateway, digest_dir, CONTEXT_NAME, context)
+    except BaseException:
+        _remove_made(gateway, made)
+        raise
+    return DigestFiles(
+        os.path.join(digest_dir, "digest.md"),
+        os.path.join(digest_dir, "manifest.json"),
+        os.path.join(digest_dir, CONTEXT_NAME),
+    )
+
+
+def write_prompt_file(gateway: Gateway, state: str, retro_id: str, text: str) -> str:
+    """Step 15's file: ``prompts/<retro_id>/prompt.md`` (``prompt_text``); the ``outcomes`` parent
+    is checked or created so claude-session can write there. Raises ``FilesError`` after removing
+    what this call created (the digest directory is not this call's). Returns the prompt path."""
+    made: list[str] = []
+    try:
+        for parent in (PROMPTS, OUTCOMES):
+            _ensure_parent(gateway, os.path.join(state, parent))
+        prompt_dir = _make_directory(gateway, os.path.join(state, PROMPTS), retro_id, made)
         _write_file(gateway, prompt_dir, "prompt.md", text.encode("ascii"))
     except BaseException:
         _remove_made(gateway, made)
         raise
-    return RunFiles(
-        os.path.join(prompt_dir, "prompt.md"),
-        os.path.join(digest_dir, "digest.md"),
-        os.path.join(digest_dir, "manifest.json"),
-        outcome_path(state, retro_id),
-    )
+    return os.path.join(prompt_dir, "prompt.md")
 
 
 def _open_parent(gateway: Gateway, state: str, parent: str) -> DirHandle | None:

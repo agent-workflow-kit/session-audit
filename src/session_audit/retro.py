@@ -270,10 +270,14 @@ def local_day(ctx: Context) -> str:
 
 
 def reserved(ctx: Context, conn: sqlite3.Connection, day: str) -> int:
-    """``reserved(day)`` (Retro lifecycle, Daily limit): the ``retro_starts`` rows of the local day
-    plus the ``digesting`` retros whose lease is live (a run waiting on its ``pre-retro`` hook holds
-    a place; a run whose process died does not). Read only."""
+    """``reserved(day)`` (Retro lifecycle, Daily limit): the ``retro_starts`` and
+    ``retro_resume_starts`` rows of the local day plus the ``digesting`` retros whose lease is live
+    (a run waiting on its ``pre-retro`` hook holds a place; a run whose process died does not).
+    Read only."""
     count = conn.execute("SELECT COUNT(*) FROM retro_starts WHERE day = ?", (day,)).fetchone()[0]
+    count += conn.execute(
+        "SELECT COUNT(*) FROM retro_resume_starts WHERE day = ?", (day,)
+    ).fetchone()[0]
     stamp = int(ctx.gateway.now().timestamp() * 1000)
     for retro_id, *lease in conn.execute(
         "SELECT id, lease_pid, lease_start, lease_expires_at FROM retros "

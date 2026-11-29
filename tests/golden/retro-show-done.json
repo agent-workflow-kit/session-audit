@@ -1,6 +1,8 @@
 {
   "again_of": null,
   "agent_id": null,
+  "attempt": 1,
+  "attempts": [],
   "candidates": [
     {
       "findings": [

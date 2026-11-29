@@ -99,8 +99,7 @@ def test_no_column_is_named_for_conversation_text() -> None:
         (t, c)
         for t, cols in COLUMNS.items()
         for c, _ in cols
-        if TEXT_NAMES.search(c)
-        and (t, c) not in UNTRUSTED | NAMED_FOR_TEXT_BUT_A_HASH
+        if TEXT_NAMES.search(c) and (t, c) not in UNTRUSTED | NAMED_FOR_TEXT_BUT_A_HASH
     ]
     assert offenders == []
 
@@ -657,9 +656,7 @@ def test_migrations_4000_and_4400_apply_in_either_ledger_order(
     base = [m for m in MIGRATIONS if m.number < 4000]
     directory = state_path(tmp_path)
     # a store that took the first of the pair alone: the second one is then applied by the ledger
-    first = open_store(
-        ClockedGateway(), directory, migrations=[*base, by_number[order[0]]]
-    )
+    first = open_store(ClockedGateway(), directory, migrations=[*base, by_number[order[0]]])
     first.close()
     store = open_store(ClockedGateway(), directory)
     try:

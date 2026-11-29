@@ -83,6 +83,7 @@ def hooks_for(tmp_path: Path) -> tuple[HookSettings, Path, Path]:
 # retro_sessions row exists, whether the retro is already final). The patched names are the steps
 # of the order: retrolaunch.Launcher methods and the module functions they call.
 POINTS: list[tuple[str, str, bool, bool]] = [
+    ("write_digest_files", "digesting", False, False),
     ("pre_retro_hook", "digesting", False, False),
     ("mark_running", "digesting", False, False),
     ("write_files", "running", False, False),
@@ -103,8 +104,10 @@ def inject(monkeypatch: pytest.MonkeyPatch, point: str) -> None:
         monkeypatch.setattr(retrolaunch.hooks, "run_hooks", boom)
     elif point == "mark_running":
         monkeypatch.setattr(launcher, "_mark_running", boom)
-    elif point == "write_files":
-        monkeypatch.setattr(retrolaunch.retrofiles, "write_run_files", boom)
+    elif point == "write_digest_files":
+        monkeypatch.setattr(retrolaunch.retrofiles, "write_digest_files", boom)
+    elif point == "write_files":  # step 15's prompt file
+        monkeypatch.setattr(retrolaunch.retrofiles, "write_prompt_file", boom)
     elif point == "start_called":
         monkeypatch.setattr(launcher, "_after_start", boom)
     elif point == "record_session":

@@ -1,4 +1,5 @@
-"""Step 15's files: exact modes, atomic writes, hostile paths and a full disk (issue #26)."""
+"""Steps 14 and 15's files: exact modes, atomic writes, hostile paths and a full disk (issues #26,
+#44)."""
 
 from __future__ import annotations
 
@@ -16,10 +17,18 @@ from session_audit import retrofiles
 from session_audit.errors import CliError
 from session_audit.fencing import FencedDigest
 from session_audit.gateway import SystemGateway
-from session_audit.retrofiles import FilesError, delete_local, remove_digest, write_run_files
+from session_audit.retrofiles import (
+    FilesError,
+    delete_local,
+    prompt_text,
+    remove_digest,
+    write_digest_files,
+    write_prompt_file,
+)
 
 RETRO = "ra-abcdefgh"
 TOKEN = "t" * 32
+CONTEXT = b'{"v":1}\n'
 
 
 def fenced(text: bytes = b"digest text\n") -> FencedDigest:
@@ -27,6 +36,13 @@ def fenced(text: bytes = b"digest text\n") -> FencedDigest:
     manifest = {"retro_id": RETRO, "run_token": TOKEN, "digest_sha256": sha}
     return FencedDigest(
         text, sha, manifest, (json.dumps(manifest) + "\n").encode(), (), "n", "15", 2
+    )
+
+
+def prompt(gateway: Any, state: Path, text: str | None = None) -> str:
+    sha = hashlib.sha256(b"digest text\n").hexdigest()
+    return write_prompt_file(
+        gateway, str(state), RETRO, text if text is not None else prompt_text(RETRO, TOKEN, sha)
     )
 
 
@@ -44,11 +60,13 @@ def mode(path: Path) -> int:
 def test_the_files_are_written_with_exact_modes_and_the_manifest_hash(state: Path) -> None:
     previous = os.umask(0o022)  # the modes are exact whatever the umask is
     try:
-        files = write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
+        files = write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
+        prompt_path = prompt(SystemGateway(), state)
     finally:
         os.umask(previous)
-    digest, manifest, prompt = Path(files.digest), Path(files.manifest), Path(files.prompt)
+    digest, manifest, context = Path(files.digest), Path(files.manifest), Path(files.context)
     assert digest.read_bytes() == b"digest text\n"
+    assert context.read_bytes() == CONTEXT
     assert (
         json.loads(manifest.read_text())["digest_sha256"]
         == hashlib.sha256(digest.read_bytes()).hexdigest()
@@ -61,19 +79,24 @@ def test_the_files_are_written_with_exact_modes_and_the_manifest_hash(state: Pat
         state / "outcomes",
     ):
         assert mode(directory) == 0o700, directory
-    for file in (digest, manifest, prompt):
+    for file in (digest, manifest, context, Path(prompt_path)):
         assert mode(file) == 0o600, file
-    assert not Path(files.outcome).exists()
-    assert files.outcome == str(state / "outcomes" / f"{RETRO}.json")
+    assert not (state / "outcomes" / f"{RETRO}.json").exists()
     assert sorted(p.name for p in (state / "digests" / RETRO).iterdir()) == [
+        "context.json",
         "digest.md",
         "manifest.json",
     ]
 
 
+def test_the_digest_files_alone_create_no_prompt_or_outcome_directory(state: Path) -> None:
+    write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
+    assert sorted(p.name for p in state.iterdir()) == ["digests"]
+
+
 def test_the_prompt_holds_ids_a_token_a_hash_and_relative_paths_only(state: Path) -> None:
-    files = write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
-    assert Path(files.prompt).read_text() == (
+    path = prompt(SystemGateway(), state)
+    assert Path(path).read_text() == (
         f"retro_id: {RETRO}\nrun_token: {TOKEN}\n"
         f"digest_sha256: {hashlib.sha256(b'digest text\n').hexdigest()}\n"
         "inputs:\n- inputs/1/digest.md\n- inputs/1/manifest.json\n"
@@ -84,18 +107,19 @@ def test_an_existing_retro_directory_is_refused_and_left_alone(state: Path) -> N
     (state / "digests" / RETRO).mkdir(parents=True, mode=0o700)
     (state / "digests" / RETRO / "mine").write_text("keep")
     with pytest.raises(FilesError):
-        write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
+        write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
     assert (state / "digests" / RETRO / "mine").read_text() == "keep"
     assert not (state / "prompts" / RETRO).exists()
 
 
-def test_an_existing_prompt_directory_is_refused_and_the_digest_directory_removed(
+def test_an_existing_prompt_directory_is_refused_and_the_digest_directory_kept(
     state: Path,
 ) -> None:
+    write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
     (state / "prompts" / RETRO).mkdir(parents=True, mode=0o700)
     with pytest.raises(FilesError):
-        write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
-    assert not (state / "digests" / RETRO).exists()  # made by this call, removed again
+        prompt(SystemGateway(), state)
+    assert (state / "digests" / RETRO / "context.json").is_file()  # a resume still has its inputs
     assert (state / "prompts" / RETRO).is_dir()  # not made by this call, left
 
 
@@ -105,7 +129,7 @@ def test_a_symlink_at_the_retro_directory_is_never_followed(state: Path, tmp_pat
     (state / "digests").mkdir(mode=0o700)
     (state / "digests" / RETRO).symlink_to(target)
     with pytest.raises(FilesError):
-        write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
+        write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
     assert list(target.iterdir()) == []
     assert (state / "digests" / RETRO).is_symlink()
 
@@ -116,27 +140,39 @@ def test_a_symlinked_parent_is_refused(state: Path, tmp_path: Path, parent: str)
     target.mkdir(mode=0o700)
     (state / parent).symlink_to(target)
     with pytest.raises(FilesError):
-        write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
+        if parent == "digests":
+            write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
+        else:
+            prompt(SystemGateway(), state)
     assert list(target.iterdir()) == []
 
 
 @pytest.mark.parametrize("bad", [0o755, 0o770, 0o500, 0o1700])
-def test_a_parent_with_the_wrong_mode_is_refused_and_not_repaired(state: Path, bad: int) -> None:
-    (state / "prompts").mkdir()
-    (state / "prompts").chmod(bad)
+@pytest.mark.parametrize("parent", ["digests", "prompts"])
+def test_a_parent_with_the_wrong_mode_is_refused_and_not_repaired(
+    state: Path, bad: int, parent: str
+) -> None:
+    (state / parent).mkdir()
+    (state / parent).chmod(bad)
     with pytest.raises(FilesError):
-        write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
-    assert mode(state / "prompts") == bad
+        if parent == "digests":
+            write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
+        else:
+            prompt(SystemGateway(), state)
+    assert mode(state / parent) == bad
 
 
 def test_a_parent_that_is_a_file_is_refused(state: Path) -> None:
     (state / "outcomes").write_text("x")
     with pytest.raises(FilesError):
-        write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
+        prompt(SystemGateway(), state)
+    (state / "digests").write_text("x")
+    with pytest.raises(FilesError):
+        write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
 
 
 @pytest.mark.parametrize("failing", ["open_private", "replace"])
-def test_a_full_disk_removes_what_was_made_and_is_retryable(
+def test_a_full_disk_in_the_digest_files_removes_what_was_made_and_is_retryable(
     state: Path, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
     gateway = SystemGateway()
@@ -145,17 +181,33 @@ def test_a_full_disk_removes_what_was_made_and_is_retryable(
 
     def fail(*args: Any, **kwargs: Any) -> Any:
         calls["n"] += 1
-        if calls["n"] == 2:  # the second file: the first is already in place
+        if calls["n"] == 3:  # the third file: the first two are already in place
             raise OSError(errno.ENOSPC, "No space left on device")
         return real(*args, **kwargs)
 
     monkeypatch.setattr(gateway, failing, fail)
     with pytest.raises(FilesError) as caught:
-        write_run_files(gateway, str(state), RETRO, TOKEN, fenced())
+        write_digest_files(gateway, str(state), RETRO, fenced(), CONTEXT)
     assert caught.value.retryable
     assert not (state / "digests" / RETRO).exists()
-    assert not (state / "prompts" / RETRO).exists()
     assert sorted(p.name for p in (state / "digests").iterdir()) == []
+
+
+def test_a_full_disk_at_the_prompt_removes_the_prompt_and_keeps_the_digest(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = SystemGateway()
+    write_digest_files(gateway, str(state), RETRO, fenced(), CONTEXT)
+
+    def full(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(gateway, "open_private", full)
+    with pytest.raises(FilesError) as caught:
+        prompt(gateway, state)
+    assert caught.value.retryable
+    assert not (state / "prompts" / RETRO).exists()
+    assert (state / "digests" / RETRO / "digest.md").is_file()
 
 
 def test_a_failed_write_leaves_no_temporary_file(
@@ -168,7 +220,7 @@ def test_a_failed_write_leaves_no_temporary_file(
 
     monkeypatch.setattr(gateway, "replace", boom)
     with pytest.raises(FilesError) as caught:
-        write_run_files(gateway, str(state), RETRO, TOKEN, fenced())
+        write_digest_files(gateway, str(state), RETRO, fenced(), CONTEXT)
     assert not caught.value.retryable
     assert [p for p in state.rglob("*") if p.is_file()] == []
 
@@ -189,15 +241,17 @@ def test_a_planted_temporary_file_is_refused(state: Path, monkeypatch: pytest.Mo
 
     monkeypatch.setattr(gateway, "mkdir", mkdir_and_plant)
     with pytest.raises(FilesError):
-        write_run_files(gateway, str(state), RETRO, TOKEN, fenced())
+        write_digest_files(gateway, str(state), RETRO, fenced(), CONTEXT)
     assert not (state / "digests" / RETRO).exists()
 
 
 def test_delete_local_removes_the_prompt_and_the_outcome_and_is_idempotent(state: Path) -> None:
-    files = write_run_files(SystemGateway(), str(state), RETRO, TOKEN, fenced())
-    Path(files.outcome).write_text("{}")
+    write_digest_files(SystemGateway(), str(state), RETRO, fenced(), CONTEXT)
+    prompt(SystemGateway(), state)
+    outcome = Path(retrofiles.outcome_path(str(state), RETRO))
+    outcome.write_text("{}")
     assert delete_local(SystemGateway(), str(state), RETRO)
-    assert not (state / "prompts" / RETRO).exists() and not Path(files.outcome).exists()
+    assert not (state / "prompts" / RETRO).exists() and not outcome.exists()
     assert (state / "digests" / RETRO).is_dir()  # the digest waits for its retention
     assert delete_local(SystemGateway(), str(state), RETRO)
 
@@ -257,7 +311,7 @@ def test_a_digest_that_does_not_match_its_hash_creates_nothing(state: Path) -> N
     )
     for candidate in (wrong_bytes, wrong_manifest):
         with pytest.raises(CliError) as caught:
-            write_run_files(SystemGateway(), str(state), RETRO, TOKEN, candidate)
+            write_digest_files(SystemGateway(), str(state), RETRO, candidate, CONTEXT)
         assert caught.value.code == "internal"
     assert not (state / "digests").exists() and not (state / "prompts").exists()
 

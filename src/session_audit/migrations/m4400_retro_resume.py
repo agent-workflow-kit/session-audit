@@ -3,11 +3,11 @@
 ``retros.attempt`` numbers the attempt the row describes (every stored row is attempt 1) and
 ``retros.context_sha256`` anchors the run context ``digests/<id>/context.json`` (null for a retro
 written before it). ``retro_attempts`` archives the earlier attempts of a resumed retro and
-``retro_resume_starts`` counts the starts of attempts 2 and later in the daily limit (``retro_starts``
-keeps attempt 1: its primary key cannot hold a second start of one retro on one day). No column holds
-anything but an id, a state word, a hash, a count, a day or a time; ``tests/test_store_schema.py``
-pins every column. Nothing writes ``retro_attempts`` or ``retro_resume_starts`` before ``retro
-resume`` lands (PR 2 of #44).
+``retro_resume_starts`` counts the starts of attempts 2 and later in the daily limit
+(``retro_starts`` keeps attempt 1: its primary key cannot hold a second start of one retro on one
+day). No column holds anything but an id, a state word, a hash, a count, a day or a time;
+``tests/test_store_schema.py`` pins every column. Nothing writes ``retro_attempts`` or
+``retro_resume_starts`` before ``retro resume`` lands (PR 2 of #44).
 """
 
 from __future__ import annotations

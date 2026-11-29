@@ -56,6 +56,7 @@ def cs(gw: RetroGateway, tmp_path: Path) -> FakeClaudeSession:
 
 # point -> (state before recovery, whether the retro has a recorded session, whether it is final)
 DOUBLE = {
+    "write_digest_files": ("digesting", False, False),
     "pre_retro_hook": ("digesting", False, False),
     "mark_running": ("digesting", False, False),
     "write_files": ("running", False, False),

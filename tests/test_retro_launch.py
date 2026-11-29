@@ -626,9 +626,9 @@ def test_start_output_with_a_malformed_directory_is_refused_without_forget_or_st
     assert rows(corpus.home, "retro_sessions") == []
     assert keys(cs) == ["start"]  # no exec, no forget, no stop
     assert rows(corpus.home, "retro_starts") == []
-    state = state_dir_of(corpus.home)  # nothing is left behind for a retro that never ran
+    state = state_dir_of(corpus.home)  # the prompt is gone; the digest stays for a resume (#44)
     assert not (state / "prompts" / row["id"]).exists()
-    assert not (state / "digests" / row["id"]).exists()
+    assert (state / "digests" / row["id"] / "context.json").is_file()
 
 
 @pytest.mark.parametrize(
@@ -991,14 +991,14 @@ def test_files_the_step_refused_are_not_deleted(
     session_run(cs)
     mine: list[Path] = []
 
-    def refuse(gateway: Any, state: str, retro_id: str, token: str, fenced: Any) -> Any:
+    def refuse(gateway: Any, state: str, retro_id: str, text: str) -> Any:
         keep = Path(state) / "prompts" / retro_id / "mine"
         keep.parent.mkdir(parents=True, mode=0o700)
         keep.write_text("not the tool's")
         mine.append(keep)
         raise retrofiles.FilesError("a directory of the retro already exists")
 
-    monkeypatch.setattr(retrofiles, "write_run_files", refuse)
+    monkeypatch.setattr(retrofiles, "write_prompt_file", refuse)
     error_of(launch(capsys, gw), 12, "store_unwritable")
     assert mine and mine[0].read_text() == "not the tool's"
 
