@@ -39,6 +39,11 @@
       "name": "claude_session",
       "ok": true,
       "reason": null
+    },
+    {
+      "name": "publish",
+      "ok": false,
+      "reason": "config_invalid"
     }
   ],
   "ok": false,

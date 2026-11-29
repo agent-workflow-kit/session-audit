@@ -1,7 +1,7 @@
 """``retro publish``, the foundations of issue #42: its flags, the checks P1 to P5 of the order of
 checks (interface, Retro publish) and the exits they give. With the default config the only new
 behavior is exit 20 ``publish_disabled``; with a target configured the command still cannot send,
-store, run a hook or start a program (the later steps are not implemented yet).
+store, run a hook or start a program (the later steps are tested in test_retro_publish_dry_run.py).
 
 Every test runs the real CLI in the private environment with a gateway that fails the test on any
 program: a tripwire for "no command started"."""
@@ -57,7 +57,7 @@ class Tripwire(ValidateGateway):
 
     def run(self, argv: Any, **kwargs: Any) -> Any:
         # Recorded before it raises: the raise alone ends as exit 1 ``internal``, which is the
-        # same as the not-implemented seam, so only the record can prove that nothing ran.
+        # same as an unexpected failure, so only the record can prove that nothing ran.
         self.runs.append([str(a) for a in argv])
         raise AssertionError(f"retro publish must not run {list(argv)!r}")
 
@@ -122,14 +122,11 @@ def expect(
         assert body["details"].get("field") == field
 
 
-NOT_IMPLEMENTED = "this command is not implemented yet"
-
-
-def expect_not_implemented(result: Result, gw: Tripwire) -> None:
-    """Past P5, at the seam of the later steps: exit 1 with exactly the not-implemented error
-    (not an ``internal`` error from something that raised), and no program was started."""
-    assert result.code == 1, (result.out, result.err)
-    assert result.error == {"code": "internal", "message": NOT_IMPLEMENTED, "details": {}}
+def expect_past_p5(result: Result, gw: Tripwire) -> None:
+    """Past P5 (and P6): with no such retro in the store the call ends at P7, exit 10, and no
+    program was started."""
+    assert result.code == 10, (result.out, result.err)
+    assert result.error["code"] == "not_found"
     assert gw.runs == []
 
 
@@ -375,12 +372,13 @@ def test_p2_a_broken_store_is_deferred_not_ignored_with_a_target_configured(
     capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
 ) -> None:
     # Only store_newer aborts at P2; any other store error surfaces where the store is first
-    # used (a later step), so the foundations go on to the not-implemented seam.
+    # used (P7), as the store error.
     write_config(home, ONE_TARGET)
     state = state_dir_of(home)
     state.mkdir(parents=True)
     (state / "state.db").write_bytes(b"")
-    expect_not_implemented(publish(capsys, gw, RETRO, stdin=True, stderr=True), gw)
+    result = publish(capsys, gw, RETRO, stdin=True, stderr=True)
+    expect(result, 12, error="failed", reason="store_unwritable")
 
 
 def test_p2_no_store_is_not_created(
@@ -503,7 +501,7 @@ def test_p4_a_dry_run_is_exempt_even_with_yes(
     write_config(home, ONE_TARGET)
     for argv in (["--dry-run"], ["--dry-run", "--yes"]):
         result = publish(capsys, gw, RETRO, *argv)
-        expect_not_implemented(result, gw)  # past P4 and P5: the later steps are not implemented
+        expect_past_p5(result, gw)  # past P4 and P5
 
 
 def test_p4_with_allow_yes_the_call_goes_on_without_a_terminal(
@@ -511,7 +509,7 @@ def test_p4_with_allow_yes_the_call_goes_on_without_a_terminal(
 ) -> None:
     write_config(home, "publish:\n  allow_yes: true\n" + ONE_TARGET.split("publish:\n", 1)[1])
     result = publish(capsys, gw, RETRO, "--yes", "--expect-payload", HASH)
-    expect_not_implemented(result, gw)
+    expect_past_p5(result, gw)
 
 
 # --- P5: a human must be able to answer ----------------------------------------------------------
@@ -533,7 +531,7 @@ def test_p5_both_terminals_pass_the_foundations(
 ) -> None:
     write_config(home, ONE_TARGET)
     result = publish(capsys, gw, RETRO, stdin=True, stderr=True)
-    expect_not_implemented(result, gw)
+    expect_past_p5(result, gw)
 
 
 def test_p5_quiet_does_not_skip_it(
@@ -562,7 +560,7 @@ def test_with_a_target_configured_nothing_is_stored_run_or_written(
     write_config(home, "publish:\n  allow_yes: true\n" + ONE_TARGET.split("publish:\n", 1)[1])
     make_store(home)
     before = untouched(home)
-    expect_not_implemented(publish(capsys, gw, RETRO, *argv, stdin=True, stderr=True), gw)
+    expect_past_p5(publish(capsys, gw, RETRO, *argv, stdin=True, stderr=True), gw)
     assert untouched(home) == before
     assert gw.runs == []
     assert not (state_dir_of(home) / "audit.jsonl").exists()

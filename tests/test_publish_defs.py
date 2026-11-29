@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 import pytest
+from jsonschema import ValidationError
 
 from session_audit import errors, publishdefs
 from session_audit.errors import CliError
@@ -238,3 +239,137 @@ def test_an_unknown_reason_of_another_code_is_still_refused() -> None:
         CliError("failed", "x", details={"reason": "publish_disabled", "retryable": False})
     with pytest.raises(ValueError):
         CliError("refused", "x", details={"reason": "publish_failed"})
+
+
+# --- the definitions that came with the output schema (issue #42, step 2) ------------------------
+
+OUTPUT = json.loads((OWN_SCHEMA_ROOT / "cli" / "retro-publish.json").read_text(encoding="utf-8"))
+
+
+def test_the_pipeline_object_has_exactly_the_counts_of_the_code() -> None:
+    from session_audit.publishtext import PIPELINE_KEYS
+
+    definition = DEFS["publish_pipeline"]
+    assert list(definition["properties"]) == list(PIPELINE_KEYS)
+    assert definition["required"] == list(PIPELINE_KEYS) and len(PIPELINE_KEYS) == 7
+    assert definition["additionalProperties"] is False
+
+
+def test_the_publication_object_has_the_keys_a_run_writes() -> None:
+    from session_audit.publish import publication_document
+
+    document = publication_document(
+        None,
+        retro_id="ra-aaaaaaaa",
+        target="chat",
+        target_type="command",
+        include=("summary",),
+        payload_sha256="a" * 64,
+        payload_bytes=1,
+        actor="human:me",
+        confirmed="prompt",
+        again_of=None,
+    )
+    assert set(document) == set(DEFS["publication"]["properties"])
+    assert set(DEFS["publication"]["required"]) == set(document)
+    validate(document, "session-audit/defs.json#/$defs/publication")
+    assert set(DEFS["publication"]["properties"]["target_type"]["enum"]) == set(
+        publishdefs.TARGET_TYPES
+    )
+    assert set(DEFS["publication"]["properties"]["include"]["items"]["enum"]) == set(
+        publishdefs.INCLUDE_PARTS
+    )
+
+
+def test_the_payload_definition_matches_the_document_the_code_builds() -> None:
+    from session_audit.publishtext import build_payload
+    from session_audit.redact import Redactor
+
+    from .test_publish_payload import retro
+
+    built = build_payload(retro(), "5" * 64, ("summary", "findings", "candidates"), Redactor())
+    document = json.loads(built.payload_json)
+    definition = DEFS["publish_payload"]
+    assert set(definition["properties"]) == set(document) == set(definition["required"])
+    assert definition["properties"]["format"]["const"] == publishdefs.PAYLOAD_FORMAT
+    validate(document, "session-audit/defs.json#/$defs/publish_payload")
+    findings = definition["properties"]["findings"]["anyOf"][0]["items"]
+    assert set(findings["properties"]) == set(document["findings"][0])
+    candidates = definition["properties"]["candidates"]["anyOf"][0]["items"]
+    assert set(candidates["properties"]) == set(document["candidates"][0])
+
+
+def test_the_untrusted_fields_of_the_payload_are_marked() -> None:
+    definition = DEFS["publish_payload"]["properties"]
+    assert definition["body"]["x-untrusted"] is True
+    assert definition["summary"]["anyOf"][0]["x-untrusted"] is True
+    finding = definition["findings"]["anyOf"][0]["items"]["properties"]
+    assert finding["title"]["x-untrusted"] and finding["detail"]["x-untrusted"]
+    candidate = definition["candidates"]["anyOf"][0]["items"]["properties"]
+    assert candidate["target_hint"]["x-untrusted"] and candidate["proposal"]["x-untrusted"]
+    assert OUTPUT["properties"]["payload"]["x-untrusted"] is True
+    assert DEFS["publication"]["properties"]["ref"]["anyOf"][0]["x-untrusted"] is True
+
+
+def test_the_output_enums_are_the_ones_the_code_produces() -> None:
+    from session_audit import publish
+
+    assert OUTPUT["properties"]["would_refuse"]["enum"] == [
+        None,
+        "already_running",
+        "previous_unknown",
+        "publish_limit",
+    ]
+    assert set(OUTPUT["properties"]["warnings"]["items"]["enum"]) == {
+        "retro_superseded",
+        "publish_ref_ignored",
+        "audit_incomplete",
+    }
+    decided = {"already_running", "previous_unknown", "publish_limit"}
+    assert decided <= set(publish.DECISIONS)
+    assert set(publish.DECISIONS) - decided == {"already"}
+
+
+def test_a_dry_run_document_needs_its_extra_keys_and_a_real_one_may_not_have_them() -> None:
+    base = {
+        "dry_run": True,
+        "already": False,
+        "retro": {"id": "ra-aaaaaaaa", "key": "a" * 64, "superseded": False},
+        "payload_sha256": "a" * 64,
+        "payload_bytes": 5,
+        "pipeline": dict.fromkeys(
+            ("redacted", "mentions", "html", "images", "links", "slash_lines", "markers"), 0
+        ),
+        "publication": {
+            "id": None,
+            "retro_id": "ra-aaaaaaaa",
+            "target": "chat",
+            "target_type": "command",
+            "state": None,
+            "reason": None,
+            "payload_sha256": "a" * 64,
+            "payload_bytes": 5,
+            "payload_format": 1,
+            "include": ["summary"],
+            "again_of": None,
+            "actor": "human:me",
+            "confirmed": "prompt",
+            "ref": None,
+            "created_at": None,
+            "finished_at": None,
+        },
+        "would_refuse": None,
+        "warnings": [],
+    }
+    schema = "session-audit/cli/retro-publish.json"
+    with pytest.raises(ValidationError):
+        validate(base, schema)  # a dry run carries payload and publish_remaining
+    validate({**base, "payload": "x", "publish_remaining": 3}, schema)
+    real = {**base, "dry_run": False}
+    validate(real, schema)
+    with pytest.raises(ValidationError):
+        validate({**real, "payload": "x"}, schema)
+    with pytest.raises(ValidationError):
+        validate({**real, "would_refuse": "publish_limit"}, schema)
+    with pytest.raises(ValidationError):
+        validate({**base, "payload": "x", "publish_remaining": 3, "extra": 1}, schema)

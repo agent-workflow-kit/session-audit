@@ -24,7 +24,8 @@
               "plugin",
               "claude_session",
               "probe_kinds",
-              "probe_sandbox"
+              "probe_sandbox",
+              "publish"
             ]
           },
           "ok": {
@@ -45,7 +46,9 @@
                   "claude_session_missing",
                   "claude_session_too_old",
                   "probe_failed",
-                  "sandbox_unavailable"
+                  "sandbox_unavailable",
+                  "target_unsafe",
+                  "link_unsupported"
                 ]
               },
               {
@@ -104,7 +107,8 @@
           "sandbox_lowered",
           "env_file_unsafe",
           "claude_session_missing",
-          "agent_spawn_too_old"
+          "agent_spawn_too_old",
+          "publish_unknown"
         ]
       },
       "maxItems": 16,
