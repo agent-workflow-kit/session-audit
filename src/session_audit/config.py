@@ -120,7 +120,9 @@ _TARGET_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}", _ASCII)
 # prefix of the four variables the tool sets itself.
 _ENV_DENIED = re.compile(
     r"LD_.*|DYLD_.*|.*_PRELOAD|PYTHON.*|BASH_ENV|ENV|IFS|NODE_OPTIONS|PERL5LIB|RUBYOPT|GIT_.*"
-    r"|SSH_AUTH_SOCK|.*_[Pp][Rr][Oo][Xx][Yy]",
+    r"|SSH_AUTH_SOCK|.*_[Pp][Rr][Oo][Xx][Yy]"
+    r"|GLIBC_TUNABLES|PERL5OPT|PERLLIB|RUBYLIB|NODE_PATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS"
+    r"|JDK_JAVA_OPTIONS|GCONV_PATH|LOCPATH|NLSPATH|HOSTALIASES|MALLOC_.*",
     _ASCII,
 )
 _ENV_OWN_PREFIX = "SESSION_AUDIT_"
