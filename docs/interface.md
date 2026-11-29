@@ -1207,6 +1207,19 @@ def cleanup_agent(ra):                            # ra: a retro_agents row; idem
 - agent-spawn's `teardown` closes the agent's dead window, deletes agent-spawn's copies of the prompt and inputs (which a launch that failed before a session existed keeps until teardown) and tombstones the agent; agent-spawn's own `pre-teardown` hooks may veto it, which leaves the row `pending`.
 - `prune` removes `retro_agents` rows that are `done` or `skipped`, and `pending` rows older than 400 days, and counts them in `tables.retro_agents`.
 
+### Implementation notes
+
+Conservative readings the implementation took where this section leaves room.
+
+- The mode checks (`mode_unsupported`, the terminal gate, `--max-turns`) run after the scope-flag check, so a bad scope flag is reported first.
+- `--timeout` of the launch is floored to whole seconds (at least 1), the grammar of agent-spawn's duration flag.
+- `post-attention` carries no `mode`: its schema is unchanged, and the retro it names carries the mode.
+- A `launch_failed` envelope whose `lower_error.end_reason` is not a valid reason word ends `agent_spawn_error`, not `session_not_started`.
+- A run number that is not known (ids scraped from a failed call, confirmed by `show`) is never refunded: `never_reached_model` needs both the session id and the run.
+- A deferred launch that exits 0 with invalid ids records nothing, even when the agent id alone is valid; the retro ends `agent_spawn_error` and recovery finds nothing to clean.
+- `config.example.yaml` lists `harness.agent_spawn_cmd` from the first release that has the key (the parity test requires every key).
+
+
 ### Store and outputs
 
 Migration 4000 (additive; the schema files change in the same PR as the code, because the parity tests pin them to the code). This is a deliberate exception to "interface first" in CLAUDE.md: the Schema changes block below is the specified interface, and `tests/test_errors.py`, the config tests and `tests/test_store_schema.py` pin the schema enums, keys and store columns to the code, so schema files and code land together in PR 1 of plan.md:
