@@ -26,6 +26,7 @@ from collections.abc import Sequence
 
 from .base import Migration
 from .m800_initial_schema import MIGRATION as M800
+from .m4000_interactive_retro import MIGRATION as M4000
 
 MIGRATIONS: tuple[Migration, ...] = (
     M800,
@@ -38,6 +39,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     # #27: 2700
     # #29: 2900
     # #31: 3100
+
+    # #40 interactive retro: 4000
+    M4000,
 )
 
 
