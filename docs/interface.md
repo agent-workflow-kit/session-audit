@@ -1219,7 +1219,6 @@ Conservative readings the implementation took where this section leaves room.
 - A deferred launch that exits 0 with invalid ids records nothing, even when the agent id alone is valid; the retro ends `agent_spawn_error` and recovery finds nothing to clean.
 - `config.example.yaml` lists `harness.agent_spawn_cmd` from the first release that has the key (the parity test requires every key).
 
-
 ### Store and outputs
 
 Migration 4000 (additive; the schema files change in the same PR as the code, because the parity tests pin them to the code). This is a deliberate exception to "interface first" in CLAUDE.md: the Schema changes block below is the specified interface, and `tests/test_errors.py`, the config tests and `tests/test_store_schema.py` pin the schema enums, keys and store columns to the code, so schema files and code land together in PR 1 of plan.md:
