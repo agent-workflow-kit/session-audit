@@ -31,11 +31,12 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from .. import asversion, plugins
+from .. import asversion, lease, plugins, publishtarget
 from ..command import Command, Context
 from ..config import (
     DEFAULT_AGENT_SPAWN_CMD,
     DEFAULT_CLAUDE_SESSION_CMD,
+    CommandTarget,
     ConfigIssue,
     home_dir,
     profile_issues,
@@ -51,7 +52,7 @@ from ..retroartifact import bundled_marker
 from ..retrorecovery import planned
 from ..sessionquery import read_store, whole_ms
 from ..store import StoreStatus, inspect_store, wal_without_shm
-from . import cron
+from . import cron, retro_publish
 
 PRICE_MAX_AGE_DAYS = 180
 DAY_MS = 86_400_000
@@ -76,6 +77,7 @@ WARNING_ORDER = (
     "env_file_unsafe",
     "claude_session_missing",
     "agent_spawn_too_old",
+    "publish_unknown",
 )
 
 
@@ -229,6 +231,7 @@ class Facts:
     interval_minutes: int | None = None
     unrecovered: bool = False
     cleanup_incomplete: bool = False
+    publish_unknown: bool = False
 
 
 def _meta(conn: sqlite3.Connection, key: str) -> object:
@@ -277,9 +280,31 @@ def _read_facts(ctx: Context) -> Facts:
                 ).fetchone()
                 is not None
             )
+        if "retro_publications" in tables:
+            facts.publish_unknown = _publish_unknown(conn, gateway)
         return facts
 
     return read_store(ctx, work)
+
+
+def _publish_unknown(conn: sqlite3.Connection, gateway: Gateway) -> bool:
+    """An ``unknown`` publication newer than every ``published`` one of its pair (the rule of
+    ``previous_unknown``), or a ``sending`` row whose lease is not live (a run that died)."""
+    unknown = conn.execute(
+        "SELECT 1 FROM retro_publications u WHERE u.state = 'unknown' AND NOT EXISTS ("
+        "SELECT 1 FROM retro_publications p WHERE p.retro_id = u.retro_id AND p.target = u.target "
+        "AND p.state = 'published' AND (p.created_at > u.created_at "
+        "OR (p.created_at = u.created_at AND p.id > u.id))) LIMIT 1"
+    ).fetchone()
+    if unknown is not None:
+        return True
+    for pid, start, expires in conn.execute(
+        "SELECT lease_pid, lease_start, lease_expires_at FROM retro_publications "
+        "WHERE state = 'sending'"
+    ):
+        if not lease.is_live(gateway, lease.LeaseState(pid, start, expires)):
+            return True
+    return False
 
 
 def _unreadable(ctx: Context, report: Report, exc: CliError) -> None:
@@ -324,9 +349,41 @@ def _store(ctx: Context, report: Report) -> Facts | None:
     return facts
 
 
+def _publish(ctx: Context, report: Report, invalid: str | None) -> None:
+    """The ``publish`` check: the target checks of Retro publish, Targets, on every configured
+    target, without starting a command. A ``file`` target's directory is also probed (the one file
+    ``validate`` writes). ``target_unsafe`` wins over ``link_unsupported``."""
+    targets = ctx.settings.publish.targets
+    if invalid is not None:
+        report.add("publish", invalid)
+        return
+    if not targets:
+        report.add("publish")
+        return
+    if ctx.config_issues:
+        # ``publish.targets`` is an exec-bearing key: under an unsafe config no target is checked.
+        report.add("publish", "config_unsafe")
+        return
+    home = home_dir(os.environ)
+    found: set[str] = set()
+    for target in targets.values():
+        if isinstance(target, CommandTarget):
+            reason = publishtarget.check_command(ctx.gateway, target.argv, home)
+        else:
+            reason = publishtarget.probe_directory(
+                ctx.gateway, target.directory, retro_publish.refused(ctx), home
+            )
+        if reason is not None:
+            found.add(reason)
+    reason = "target_unsafe" if "target_unsafe" in found else next(iter(found), None)
+    report.add("publish", reason)
+
+
 def _warn_retro_state(report: Report, facts: Facts | None) -> None:
     if facts is None:
         return
+    if facts.publish_unknown:
+        report.warn("publish_unknown")
     if facts.unrecovered:
         report.warn("retros_unrecovered")
     if facts.cleanup_incomplete:
@@ -513,6 +570,7 @@ def build_report(ctx: Context, args: argparse.Namespace) -> Report:
     _claude_session(ctx, report, command)
     spawn = ctx.settings.harness.agent_spawn_cmd if not ctx.config_issues else DEFAULT_AS
     _agent_spawn(ctx, report, spawn)
+    _publish(ctx, report, invalid)
     if args.probe:
         _probe(ctx, report)
 

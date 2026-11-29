@@ -150,3 +150,77 @@ def test_an_attribute_error_of_the_gateway_is_not_swallowed(
     monkeypatch.setattr(gw, "write_stderr", boom)
     with pytest.raises(AttributeError):
         Context(gateway=gw, out=Output()).stderr_raw("x")
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["<U+U+0041>", "<U+41>", "<U+0041", "<U+zzzz>", "x<U+", "<U+003c>", "<U+200B", "a<U+ b"],
+    ids=["double", "short", "open", "nonhex", "bare", "lower", "unclosed", "space"],
+)
+def test_a_forged_or_partial_marker_is_refused_by_both_raw_writers(line: str) -> None:
+    gw = FakeGateway()
+    stdout = io.StringIO()
+    ctx = Context(gateway=gw, out=Output(lambda: stdout))
+    with pytest.raises(ValueError):
+        ctx.stderr_raw(line)
+    with pytest.raises(ValueError):
+        ctx.say_raw(line)
+    assert gw.stderr_raw == [] and stdout.getvalue() == ""
+
+
+def test_a_whole_marker_and_a_tool_marker_are_written_as_they_are() -> None:
+    gw = FakeGateway()
+    stdout = io.StringIO()
+    ctx = Context(gateway=gw, out=Output(lambda: stdout))
+    ctx.stderr_raw("a <U+200B> b <run split>")
+    ctx.say_raw("a <U+E0041> b")
+    assert gw.stderr_raw == ["a <U+200B> b <run split>\n"]
+    assert stdout.getvalue() == "a <U+E0041> b\n"
+
+
+# --- review round 1: raw lines are never re-encoded with replacement ----------------------------
+
+_LINE = "café › ‹U+00E9› � 中"
+
+
+def _latin1() -> tuple[io.BytesIO, io.TextIOWrapper]:
+    raw = io.BytesIO()
+    return raw, io.TextIOWrapper(raw, encoding="latin-1", newline="\n")
+
+
+def test_say_raw_writes_the_utf8_bytes_whatever_the_stream_encoding() -> None:
+    raw, stream = _latin1()
+    ctx = Context(gateway=FakeGateway(), out=Output(lambda: stream))
+    ctx.say_raw(_LINE)
+    assert raw.getvalue() == (_LINE + "\n").encode()
+
+
+def test_say_raw_keeps_the_text_layer_in_order_with_earlier_writes() -> None:
+    raw, stream = _latin1()
+    ctx = Context(gateway=FakeGateway(), out=Output(lambda: stream))
+    ctx.say("first")
+    ctx.say_raw("中")
+    ctx.say("last")
+    assert raw.getvalue() == b"first\n" + "中\n".encode() + b"last\n"
+
+
+def test_say_raw_on_a_stream_without_a_buffer_writes_the_text() -> None:
+    stream = io.StringIO()
+    Context(gateway=FakeGateway(), out=Output(lambda: stream)).say_raw(_LINE)
+    assert stream.getvalue() == _LINE + "\n"
+
+
+def test_the_system_gateway_writes_stderr_as_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw, stream = _latin1()
+    monkeypatch.setattr(sys, "stderr", stream)
+    SystemGateway().write_stderr(_LINE + "\n")
+    assert raw.getvalue() == (_LINE + "\n").encode()
+
+
+def test_the_system_gateway_writes_stderr_text_when_there_is_no_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stream)
+    SystemGateway().write_stderr(_LINE + "\n")
+    assert stream.getvalue() == _LINE + "\n"

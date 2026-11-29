@@ -41,6 +41,11 @@
       "reason": null
     },
     {
+      "name": "publish",
+      "ok": true,
+      "reason": null
+    },
+    {
       "name": "probe_kinds",
       "ok": false,
       "reason": "probe_failed"

@@ -10,6 +10,7 @@ from columns only: no artifact is decoded, so a row carries no model text.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -25,10 +26,12 @@ __all__ = [
     "resolve_retro",
     "resolve_retros",
     "superseded",
+    "superseded_by",
     "with_superseded",
 ]
 
 MAX_PREFIX_MATCHES = 20
+_RETRO_ID = re.compile(r"ra-[a-z2-7]{8}", re.ASCII)
 _ID_GLOB = "ra-[a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]"
 _PAGE = 200
 
@@ -101,6 +104,20 @@ def superseded(conn: sqlite3.Connection, retro_id: str) -> bool:
         f"SELECT {SUPERSEDED_SQL} FROM retros r WHERE r.id = ?", (retro_id,)
     ).fetchone()
     return bool(row and row[0])
+
+
+def superseded_by(conn: sqlite3.Connection, retro_id: str) -> str | None:
+    """The id of the newest later ``done`` retro with the same key and a usable artifact (the one
+    that supersedes ``retro_id``), None when there is none."""
+    row = conn.execute(
+        "SELECT n.id FROM retros r JOIN retros n ON n.key = r.key AND n.state = 'done' "
+        f"AND {_ARTIFACT_OK.format(r='n')} "
+        "AND (n.created_at > r.created_at OR (n.created_at = r.created_at AND n.id > r.id)) "
+        "WHERE r.id = ? ORDER BY n.created_at DESC, n.id DESC LIMIT 1",
+        (retro_id,),
+    ).fetchone()
+    found = None if row is None else row[0]
+    return found if isinstance(found, str) and _RETRO_ID.fullmatch(found) else None
 
 
 def with_superseded(conn: sqlite3.Connection, retro: dict[str, Any]) -> dict[str, Any]:

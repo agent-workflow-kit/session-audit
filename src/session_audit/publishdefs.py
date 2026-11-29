@@ -5,6 +5,7 @@ Pure constants: ``tests/test_publish_defs.py`` pins ``schemas/defs.json`` to the
 from __future__ import annotations
 
 PAYLOAD_FORMAT = "session-audit.publish/1"
+PAYLOAD_FORMAT_NUMBER = 1  # ``retro_publications.payload_format``
 STATES = ("sending", "published", "failed", "unknown", "canceled")
 FINAL_STATES = ("published", "failed", "unknown", "canceled")
 
