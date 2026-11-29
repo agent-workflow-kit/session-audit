@@ -30,6 +30,9 @@ harness:
   enabled: auto
   # Command name of claude-session (binding A).
   claude_session_cmd: claude-session
+  # Command name of agent-spawn (binding A). Used only by `retro run --mode interactive` and by the
+  # cleanup of the agents it created; with no interactive run it is never called.
+  agent_spawn_cmd: agent-spawn
 
 # Price table, USD per million tokens per model (exact name, else longest prefix).
 # Extends the bundled table; validate warns when as_of is older than 180 days.

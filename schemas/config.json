@@ -90,6 +90,14 @@
           "pattern": "^[A-Za-z0-9._/+-]{1,256}(?![\\s\\S])",
           "description": "Binding A command name.",
           "default": "claude-session"
+        },
+        "agent_spawn_cmd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9._/+-]{1,256}(?![\\s\\S])",
+          "description": "Binding A command name of agent-spawn (only retro run --mode interactive and the cleanup of its agents call it).",
+          "default": "agent-spawn"
         }
       },
       "required": [],

@@ -39,7 +39,6 @@ MIGRATIONS: tuple[Migration, ...] = (
     # #27: 2700
     # #29: 2900
     # #31: 3100
-
     # #40 interactive retro: 4000
     M4000,
 )

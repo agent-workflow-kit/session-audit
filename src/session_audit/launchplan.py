@@ -55,8 +55,10 @@ __all__ = [
     "Launch",
     "LaunchPlan",
     "Plan",
+    "check_plan",
     "launch_flags",
     "parse_plan",
+    "parse_plan_document",
     "plan_check",
     "plan_flags",
     "project_dir_name",
@@ -227,6 +229,7 @@ class Plan:
     origins: dict[str, str]
     would_refuse: str | None
     would_fail: str | None
+    mode: str = ""  # "headless" or "interactive" (the interactive plan check requires the latter)
 
 
 def _need(document: dict[str, Any], key: str) -> Any:
@@ -265,7 +268,13 @@ def parse_plan(text: str) -> Plan:
     """The plan of ``start --dry-run --json`` output, or ``harness.Invalid``. Strict JSON
     (duplicate keys, NaN and Infinity refused); a field the check reads that is missing or has
     the wrong type is invalid; so is a document that is not a dry-run plan."""
-    document = _obj(strict_loads(text))
+    return parse_plan_document(strict_loads(text))
+
+
+def parse_plan_document(value: Any) -> Plan:
+    """``parse_plan`` of a document that was already parsed (the ``session_plan`` member of
+    agent-spawn's dry run is claude-session's plan verbatim)."""
+    document = _obj(value)
     if _need(document, "dry_run") is not True:
         raise Invalid("not a dry-run plan")
     profile = _obj(_need(document, "profile"))
@@ -300,6 +309,7 @@ def parse_plan(text: str) -> Plan:
         origins=dict(origins),
         would_refuse=refuse,
         would_fail=fail,
+        mode=document["mode"] if isinstance(document.get("mode"), str) else "",
     )
 
 
@@ -475,6 +485,14 @@ def _interpret(result: CallResult, settings: RetroSettings) -> LaunchPlan:
         or (result.returncode == 0 and (plan.would_fail or plan.would_refuse))
     ):
         raise claude_session_error()
+    return check_plan(plan, settings)
+
+
+def check_plan(plan: Plan, settings: RetroSettings) -> LaunchPlan:
+    """The rules of Retro launch item 1 on a parsed plan (the same for ``start --dry-run`` and
+    for the ``session_plan`` of agent-spawn's dry run): a refusal is ``claude_session_error``, a
+    failing validation ``session_not_started``, any safety setting that differs
+    ``launch_settings_mismatch``."""
     if plan.would_refuse is not None:
         raise claude_session_error()  # a new session cannot be refused
     if plan.would_fail is not None:

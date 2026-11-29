@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Fake agent-spawn for tests. Scripted per test; the format is in tests/fake_agent_spawn.py.
+
+PROPOSED INTERFACE, NOT YET REAL. Everything the interactive retro needs of agent-spawn that no
+agent-spawn release has yet is implemented here exactly as docs/design.md (Interactive retro,
+agent-spawn requirements) proposes it (requested in agent-workflow-kit/agent-spawn#132):
+
+- ``launch --tools <name>...`` (ask A1);
+- ``launch --defer-placement`` (ask A2): prints {"agent": <agent object>} with the run pending;
+- ``place <agent_id> [--wait] [--json]`` (ask A2): prints the result object of ``launch --wait``.
+
+The rest (``--version``, ``launch [--dry-run]``, ``show``, ``teardown``) follows agent-spawn 0.38.2
+(tests/schemas/agent-spawn). Standard library only, so it runs under any python3. It prints exactly
+what the scenario says; the test helper validates every scripted document against agent-spawn's
+pinned schemas when the scenario is written, and records what was printed in the call log.
+
+Environment:
+  FAKE_AGENT_SPAWN_SCENARIO  path of the scenario JSON file (required)
+  FAKE_AGENT_SPAWN_LOG       path of the call log, JSON lines (required)
+
+Scenario: {"<key>": [step, ...]} where key is the subcommand (``launch``, ``place``, ``show``,
+``teardown``), ``launch --dry-run`` or ``launch --defer-placement`` when that flag is given, or
+``--version``. The nth call with a key gets step n; calls past the last repeat the last step. A
+step is {"stdout": <json or text>, "stderr": text, "exit": int, "sleep": seconds (before
+printing), "sleep_after": seconds (after printing and flushing, before the call is logged as done),
+"ignore_term": bool (SIGTERM is ignored), "on_term": {"stdout": ..., "exit": int} (SIGTERM prints
+that document and exits with that code at once: what a ``place --wait`` does when it forwards
+SIGTERM along the cancellation chain), "pid_file": path (the pid is written there before the
+sleep), "stdin": bool (read and log stdin), "write_files": {path: text}}.
+
+``show`` also takes the key ``show <agent id>``: its steps answer only calls for that agent (counted
+separately), so a test scripts a different document per agent.
+
+Grammar: the commands launch, place, show and teardown follow agent-spawn's argument grammar
+(argparse, no abbreviations): the global flags (--json, --config, --state-dir, --verbose, --quiet,
+--yes, --actor, --decision-id) are accepted after the subcommand; a flag the command does not have,
+a missing value, a missing or extra positional is exit 2 with ``agent-spawn: error: ...`` on
+stderr (and the error envelope on stdout when --json is anywhere in argv). A refused call is
+logged under the key ``<usage>`` and consumes no step. Other commands are not checked.
+
+Call log: one line per call when it starts (key, argv, pid, id, stdin, ``printed``: null), a
+``{"stdin_of": <id>, "stdin": text}`` line when the step reads stdin, and a
+``{"done": <id>, "printed": {...}}`` line once its output is written, so a call killed while it
+sleeps never shows as printed. The nth-call count and the log append are one locked step.
+"""
+
+import fcntl
+import json
+import os
+import re
+import signal
+import sys
+import time
+
+UNSCRIPTED = 99
+USAGE = 2
+
+NO_VALUE, ONE_VALUE, MANY_VALUES = 0, 1, "+"
+GLOBAL_FLAGS = {
+    "--json": 0, "--config": 1, "--state-dir": 1, "--verbose": 0, "--quiet": 0, "--yes": 0,
+    "--actor": 1, "--decision-id": 1,
+}
+LAUNCH_FLAGS = {
+    "--kind": 1, "--mode": 1, "--skill": 1, "--plugin-dir": 1, "--model": 1, "--timeout": 1,
+    "--max-turns": 1, "--permission-profile": 1, "--sandbox": 1, "--setting-sources": 1,
+    "--reads-third-party": 0, "--env-allow": 1, "--env-allowlist-only": 1, "--auto-exit": 0,
+    "--no-auto-exit": 0, "--implicit-done": 0, "--no-implicit-done": 0, "--repo": 1,
+    "--worktree": 1, "--branch": 1, "--base": 1, "--ref": 1, "--detach": 0, "--worktree-name": 1,
+    "--no-bootstrap": 0, "--copy-env": 0, "--cwd": 1, "--prompt": 1, "--prompt-file": 1,
+    "--input-file": 1, "--placement": 1, "--term-placement": 1, "--name": 1, "--label": 1,
+    "--promote": 0, "--no-promote": 0, "--ephemeral": 0, "--wait": 0, "--wait-timeout": 1,
+    "--result-file": 1, "--hook": 1, "--override-escalation": 0, "--dry-run": 0,
+    # proposed (no agent-spawn release has them yet; design.md, agent-spawn requirements)
+    "--tools": "+", "--defer-placement": 0,
+}
+# command -> (flags of its own, fewest positionals, most positionals)
+COMMANDS = {
+    "launch": (LAUNCH_FLAGS, 0, 0),
+    "place": ({"--wait": 0, "--wait-timeout": 1, "--result-file": 1}, 1, 1),  # proposed
+    "show": ({"--no-liveness": 0}, 1, 1),
+    "teardown": ({"--dry-run": 0, "--force": 0}, 1, 1),
+}
+NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
+def is_option(token):
+    return token.startswith("-") and len(token) > 1 and not NEGATIVE_NUMBER.match(token)
+
+
+def grammar_error(argv):
+    """The usage error message for ``argv``, or None when the call is well formed."""
+    if not argv:
+        return "the following arguments are required: <command>"
+    if argv[0] in ("--version", "-h", "--help"):
+        return None
+    if is_option(argv[0]):
+        return "unrecognized arguments: " + argv[0]
+    sub, rest = argv[0], argv[1:]
+    if sub not in COMMANDS:
+        return None  # not checked
+    own, fewest, most = COMMANDS[sub]
+    flags = {**GLOBAL_FLAGS, **own}
+    positionals = []
+    unknown = []
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if token == "--":
+            if most == 0:
+                return "unrecognized arguments: --"
+            positionals.extend(rest[index + 1 :])
+            break
+        if not is_option(token):
+            positionals.append(token)
+            index += 1
+            continue
+        name, equals, _ = token.partition("=") if token.startswith("--") else (token, "", "")
+        if name == "--version" and not equals:
+            return None
+        if name not in flags:
+            unknown.append(token)
+            index += 1
+            continue
+        arity = flags[name]
+        if arity == NO_VALUE:
+            if equals:
+                return "argument %s: ignored explicit argument" % name
+            index += 1
+        elif equals:
+            index += 1
+        else:
+            values = 0
+            index += 1
+            while index < len(rest) and not is_option(rest[index]) and rest[index] != "--":
+                values += 1
+                index += 1
+                if arity == ONE_VALUE:
+                    break
+            if values == 0:
+                return "argument %s: expected %s argument" % (
+                    name, "at least one" if arity == MANY_VALUES else "one"
+                )
+    if unknown:
+        return "unrecognized arguments: " + " ".join(unknown)
+    if len(positionals) < fewest:
+        return "the following arguments are required: agent_id"
+    if len(positionals) > most:
+        return "unrecognized arguments: " + " ".join(positionals[most:])
+    return None
+
+
+def call_key(argv):
+    if "--version" in argv:
+        return "--version"
+    words = [a for a in argv if not a.startswith("-")]
+    if not words:
+        return ""
+    sub = words[0]
+    if sub == "launch" and "--dry-run" in argv:
+        return "launch --dry-run"
+    if sub == "launch" and "--defer-placement" in argv:
+        return "launch --defer-placement"
+    return sub
+
+
+def append(path, entry):
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_line(path, entry)
+
+
+def write_line(path, entry):
+    """Append one log line whole; the terminating signals wait until the line is complete."""
+    data = (json.dumps(entry) + "\n").encode("utf-8")
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+        finally:
+            os.close(fd)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def log_start(log_path, key, argv, entry):
+    """Count the earlier calls with ``key`` and append this call's line, as one locked step."""
+    with open(log_path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        seen = 0
+        if os.path.exists(log_path):
+            with open(log_path, encoding="utf-8") as handle:
+                for line in handle:
+                    if json.loads(line).get("key") == key:
+                        seen += 1
+        write_line(log_path, entry)
+    return seen
+
+
+def refuse(log_path, argv, message):
+    sys.stderr.write("agent-spawn: error: %s\n" % message)
+    text = ""
+    if "--json" in argv:
+        error = {
+            "code": "usage", "message": message, "reason": None, "agent_id": None, "tool": None,
+            "lower_code": None, "lower_error": None, "details": None, "candidates": [],
+            "hook": None, "hook_stderr": None, "decision_ids": [],
+        }
+        text = json.dumps({"error": error}) + "\n"
+        sys.stdout.write(text)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    entry = {"key": "<usage>", "argv": argv, "pid": os.getpid(), "stdin": None}
+    entry["printed"] = {"stdout": text, "exit": USAGE}
+    append(log_path, entry)
+    return USAGE
+
+
+def as_text(stdout):
+    return stdout if isinstance(stdout, str) else json.dumps(stdout)
+
+
+def main(argv):
+    scenario_path = os.environ["FAKE_AGENT_SPAWN_SCENARIO"]
+    log_path = os.environ["FAKE_AGENT_SPAWN_LOG"]
+    with open(scenario_path, encoding="utf-8") as handle:
+        scenario = json.load(handle)
+    message = grammar_error(argv)
+    if message is not None:
+        return refuse(log_path, argv, message)
+    key = call_key(argv)
+    if key == "show":
+        # A step list for one agent ("show ag-aaaaaaaa") wins over the plain "show" list.
+        words = [a for a in argv[argv.index("show") + 1 :] if not a.startswith("-")]
+        if words and "show " + words[0] in scenario:
+            key = "show " + words[0]
+    call_id = "%d-%d" % (os.getpid(), time.time_ns())
+    entry = {"key": key, "argv": argv, "pid": os.getpid(), "id": call_id, "stdin": None}
+    steps = scenario.get(key)
+    if not steps:
+        entry["printed"] = {"stdout": "", "exit": UNSCRIPTED}
+        log_start(log_path, key, argv, entry)
+        sys.stderr.write("fake agent-spawn: no step scripted for %r\n" % key)
+        return UNSCRIPTED
+    entry["printed"] = None
+    seen = log_start(log_path, key, argv, entry)
+    step = steps[min(seen, len(steps) - 1)]
+    if step.get("stdin"):
+        append(log_path, {"stdin_of": call_id, "stdin": sys.stdin.read()})
+    text = as_text(step.get("stdout", ""))
+    on_term = step.get("on_term")
+    if step.get("ignore_term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    elif on_term is not None:
+
+        def terminated(_signum, _frame):
+            said = as_text(on_term.get("stdout", ""))
+            sys.stdout.write(said)
+            sys.stdout.flush()
+            append(log_path, {"done": call_id, "printed": {"stdout": said, "exit": on_term.get("exit", 0)}, "by": "SIGTERM"})
+            os._exit(on_term.get("exit", 0))
+
+        signal.signal(signal.SIGTERM, terminated)
+    if step.get("pid_file"):
+        with open(step["pid_file"], "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+    if step.get("sleep"):
+        time.sleep(step["sleep"])
+    for path, content in step.get("write_files", {}).items():
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    sys.stderr.write(step.get("stderr", ""))
+    sys.stderr.flush()
+    if step.get("sleep_after"):
+        time.sleep(step["sleep_after"])
+    append(log_path, {"done": call_id, "printed": {"stdout": text, "exit": step.get("exit", 0)}})
+    return step.get("exit", 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

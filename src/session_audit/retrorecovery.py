@@ -36,7 +36,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import csversion, lease, retention, retrofiles, retrooutcome
+from . import asversion, csversion, lease, retention, retrofiles, retrooutcome
 from .command import Context
 from .errors import CliError
 from .gateway import Gateway
@@ -48,6 +48,8 @@ from .retrocleanup import (
     OWNER_LABEL,
     call,
     cleanup,
+    cleanup_agent,
+    load_agent_row,
     load_session_row,
     note_failure,
     set_cleanup_state,
@@ -121,7 +123,11 @@ def run_housekeeping(ctx: Context, *, digests: bool = True) -> Result:
     except CliError:
         return result
     run = _Run(ctx, store, result)
-    for phase, step in (("recovery", run.recover_all), ("cleanup", run.retry_cleanups)):
+    for phase, step in (
+        ("recovery", run.recover_all),
+        ("cleanup", run.retry_cleanups),
+        ("agent cleanup", run.retry_agents),
+    ):
         try:
             step()
         except Exception as exc:  # noqa: BLE001 - housekeeping never fails the command
@@ -139,6 +145,7 @@ class _Run:
         self.result = result
         self.started = self.gw.monotonic()
         self._cs: bool | None = None
+        self._as: bool | None = None
 
     # -- bounds and claude-session ---------------------------------------------------------
 
@@ -155,6 +162,19 @@ class _Run:
             check = csversion.check_version(self.gw, self.ctx.settings.harness.claude_session_cmd)
             self._cs = check.ok
         return self._cs
+
+    def as_ok(self) -> bool:
+        """agent-spawn is present and at least ``MIN_AS`` (checked once, when first needed by a
+        pending ``retro_agents`` row; with none, agent-spawn is never called). Not usable: the
+        row waits (``recovery_deferred``)."""
+        if self._as is None:
+            self._as = (
+                asversion.available()
+                and asversion.check_version(self.gw, self.ctx.settings.harness.agent_spawn_cmd).ok
+            )
+        if not self._as:
+            self.defer()
+        return self._as
 
     # -- recovery of non-final retros ------------------------------------------------------
 
@@ -194,7 +214,7 @@ class _Run:
 
     def _load(self, retro_id: str) -> tuple[Any, ...] | None:
         return self.store.conn.execute(
-            "SELECT key, state, again_of, csession_id, digest_sha256, cost_usd, warnings "
+            "SELECT key, state, again_of, csession_id, digest_sha256, cost_usd, warnings, mode "
             "FROM retros WHERE id = ?",
             (retro_id,),
         ).fetchone()
@@ -204,8 +224,8 @@ class _Run:
         if row is None or row[1] in FINAL_STATES:
             held.release()
             return
-        key, state, again_of, csid, digest_sha256, cost_usd, _warnings = row
-        retro = Retro(self.ctx, self.store, held, retro_id, key, again_of)
+        key, state, again_of, csid, digest_sha256, cost_usd, _warnings, mode = row
+        retro = Retro(self.ctx, self.store, held, retro_id, key, again_of, mode)
         retro.actor = RECOVER_ACTOR
         retro.state = state
         retro.digest_sha256 = digest_sha256
@@ -296,6 +316,40 @@ class _Run:
                 self.ctx.note("session-audit: warning: the cleanup did not finish")
                 continue
             self.result.cleaned += int(state == "done")
+        self._cleanup_agents_of(retro)
+
+    def _cleanup_agents_of(self, retro: Retro) -> None:
+        """The pending ``retro_agents`` rows of a retro recovery just ended, under its lease (after
+        the session rows: their purge comes first). With none, agent-spawn is not called."""
+        ids = [
+            r[0]
+            for r in self.store.conn.execute(
+                "SELECT agent_id FROM retro_agents "
+                "WHERE retro_id = ? AND teardown_state = 'pending'",
+                (retro.id,),
+            )
+        ]
+        for aid in ids:
+            if self.over():
+                self.defer()
+                return
+            row = load_agent_row(self.store, aid)
+            if row is None:
+                continue
+            try:
+                state = cleanup_agent(
+                    self.ctx,
+                    self.store,
+                    row,
+                    retro.lease,
+                    actor=RECOVER_ACTOR,
+                    as_ok=self.as_ok,
+                )
+            except CliError:
+                retro.lease.raise_if_lost()
+                self.ctx.note("session-audit: warning: the agent cleanup did not finish")
+                continue
+            self.result.cleaned += int(state == "done")
 
     # -- cleanup retries -------------------------------------------------------------------
 
@@ -351,6 +405,57 @@ class _Run:
         state = cleanup(self.ctx, self.store, session, guard, verify=True)
         if state == session.cleanup_state and state in ACTIVE and session.forgotten_at is None:
             self.defer()  # claude-session could not answer: retried next time
+        self.result.cleaned += int(state == "done")
+
+    def retry_agents(self) -> None:
+        """Every ``pending`` ``retro_agents`` row, after the session rows, whether or not its retro
+        row still exists (``cleanup_agent`` says when one must wait). No retry starts after the
+        bound; a call already started ends within its own timeout."""
+        ids = [
+            r[0]
+            for r in self.store.conn.execute(
+                "SELECT agent_id FROM retro_agents WHERE teardown_state = 'pending' "
+                "ORDER BY created_at, agent_id LIMIT ?",
+                (_PAGE,),
+            )
+        ]
+        for aid in ids:
+            if self.over():
+                self.defer()
+                return
+            try:
+                self._retry_agent(aid)
+            except Exception as exc:  # noqa: BLE001 - one row never stops the rest
+                note_failure(self.ctx, "agent cleanup", exc)
+
+    def _retry_agent(self, agent_id: str) -> None:
+        row = load_agent_row(self.store, agent_id)
+        if row is None or row.teardown_state != "pending":
+            return
+        target = lease.RetroTarget(row.retro_id)
+        observed = lease.observe(self.store, target)
+        if observed is None:  # the retro was deleted: its row outlives it, so the cleanup goes on
+            self._cleanup_agent_one(row, None)
+            return
+        state = self.store.conn.execute(
+            "SELECT state FROM retros WHERE id = ?", (row.retro_id,)
+        ).fetchone()[0]
+        if state not in FINAL_STATES or lease.is_live(self.gw, observed):
+            return  # recovery owns a non-final retro; a live holder cleans up itself
+        held = lease.take_over(self.store, target, observed)
+        if held is None:
+            return
+        try:
+            with held:
+                self._cleanup_agent_one(row, held)
+        finally:
+            with contextlib.suppress(CliError):
+                held.release()
+
+    def _cleanup_agent_one(self, row: Any, guard: lease.Lease | None) -> None:
+        state = cleanup_agent(
+            self.ctx, self.store, row, guard, actor=RECOVER_ACTOR, as_ok=self.as_ok
+        )
         self.result.cleaned += int(state == "done")
 
     def clear_stale_leases(self) -> None:

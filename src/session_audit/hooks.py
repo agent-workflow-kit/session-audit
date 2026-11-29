@@ -144,6 +144,7 @@ def pre_retro_payload(
     key: str,
     max_turns: int,
     timeout_seconds: int,
+    mode: str = "headless",
 ) -> HookPayload:
     return _base(
         gateway,
@@ -160,6 +161,7 @@ def pre_retro_payload(
             "key": key,
             "max_turns": max_turns,
             "timeout_seconds": timeout_seconds,
+            "mode": mode,
         },
     )
 
@@ -173,6 +175,7 @@ def post_retro_payload(
     findings: int,
     candidates: int,
     cost_usd: float | None,
+    mode: str = "headless",
 ) -> HookPayload:
     return _base(
         gateway,
@@ -186,6 +189,7 @@ def post_retro_payload(
             "findings": findings,
             "candidates": candidates,
             "cost_usd": cost_usd,
+            "mode": mode,
         },
     )
 

@@ -78,6 +78,13 @@
           "type": "null"
         }
       ]
+    },
+    "mode": {
+      "enum": [
+        "headless",
+        "interactive"
+      ],
+      "description": "The retro's launch mode; always sent, absent in older documents."
     }
   },
   "required": [
@@ -133,6 +140,7 @@
               "runner_lost",
               "session_not_started",
               "claude_session_error",
+              "agent_spawn_error",
               "session_failed",
               "no_artifact",
               "artifact_invalid",

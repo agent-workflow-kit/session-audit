@@ -42,11 +42,11 @@ import os
 import re
 import sqlite3
 import stat as statmod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
-from . import retrofiles
+from . import lease, retrofiles
 from .command import Context
 from .config import home_dir
 from .gateway import CallResult, DirHandle, Gateway
@@ -54,7 +54,14 @@ from .grammar import is_csession_id
 from .harness import Invalid
 from .reader import open_root_checked
 from .removal import MAX_ENTRIES, is_component, remove_tree
-from .retrooutcome import Collected, parse_forget, parse_recovery_status, parse_status
+from .retrooutcome import (
+    AGENT_ID,
+    Collected,
+    parse_forget,
+    parse_recovery_status,
+    parse_shown_agent,
+    parse_status,
+)
 from .store import Store
 
 __all__ = [
@@ -65,12 +72,19 @@ __all__ = [
     "call",
     "cleanup",
     "collect",
+    "AgentRow",
+    "agent_call",
+    "cleanup_agent",
     "forget_session",
+    "load_agent_row",
     "load_session_row",
+    "skip_agents",
     "stop_session",
 ]
 
 CALL_TIMEOUT = 60.0  # list, status, forget and stop (Retro launch item 6)
+AGENT_SHOW_TIMEOUT = 60.0  # ``agent-spawn show`` (Interactive retro, Signals and deadline)
+AGENT_TEARDOWN_TIMEOUT = 120.0  # ``agent-spawn teardown``
 OUTPUT_LIMIT = 1024 * 1024
 PROJECT_DIR = re.compile(r"[A-Za-z0-9-]{1,200}", re.ASCII)
 RETRO_ID = retrofiles.RETRO_ID
@@ -337,9 +351,21 @@ def _row_is_well_formed(store: Store, row: SessionRow) -> bool:
     return found is None or found[0] == row.csession_id  # a deleted retro has no row
 
 
+def skip_agents(conn: sqlite3.Connection, csession_id: str) -> None:
+    """``skip_agents(csid)`` of Collect and cleanup: every pending ``retro_agents`` row of a
+    session that was skipped (no teardown, no call) becomes ``skipped`` too, so agent-spawn's plain
+    forget never reaches a session without the tool's labels."""
+    conn.execute(
+        "UPDATE retro_agents SET teardown_state = 'skipped' "
+        "WHERE csession_id = ? AND teardown_state = 'pending'",
+        (csession_id,),
+    )
+
+
 def set_cleanup_state(store: Store, guard: Guard | None, csession_id: str, state: str) -> None:
     """``pending`` or ``incomplete`` to ``state`` (a ``skipped`` or ``done`` row is never
-    changed), under the retro's lease when there is one."""
+    changed), under the retro's lease when there is one. ``skipped`` also skips the pending
+    ``retro_agents`` rows of the session (``skip_agents``), in the same transaction."""
     with store.transaction() as conn:
         if guard is not None:
             guard.check_still_holder(conn)
@@ -348,6 +374,8 @@ def set_cleanup_state(store: Store, guard: Guard | None, csession_id: str, state
             "WHERE csession_id = ? AND cleanup_state IN ('pending', 'incomplete')",
             (state, csession_id),
         )
+        if state == "skipped":
+            skip_agents(conn, csession_id)
 
 
 def cleanup(
@@ -390,3 +418,137 @@ def cleanup(
 def note_failure(ctx: Context, what: str, exc: BaseException) -> None:
     """A stderr line for an exception housekeeping survived: its type only, never its text."""
     ctx.note(f"session-audit: warning: {what} failed ({type(exc).__name__})")
+
+
+# --- the retro_agents row (interface, Interactive retro, Cleanup and recovery) -----------
+
+
+@dataclass(frozen=True)
+class AgentRow:
+    """A ``retro_agents`` row as stored (data: every field is validated before use)."""
+
+    agent_id: str
+    retro_id: str
+    csession_id: str | None
+    teardown_state: str
+    created_at: int
+
+
+def load_agent_row(store: Store, agent_id: str) -> AgentRow | None:
+    row = store.conn.execute(
+        "SELECT agent_id, retro_id, csession_id, teardown_state, created_at "
+        "FROM retro_agents WHERE agent_id = ?",
+        (agent_id,),
+    ).fetchone()
+    return None if row is None else AgentRow(*row)
+
+
+def agent_call(ctx: Context, *argv: str, timeout: float) -> CallResult:
+    """One agent-spawn call: its own process group, a timeout, a capped output; ``ctx.call_cancel``,
+    when set, ends it early (a failed call, never a 0 or a 10)."""
+    return ctx.gateway.run(
+        [ctx.settings.harness.agent_spawn_cmd, *argv],
+        timeout=timeout,
+        stdout_limit=OUTPUT_LIMIT,
+        cancel=ctx.call_cancel,
+    )
+
+
+def _set_agent_state(
+    ctx: Context, store: Store, guard: Guard | None, agent_id: str, state: str
+) -> None:
+    now = int(ctx.gateway.now().timestamp() * 1000)
+    with store.transaction() as conn:
+        if guard is not None:
+            guard.check_still_holder(conn)
+        conn.execute(
+            "UPDATE retro_agents SET teardown_state = ?, torn_down_at = ? "
+            "WHERE agent_id = ? AND teardown_state = 'pending'",
+            (state, now if state == "done" else None, agent_id),
+        )
+
+
+def _retro_blocks_agent(
+    ctx: Context, store: Store, ra: AgentRow, guard: Guard | None
+) -> bool | str:
+    """True when the retro of the row still owns the agent (not final, or its lease is live and
+    not ours: ``guard`` is the lease the caller holds), ``"skipped"`` when the row does not bind
+    (the retro records another agent), else False."""
+    found = store.conn.execute(
+        "SELECT state, agent_id, lease_pid, lease_start, lease_expires_at FROM retros WHERE id = ?",
+        (ra.retro_id,),
+    ).fetchone()
+    if found is None:
+        return False  # a deleted retro: its agent row outlives it, so the cleanup goes on
+    state, recorded, pid, start, expires = found
+    if state not in ("done", "failed", "escalated", "canceled"):
+        return True
+    if guard is None and pid is not None and start is not None and expires is not None:
+        held = lease.LeaseState(pid, start, expires)
+        if lease.is_live(ctx.gateway, held):
+            return True
+    if recorded != ra.agent_id:
+        return "skipped"
+    return False
+
+
+def cleanup_agent(
+    ctx: Context,
+    store: Store,
+    ra: AgentRow,
+    guard: Guard | None,
+    *,
+    actor: str,
+    as_ok: Callable[[], bool],
+) -> str:
+    """``cleanup_agent(ra)`` of Cleanup and recovery: idempotent, housekeeping repeats it. Returns
+    the row's state afterwards (a deferred step leaves it ``pending``). The agent is torn down only
+    after the session row's ``forget --purge`` (agent-spawn's teardown runs a plain forget, and a
+    forgotten session can no longer be purged), only when ``show`` says it carries this retro's
+    labels, and never while its retro still owns it. ``as_ok`` says whether agent-spawn is present
+    and at least ``MIN_AS`` (read the first time it is needed)."""
+    if ra.teardown_state != "pending":
+        return ra.teardown_state
+    blocked = _retro_blocks_agent(ctx, store, ra, guard)
+    if blocked is True:
+        return "pending"  # the run or its recovery still owns it
+    well_formed = AGENT_ID.fullmatch(ra.agent_id) and retrofiles.RETRO_ID.fullmatch(ra.retro_id)
+    if blocked == "skipped" or not well_formed:
+        _set_agent_state(ctx, store, guard, ra.agent_id, "skipped")
+        return "skipped"
+    if ra.csession_id is not None:
+        session = load_session_row(store, ra.csession_id)
+        if session is not None and session.cleanup_state == "skipped":
+            # a session without our labels: agent-spawn's plain forget must never reach it
+            _set_agent_state(ctx, store, guard, ra.agent_id, "skipped")
+            return "skipped"
+        if session is not None and session.forgotten_at is None:
+            return "pending"  # pending or incomplete: the purge comes first
+        # no row: no csession id means no session to protect; a removed row means cleanup ended
+    if not as_ok():
+        return "pending"  # agent-spawn missing or older than MIN_AS: deferred
+    shown = agent_call(
+        ctx, "show", ra.agent_id, "--no-liveness", "--json", timeout=AGENT_SHOW_TIMEOUT
+    )
+    if shown.exit_is(10):  # unknown, or its tombstone was pruned
+        _set_agent_state(ctx, store, guard, ra.agent_id, "done")
+        return "done"
+    if not shown.exit_is(0):
+        return "pending"
+    try:
+        found = parse_shown_agent(shown.stdout, ra.agent_id)
+    except Invalid:
+        return "pending"
+    if found.status == "torn_down":  # a tombstone, exit 0
+        _set_agent_state(ctx, store, guard, ra.agent_id, "done")
+        return "done"
+    if "owner=session-audit" not in found.labels or f"retro={ra.retro_id}" not in found.labels:
+        _set_agent_state(ctx, store, guard, ra.agent_id, "skipped")  # not ours: never torn down
+        return "skipped"
+    done = agent_call(
+        ctx, "teardown", ra.agent_id, "--actor", actor, "--json", timeout=AGENT_TEARDOWN_TIMEOUT
+    )
+    if done.exit_is(0, 10):  # 10: torn down or unknown
+        _set_agent_state(ctx, store, guard, ra.agent_id, "done")
+        return "done"
+    return "pending"  # a pre-teardown veto (11) or escalation (13), 20, 12 or a timeout

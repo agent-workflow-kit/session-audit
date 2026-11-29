@@ -44,6 +44,7 @@ from ..retention import (
     ingest_is_running,
     log_entries,
     plan_sessions,
+    retro_agents,
     retro_sessions,
     retro_starts,
     retros,
@@ -144,6 +145,7 @@ def _plan(ctx: Context, directory: str, conn: ReadConnection | None) -> Report:
         retros(conn, None, ctx.gateway, directory, now_ms, settings, report)
         retro_starts(conn, now, settings, report, apply=False)
         retro_sessions(conn, None, roots, now_ms, report)
+        retro_agents(conn, None, now_ms, report)
         log_entries(LogWriter(ctx.gateway, directory), now, settings, report, apply=False)
         conn.check()
     finally:
@@ -181,6 +183,7 @@ def _apply(ctx: Context, store: Store, report: Report) -> None:
         with store.transaction() as conn:
             retro_starts(conn, now, settings, report, apply=True)
         retro_sessions(store.conn, store.transaction, roots, now_ms(), report)
+        retro_agents(store.conn, store.transaction, now_ms(), report)
     finally:
         roots.close()
     log_entries(store.log, now, settings, report, apply=True)

@@ -54,6 +54,7 @@ _RetroReason = Literal[
     "runner_lost",
     "session_not_started",
     "claude_session_error",
+    "agent_spawn_error",
     "session_failed",
     "no_artifact",
     "artifact_invalid",
@@ -107,6 +108,7 @@ class PruneTables(_Closed):
     log_entries: _Count
     retro_starts: _Count
     retro_sessions: _Count
+    retro_agents: _Count = 0  # optional in the schema: an older entry has none
     pruned_sessions: _Count
 
 
@@ -135,6 +137,7 @@ class RetroStateEntry(_Closed):
     hook_output_ignored: _Count
     findings: Annotated[int, Field(strict=True, ge=0, le=50)] | None
     candidates: Annotated[int, Field(strict=True, ge=0, le=20)] | None
+    mode: Literal["headless", "interactive"] = "headless"  # always written
 
 
 class RetroDeleteEntry(_Closed):

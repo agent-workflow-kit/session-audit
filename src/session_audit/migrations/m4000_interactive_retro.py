@@ -1,4 +1,4 @@
-"""Migration 4000 (issue #40): the interactive retro (interface, Interactive retro, Store and outputs).
+"""Migration 4000 (issue #40): the interactive retro (interface, Interactive retro, Store).
 
 ``retros.mode`` says how the retro was launched (every stored row is ``headless``),
 ``retros.agent_id`` is the agent-spawn agent of an interactive retro, and ``retro_agents`` is the
@@ -17,7 +17,8 @@ MIGRATION = Migration(
     (
         "ALTER TABLE retros ADD COLUMN mode TEXT NOT NULL DEFAULT 'headless' "
         "CHECK (mode IN ('headless', 'interactive'))",
-        "ALTER TABLE retros ADD COLUMN agent_id TEXT CHECK (agent_id IS NULL OR length(agent_id) = 11)",
+        "ALTER TABLE retros ADD COLUMN agent_id TEXT "
+        "CHECK (agent_id IS NULL OR length(agent_id) = 11)",
         """CREATE TABLE retro_agents (
             agent_id TEXT PRIMARY KEY CHECK (length(agent_id) = 11),
             retro_id TEXT NOT NULL CHECK (length(retro_id) = 11),

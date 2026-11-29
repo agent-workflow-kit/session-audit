@@ -45,7 +45,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from . import errors, fencing, hooks, launchplan, redact, retro, retroartifact, retrofiles
+from . import (
+    asversion,
+    errors,
+    fencing,
+    hooks,
+    launchplan,
+    redact,
+    retro,
+    retroartifact,
+    retrofiles,
+)
 from .command import Context
 from .config import home_dir, profile_issues
 from .fencing import FencedDigest
@@ -54,7 +64,15 @@ from .harness import Invalid
 from .interrupt import Interrupted, Signals
 from .retro import Prepared
 from .retroartifact import ArtifactContext, validate_and_store_artifact
-from .retrocleanup import OUTPUT_LIMIT, cleanup, collect, load_session_row, stop_session
+from .retrocleanup import (
+    OUTPUT_LIMIT,
+    cleanup,
+    cleanup_agent,
+    collect,
+    load_agent_row,
+    load_session_row,
+    stop_session,
+)
 from .retrofiles import FilesError, RunFiles
 from .retrooutcome import (
     Collected,
@@ -107,6 +125,9 @@ class _Session:
     csession_id: str
     csession_dir: str
     project_dir: str
+
+
+Session = _Session  # the interactive path (``retrointeractive``) records the same row
 
 
 def run_launch(
@@ -255,6 +276,7 @@ class Launcher:
             key=self.prepared.key,
             max_turns=self.launch.max_turns,
             timeout_seconds=int(self.launch.timeout.total_seconds()),
+            mode=self.prepared.mode,
         )
         # a signal ends the hook's group (SIGTERM, 5 s, KILL); one already pending starts none
         with self.signals.watch(preset=True) as cancel:
@@ -293,6 +315,12 @@ class Launcher:
 
     def _launch(self) -> int:
         assert self.files is not None
+        if self.prepared.mode == "interactive":
+            # 16a to 16c: the deferred launch, the bind check, ``place --wait`` (the module imports
+            # this one for its constants, so it is imported here)
+            from .retrointeractive import Interactive
+
+            return Interactive(self).run_all()
         files = self.files
         flags = launchplan.launch_flags(
             self.launch,
@@ -435,13 +463,40 @@ class Launcher:
             stop_session(self.ctx, csid)
         outcome = None if timed_out else self._read_outcome(result, csid, started.run)
         mapped = map_exec(result, outcome, deadline=timed_out, forwarded=forwarded)
-        collected = None
-        if (
-            timed_out
+        # A start is refunded only when the run never reached the model: the outcome says the
+        # launch phase ended it and agrees with the process exit (11, 12 or 13). An outcome that
+        # did not parse or disagrees proves nothing, so it is not.
+        refund = (
+            outcome is not None
+            and outcome.phase == "launch"
+            and result.exited
+            and result.returncode == outcome.exit_code
+            and outcome.exit_code in (11, 12, 13)
+        )
+        return self._conclude(
+            outcome,
+            mapped=mapped,
+            collect=timed_out
             or forwarded is not None
-            or (outcome is not None and outcome.phase == "session")
-        ):
-            collected = self._collect(csid)
+            or (outcome is not None and outcome.phase == "session"),
+            refund=refund,
+        )
+
+    def _conclude(
+        self,
+        outcome: Outcome | None,
+        *,
+        mapped: Mapped,
+        collect: bool,
+        refund: bool | Callable[[Mapped], bool],
+    ) -> int:
+        """What follows a finished run (the adopting ``exec``, or ``place --wait`` for an
+        interactive one): collect, the sandbox rule, the signal rule, the artifact check and the
+        end. ``refund`` is a bool, or a function of the mapping (the interactive refund test reads
+        claude-session's record once the mapping is final)."""
+        assert self.session is not None
+        csid = self.session.csession_id
+        collected = self._collect(csid) if collect else None
         columns = self._collected_columns(collected, outcome)
         if (
             self.launch.settings.sandbox == "required"
@@ -453,28 +508,35 @@ class Launcher:
             # whose status does not show an active sandbox is failed; exits 14-18 keep their own
             # rows and the artifact is never read.
             mapped = Mapped("failed", "claude_session_error", 12)
-        # A start is refunded only when the run never reached the model: the outcome says the
-        # launch phase ended it and agrees with the process exit (11, 12 or 13). An outcome that
-        # did not parse or disagrees proves nothing, so it is not.
-        refund = (
-            outcome is not None
-            and outcome.phase == "launch"
-            and result.exited
-            and result.returncode == outcome.exit_code
-            and outcome.exit_code in (11, 12, 13)
-        )
+        if (
+            self.prepared.mode == "interactive"
+            and collected is not None
+            and mapped.state in ("done", "escalated")
+            and not self._adopted_in_place(collected, csid)
+        ):
+            # collect: the adopted run's cwd must be the session's own work directory (a pending
+            # run's cwd is null, so the bind check could not pin it)
+            mapped = Mapped("failed", "claude_session_error", 12)
+        refunded = refund(mapped) if callable(refund) else refund
         if self.signals.pending and mapped.state != "canceled":
             # The retro ends canceled whatever the child answered (a signal during exec, collect
             # or before the artifact check); a signal that arrives during the artifact check
             # itself lets that verdict stand (it is local and bounded, and may have stored the
             # artifact).
-            return self._canceled(columns=columns, refund=refund)
+            return self._canceled(columns=columns, refund=refunded)
         if mapped.validate:
             done = self._done(collected, columns)
             if done is None:  # a signal as the validating write began: no artifact check
-                return self._canceled(columns=columns, refund=refund)
+                return self._canceled(columns=columns, refund=refunded)
             mapped = done
-        return self._end(mapped, columns=columns, refund=refund)
+        return self._end(mapped, columns=columns, refund=refunded)
+
+    def _adopted_in_place(self, collected: Collected, csid: str) -> bool:
+        """``realpath(st.run.cwd) == realpath(sessions_root/csid/work)`` (Collect and cleanup)."""
+        if collected.cwd is None or "\x00" in collected.cwd:
+            return False
+        work = os.path.join(self.sessions_root, csid, "work")
+        return os.path.realpath(collected.cwd) == os.path.realpath(work)
 
     def _await_exec(self, handle: ProcessHandle, csid: str) -> int | None:
         """Wait for the exec child, serving its pipes, and run the signal rules of the Signals
@@ -527,20 +589,23 @@ class Launcher:
         document fails."""
         return collect(self.ctx, csid)
 
-    @staticmethod
-    def _collected_columns(collected: Collected | None, outcome: Outcome | None) -> dict[str, Any]:
+    def _collected_columns(
+        self, collected: Collected | None, outcome: Outcome | None
+    ) -> dict[str, Any]:
+        # claude-session reports no cost and no turn count for an interactive run: stored null
+        interactive = self.prepared.mode == "interactive"
         if collected is not None:
             sandbox = None if collected.sandbox_active is None else int(collected.sandbox_active)
             return {
-                "cost_usd": collected.cost_usd,
-                "turns": collected.num_turns,
+                "cost_usd": None if interactive else collected.cost_usd,
+                "turns": None if interactive else collected.num_turns,
                 "sandbox": sandbox,
                 "outcome": collected.outcome,
             }
         if outcome is not None:
             return {
-                "cost_usd": outcome.cost_usd,
-                "turns": outcome.num_turns,
+                "cost_usd": None if interactive else outcome.cost_usd,
+                "turns": None if interactive else outcome.num_turns,
                 "outcome": outcome.outcome,
             }
         return {}
@@ -623,6 +688,8 @@ class Launcher:
         )
         if self.session is not None:
             self._cleanup(self.session.csession_id)
+        if self.prepared.mode == "interactive":
+            self._cleanup_agents()  # after the session row: its purge comes first
         if delete_files:
             retrofiles.delete_local(self.gw, self.state_dir, row.id)
             if row.digest_sha256 is not None:
@@ -654,6 +721,47 @@ class Launcher:
             self.ctx.note("session-audit: warning: the cleanup did not finish")
         finally:
             self.ctx.call_cancel = None
+
+    def _cleanup_agents(self) -> None:
+        """``cleanup_agent`` of the retro's pending ``retro_agents`` rows, under this retro's lease
+        and within the same bound as the session row's cleanup. An exception other than a lost
+        lease leaves the row ``pending`` for housekeeping."""
+        row = self.row
+        ids = [
+            r[0]
+            for r in row.store.conn.execute(
+                "SELECT agent_id FROM retro_agents "
+                "WHERE retro_id = ? AND teardown_state = 'pending'",
+                (row.id,),
+            )
+        ]
+        if not ids:
+            return
+        self.ctx.call_cancel = self.signals.bound(CLEANUP_BOUND)
+        try:
+            for agent_id in ids:
+                found = load_agent_row(row.store, agent_id)
+                if found is None:
+                    continue
+                try:
+                    cleanup_agent(
+                        self.ctx,
+                        row.store,
+                        found,
+                        row.lease,
+                        actor=self.ctx.actor or "auto:unknown",
+                        as_ok=self._agent_spawn_ok,
+                    )
+                except errors.CliError:
+                    row.lease.raise_if_lost()
+                    self.ctx.note("session-audit: warning: the agent cleanup did not finish")
+        finally:
+            self.ctx.call_cancel = None
+
+    def _agent_spawn_ok(self) -> bool:
+        """agent-spawn is present and at least ``MIN_AS`` (the run checked it at step 3; it may
+        have gone since)."""
+        return asversion.check_version(self.gw, self.ctx.settings.harness.agent_spawn_cmd).ok
 
     def _post_hooks(self, mapped: Mapped) -> None:
         with self.signals.watch() as cancel:  # a first signal here ends the hooks' groups

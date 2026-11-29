@@ -7,6 +7,7 @@
       "finished_at": null,
       "id": "ra-gaaaaaaa",
       "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "headless",
       "reason": null,
       "scope": {
         "kind": null,
@@ -30,6 +31,7 @@
       "finished_at": null,
       "id": "ra-faaaaaaa",
       "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "headless",
       "reason": "interrupted",
       "scope": {
         "kind": null,

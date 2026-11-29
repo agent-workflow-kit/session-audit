@@ -27,6 +27,7 @@ from session_audit.retroview import (
 from session_audit.store import STAMP_MARGIN_SECONDS
 
 from .digesthelp import OLD, make_ctx, prompt, say, write
+from .fake_agent_spawn import FakeAgentSpawn
 from .fake_claude_session import FakeClaudeSession
 from .ingesthelp import Corpus, Run, TickGateway, connect, ingest
 
@@ -44,9 +45,22 @@ class RetroGateway(TickGateway):
         self.version: str | None = VERSION_OK
         self.sleeps: list[float] = []
         self.fake: FakeClaudeSession | None = None
+        self.agent: FakeAgentSpawn | None = None  # the interactive retro's launcher (#40)
+        # With no fake: False is "not installed" (a call cannot start); True is a tripwire (the
+        # call is an error of the test or of the code under test).
+        self.agent_missing = False
 
     def run(self, argv: Any, **kwargs: Any) -> Any:
         self.runs.append(list(argv))
+        if Path(str(argv[0])).name == "agent-spawn":
+            # Only an interactive run (or the cleanup of one) may start agent-spawn: every other
+            # run is a tripwire (a headless run and ``prune`` with no pending retro_agents row).
+            if self.agent is None:
+                if self.agent_missing:
+                    return CallResult(CallStatus.SPAWN_FAILED, detail="FileNotFoundError: scripted")
+                raise AssertionError(f"this run must not call agent-spawn: {list(argv)!r}")
+            forwarded = {**kwargs, "env": self.agent.env()}
+            return SystemGateway.run(self, [str(self.agent.program), *list(argv)[1:]], **forwarded)
         if self.fake is not None:
             # Every claude-session call goes to the scripted fake program (validated documents).
             forwarded = {**kwargs, "env": self.fake.env()}
@@ -60,6 +74,13 @@ class RetroGateway(TickGateway):
     def spawn(self, argv: Any, **kwargs: Any) -> Any:
         """The adopting ``exec`` of a retro run: the same scripted program as ``run``."""
         self.runs.append(list(argv))
+        if Path(str(argv[0])).name == "agent-spawn":
+            if self.agent is None:
+                raise AssertionError(f"this run must not spawn agent-spawn: {list(argv)!r}")
+            forwarded = {**kwargs, "env": self.agent.env()}
+            return SystemGateway.spawn(
+                self, [str(self.agent.program), *list(argv)[1:]], **forwarded
+            )
         if self.fake is None:
             raise AssertionError(f"retro run must not spawn {list(argv)!r}")
         forwarded = {**kwargs, "env": self.fake.env()}
