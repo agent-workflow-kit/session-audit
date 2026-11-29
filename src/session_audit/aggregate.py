@@ -37,6 +37,7 @@ from .command import Context
 from .derive import TokenSums
 from .sessionquery import (
     Filters,
+    RecordJoin,
     Snapshot,
     _us,
     selected,
@@ -47,6 +48,7 @@ from .sessionquery import (
 CHUNK = 500  # session ids per statement (SQLite builds before 3.32 allow 999 variables)
 KEY_MAX = 4096  # the schema's cap on a key text
 TIME_DIMENSIONS = ("day", "week", "month")
+RECORD_DIMENSIONS = ("review_repo", "review_state")
 TOOL_KINDS = frozenset({"tool_call", "tool_error", "denial"})
 SPLITTING = frozenset({"day", "week", "month", "model", "tool"})
 _FLAG_ORDER = {name: i for i, name in enumerate(derive.FLAGS)}
@@ -93,6 +95,8 @@ class Meta:
     flags: tuple[str, ...]
     reported: Decimal | None
     labels: tuple[str, ...]
+    review_repo: str | None = None
+    review_state: str | None = None
 
 
 def clip(text: str | None) -> str | None:
@@ -106,7 +110,10 @@ def label_values(labels: Sequence[str], key: str) -> tuple[str, ...]:
     return tuple(sorted(clip(v) or "" for v in found))
 
 
-def _meta(values: derive.SessionValues, snapshot: Snapshot | None) -> Meta:
+def _meta(
+    values: derive.SessionValues, snapshot: Snapshot | None, joined: RecordJoin | None = None
+) -> Meta:
+    review = None if joined is None else joined.review_key(values.session_id, snapshot)
     return Meta(
         session_id=values.session_id,
         project=clip(values.project),
@@ -115,6 +122,8 @@ def _meta(values: derive.SessionValues, snapshot: Snapshot | None) -> Meta:
         flags=values.flags,
         reported=values.cost.reported,
         labels=() if snapshot is None else snapshot.labels,
+        review_repo=None if review is None else clip(review[0]),
+        review_state=None if review is None else clip(review[1]),
     )
 
 
@@ -266,6 +275,10 @@ def _parts(
         return (meta.kind,)
     if dim == "session":
         return (meta.session_id,)
+    if dim == "review_repo":
+        return (meta.review_repo,)
+    if dim == "review_state":
+        return (meta.review_state,)
     if dim == "model":
         return (clip("unknown" if model is None and kind == "message" else model),)
     if dim == "tool":
@@ -299,8 +312,15 @@ def usage(
                 _chunk(conn, buffer, q, rows, totals, bucketer, sql_model, window, bounds)
                 buffer.clear()
 
+        # A per-session attribute read before the event fold (like ``kind``), so it composes with
+        # any fold of the events (rolled-up totals, D25) and splits no session.
+        joined = (
+            RecordJoin(conn, ctx.settings.harness.records)
+            if any(d in RECORD_DIMENSIONS for d in q.dims)
+            else None
+        )
         for values, snapshot in selected(conn, ctx, filters):
-            buffer.append(_meta(values, snapshot))
+            buffer.append(_meta(values, snapshot, joined))
             if len(buffer) >= CHUNK:
                 flush()
         flush()
@@ -403,10 +423,11 @@ def session_lines(
         for v, _s in selected(conn, ctx, filters)
     )
     index = snapshot_index(conn)
+    joined = RecordJoin(conn, ctx.settings.harness.records)
     for start in range(0, len(order), derive.BATCH):
         ids = [item[2] for item in order[start : start + derive.BATCH]]
         for values in derive.iter_session_values(conn, ctx.settings, ids):
-            yield session_json(values, index.get(values.session_id))
+            yield session_json(values, index.get(values.session_id), joined)
 
 
 _EXPORT_SQL = (

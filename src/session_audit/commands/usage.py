@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import sqlite3
+from typing import Any
 
 from .. import aggregate, errors
 from .. import args as a
@@ -16,7 +17,19 @@ from ..command import Command, Context
 from ..grammar import GrammarError, parse_label_key, parse_time_zone, parse_when
 from ..sessionquery import build_filters, freshness, one_line, put, read_store
 
-DIMENSIONS = ("day", "week", "month", "project", "model", "kind", "entrypoint", "tool", "session")
+DIMENSIONS = (
+    "day",
+    "week",
+    "month",
+    "project",
+    "model",
+    "kind",
+    "entrypoint",
+    "tool",
+    "session",
+    "review_repo",
+    "review_state",
+)
 MAX_DIMENSIONS = 2
 
 
@@ -92,8 +105,9 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
 
     def read(
         conn: sqlite3.Connection | None,
-    ) -> tuple[aggregate.UsageResult, dict[str, str | None]]:
-        return aggregate.usage(conn, ctx, session_filters, query), freshness(conn)
+    ) -> tuple[aggregate.UsageResult, dict[str, Any]]:
+        listed = ctx.settings.harness.records
+        return aggregate.usage(conn, ctx, session_filters, query), freshness(conn, listed)
 
     result, store = read_store(ctx, read)
     if ctx.json:
@@ -135,7 +149,7 @@ def _line(label: str, row: dict[str, object]) -> str:
 
 
 def print_table(
-    ctx: Context, by: list[str], result: aggregate.UsageResult, store: dict[str, str | None]
+    ctx: Context, by: list[str], result: aggregate.UsageResult, store: dict[str, Any]
 ) -> None:
     """One line per row; every key part is untrusted and goes through ``one_line`` once."""
     put(ctx, "by " + ", ".join(one_line(d) for d in by))

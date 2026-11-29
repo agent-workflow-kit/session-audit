@@ -21,6 +21,7 @@ from .. import derive
 from ..command import Command, Context
 from ..derive import SessionValues
 from ..sessionquery import (
+    RecordJoin,
     Snapshot,
     build_filters,
     freshness,
@@ -70,21 +71,27 @@ def sort_key(sort: str) -> Callable[[Row], tuple[Any, ...]]:
 def run(ctx: Context, args: argparse.Namespace) -> int:
     filters = build_filters(ctx, args)
 
-    def read(conn: sqlite3.Connection | None) -> tuple[list[Row], dict[str, str | None]]:
+    listed = ctx.settings.harness.records
+
+    def read(
+        conn: sqlite3.Connection | None,
+    ) -> tuple[list[Row], dict[str, Any], list[dict[str, object]]]:
         found: list[Row] = []
         if conn is not None:
             found = heapq.nsmallest(
                 args.limit + 1, selected(conn, ctx, filters), key=sort_key(args.sort)
             )
-        return found, freshness(conn)
+        joined = RecordJoin(conn, listed)
+        docs = [session_json(v, s, joined) for v, s in found[: args.limit]] if ctx.json else []
+        return found, freshness(conn, listed), docs
 
-    rows, store = read_store(ctx, read)
+    rows, store, docs = read_store(ctx, read)
     truncated = len(rows) > args.limit
     rows = rows[: args.limit]
     if ctx.json:
         ctx.emit_json(
             {
-                "sessions": [session_json(v, s) for v, s in rows],
+                "sessions": docs,
                 "truncated": truncated,
                 "store": store,
             }
@@ -95,7 +102,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
 
 
 def print_table(
-    ctx: Context, rows: list[Row], truncated: bool, store: dict[str, str | None]
+    ctx: Context, rows: list[Row], truncated: bool, store: dict[str, Any]
 ) -> None:
     """One line per session; every stored text goes through ``one_line`` (the sanitizer, once)
     and the line is printed with ``put``."""
