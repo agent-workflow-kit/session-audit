@@ -23,6 +23,7 @@ from .ingesthelp import Corpus, connect, state_dir_of
 from .resumehelp import (
     CSID1,
     CSID2,
+    CSID3,
     Failed,
     digest_dir,
     dump,
@@ -485,6 +486,31 @@ def test_staged_inputs_that_differ_from_the_stored_files_stop_the_session(
     assert resume(failed.capsys, failed.gw, "--dry-run", failed.id).code == 0
 
 
+@pytest.mark.parametrize("flip", ["digest.md", "manifest.json"])
+def test_staged_inputs_of_the_same_size_and_another_byte_stop_the_session_and_refund(
+    failed: Failed, flip: str
+) -> None:
+    next_attempt(failed, CSID2)
+    stage_inputs(failed.tmp, failed.corpus.home, failed.id, CSID2, flip=flip)
+    error_of(resume(failed.capsys, failed.gw, failed.id), 12, "session_not_started")
+    new = [c["key"] for c in failed.cs.calls()[failed.calls :]]
+    assert "exec" not in new and "stop" in new
+    assert rows(failed.corpus.home, "retro_resume_starts") == []  # refunded
+
+
+def test_a_refund_removes_only_the_failing_attempts_start_row(failed: Failed) -> None:
+    next_attempt(failed, CSID2)
+    error_of(resume(failed.capsys, failed.gw, failed.id), 18)
+    assert [r["attempt"] for r in rows(failed.corpus.home, "retro_resume_starts")] == [2]
+    next_attempt(failed, CSID3)
+    stage_inputs(failed.tmp, failed.corpus.home, failed.id, CSID3, tamper="digest.md")
+    error_of(resume(failed.capsys, failed.gw, failed.id), 12, "session_not_started")
+    assert retro_row(failed.corpus.home, failed.id)["attempt"] == 3
+    # attempt 3's own row is refunded; attempt 2's row and attempt 1's start stay
+    assert [r["attempt"] for r in rows(failed.corpus.home, "retro_resume_starts")] == [2]
+    assert len(rows(failed.corpus.home, "retro_starts")) == 1
+
+
 def test_staged_inputs_that_are_a_symlink_are_a_change(failed: Failed) -> None:
     next_attempt(failed, CSID2)
     target = failed.tmp / "state" / "sessions" / CSID2 / "inputs" / "1"
@@ -556,6 +582,70 @@ def test_an_io_error_under_the_lease_is_exit_12_store_unwritable(
     envelope = error_of(resume(failed.capsys, failed.gw, failed.id), 12, "store_unwritable")
     assert envelope["details"]["retro_id"] == failed.id
     assert retro_row(failed.corpus.home, failed.id)["reason"] == "session_not_started"
+
+
+# --- the files of an earlier attempt ----------------------------------------------------------
+
+
+def leave_earlier_files(failed: Failed) -> tuple[Path, Path]:
+    """The prompt directory and the outcome file an earlier attempt leaves behind."""
+    state = state_dir_of(failed.corpus.home)
+    prompts, outcome = state / "prompts" / failed.id, state / "outcomes" / f"{failed.id}.json"
+    prompts.mkdir(parents=True, mode=0o700, exist_ok=True)
+    (prompts / "prompt.md").write_text("old")
+    outcome.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    outcome.write_text("{}")
+    return prompts, outcome
+
+
+def test_the_earlier_attempts_prompt_directory_and_outcome_are_removed_before_the_new_prompt(
+    failed: Failed,
+) -> None:
+    prompts, outcome = leave_earlier_files(failed)
+    next_attempt(failed, CSID2)
+    error_of(resume(failed.capsys, failed.gw, failed.id), 18)
+    assert "exec" in [c["key"] for c in failed.cs.calls()[failed.calls :]]  # the prompt was written
+    assert not prompts.exists() and not outcome.exists()  # the attempt's own cleanup is done
+
+
+def test_a_prompt_directory_that_cannot_be_removed_ends_failed_not_started_exit_12(
+    failed: Failed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    next_attempt(failed, CSID2)
+    monkeypatch.setattr(retrofiles, "delete_local", lambda *_a, **_k: False)
+    envelope = error_of(resume(failed.capsys, failed.gw, failed.id), 12, "store_unwritable")
+    assert envelope["details"]["retro_id"] == failed.id
+    row = retro_row(failed.corpus.home, failed.id)
+    assert (row["state"], row["reason"], row["attempt"]) == ("failed", "session_not_started", 2)
+    assert "exec" not in [c["key"] for c in failed.cs.calls()[failed.calls :]]
+
+
+def test_the_counts_of_findings_and_candidates_are_reset_by_r12(
+    failed: Failed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(failed.corpus.home)
+    try:
+        conn.execute(
+            "UPDATE retros SET counts = json_set(counts, '$.findings', 4, '$.candidates', 3) "
+            "WHERE id = ?",
+            (failed.id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert json.loads(retro_row(failed.corpus.home, failed.id)["counts"])["findings"] == 4
+    next_attempt(failed, CSID2)
+    seen: dict[str, Any] = {}
+    real = retrolaunch.Launcher.run
+
+    def run(self: Any) -> int:
+        seen.update(row_dict(failed.corpus.home, failed.id))
+        return int(real(self))
+
+    monkeypatch.setattr(retrolaunch.Launcher, "run", run)
+    error_of(resume(failed.capsys, failed.gw, failed.id), 18)
+    counts = json.loads(seen["counts"])
+    assert (counts["findings"], counts["candidates"]) == (0, 0)
 
 
 # --- R12: the transition -----------------------------------------------------------------------
@@ -879,6 +969,34 @@ def test_the_dry_run_prints_the_plan_and_stores_nothing(failed: Failed) -> None:
     placeholders = state_dir_of(failed.corpus.home) / "tmp"
     assert not placeholders.exists() or list(placeholders.iterdir()) == []
     assert not (state_dir_of(failed.corpus.home) / "prompts" / failed.id).exists()
+
+
+def state_tree(home: Path) -> list[tuple[str, int, int]]:
+    """Every path under the state directory with its mode and size."""
+    root = state_dir_of(home)
+    found = []
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        found.append((str(path.relative_to(root)), info.st_mode, info.st_size))
+    return found
+
+
+def test_the_dry_run_changes_nothing_at_all(failed: Failed) -> None:
+    hooks = Hooks(failed)
+    home = failed.corpus.home
+    tree, db = state_tree(home), dump(home)
+    attempt = retro_row(home, failed.id)["attempt"]
+    calls = len(failed.cs.calls())
+    result = resume(failed.capsys, failed.gw, "--dry-run", failed.id)
+    assert result.code == 0, result.err
+    assert rows(home, "retro_attempts") == []
+    assert retro_row(home, failed.id)["attempt"] == attempt == 1
+    assert len(rows(home, "retro_resume_starts")) == 0 and len(rows(home, "retro_starts")) == 1
+    assert dump(home) == db and state_tree(home) == tree
+    assert payloads(hooks.pre) == [] and payloads(hooks.post) == []
+    assert payloads(hooks.attention) == []
+    new = [c["key"] for c in failed.cs.calls()[calls:]]
+    assert new == ["--version", "start --dry-run"]  # no start, no exec, no stop
 
 
 def test_the_dry_run_applies_every_refusal_including_the_run_files_check(failed: Failed) -> None:

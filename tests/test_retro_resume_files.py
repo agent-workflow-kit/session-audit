@@ -5,11 +5,14 @@ attempt; each test damages one thing and calls ``check_run_files`` (R9 and R13).
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import shutil
+import signal
 import socket
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -248,36 +251,100 @@ def test_a_directory_in_place_of_a_file_is_digest_mismatch(stored: Stored) -> No
     stored.refused("digest_mismatch")
 
 
+_AS_ROOT = os.geteuid() == 0
+
+
+@pytest.mark.skipif(_AS_ROOT, reason="root opens any file")
 @pytest.mark.parametrize("name", ["context.json", "digest.md", "manifest.json"])
 @pytest.mark.parametrize("mode", [0o000, 0o200])
-def test_an_unreadable_file_is_an_io_error_not_digest_mismatch(
-    stored: Stored, name: str, mode: int
-) -> None:
+def test_an_unreadable_file_is_digest_mismatch(stored: Stored, name: str, mode: int) -> None:
     (stored.dir / name).chmod(mode)
-    with pytest.raises(FilesError):
-        stored.check()
+    stored.refused("digest_mismatch")
 
 
-def test_an_unopenable_retro_directory_is_an_io_error(stored: Stored) -> None:
+@pytest.mark.skipif(_AS_ROOT, reason="root opens any directory")
+def test_an_unopenable_retro_directory_is_digest_mismatch(stored: Stored) -> None:
     stored.dir.chmod(0o000)
     try:
-        with pytest.raises(FilesError):
-            stored.check()
+        stored.refused("digest_mismatch")
     finally:
         stored.dir.chmod(0o700)
 
 
-def test_a_unix_socket_in_place_of_a_file_is_an_io_error(stored: Stored) -> None:
+def test_a_unix_socket_in_place_of_a_file_is_digest_mismatch(stored: Stored) -> None:
     path = stored.dir / "digest.md"
     path.unlink()
     stored.monkeypatch.chdir(stored.dir)  # a socket path is limited to about 100 bytes
     sock = socket.socket(socket.AF_UNIX)
     try:
         sock.bind("digest.md")
-        with pytest.raises(FilesError):
-            stored.check()
+        stored.refused("digest_mismatch")
     finally:
         sock.close()
+
+
+@pytest.mark.parametrize("code", [errno.ENXIO, errno.ENODEV, errno.EACCES, errno.EPERM])
+def test_an_open_error_of_a_refusal_errno_is_digest_mismatch(stored: Stored, code: int) -> None:
+    assert retroresume._classify(OSError(code, "x")).reason == "digest_mismatch"
+
+
+def test_another_errno_of_an_open_is_an_io_error(stored: Stored) -> None:
+    with pytest.raises(FilesError):
+        retroresume._classify(OSError(errno.EIO, "x"))
+
+
+class _Uid:
+    """A ``uid`` that is wrong for one asker only: the n-th directory check (0 is the digests
+    directory, 1 the retro's) or the file checks."""
+
+    def __init__(self, kind: str, nth: int = 0) -> None:
+        self.kind, self.nth, self.dirs = kind, nth, 0
+
+    def __call__(self) -> int:
+        asker = sys._getframe(1).f_code.co_name
+        wrong = False
+        if asker == "_private_dir":
+            wrong = self.kind == "dir" and self.dirs == self.nth
+            self.dirs += 1
+        elif asker == "_open_file":
+            wrong = self.kind == "file"
+        return os.geteuid() + 1 if wrong else os.geteuid()
+
+
+@pytest.mark.parametrize(
+    ("kind", "nth"), [("dir", 0), ("dir", 1), ("file", 0)], ids=["digests-dir", "retro-dir", "file"]
+)
+def test_a_directory_or_file_of_another_owner_is_digest_mismatch_at_each_level(
+    stored: Stored, kind: str, nth: int
+) -> None:
+    stored.monkeypatch.setattr(stored.gw, "uid", _Uid(kind, nth))
+    stored.refused("digest_mismatch")
+
+
+def test_a_fifo_where_an_empty_digest_belongs_is_digest_mismatch_without_blocking(
+    stored: Stored,
+) -> None:
+    """Every other check passes for an empty file (the FIFO has size 0 and no writer), so only
+    the regular-file check can tell it from a file."""
+    empty = hashlib.sha256(b"").hexdigest()
+
+    def context_change(context: dict[str, Any]) -> None:
+        context["digest_bytes"], context["digest_sha256"] = 0, empty
+
+    stored.rewrite_context(context_change)
+    set_row(stored.corpus.home, stored.id, digest_sha256=empty)
+    stored.rewrite_manifest(lambda manifest: manifest.__setitem__("digest_sha256", empty))
+    path = stored.dir / "digest.md"
+    path.write_bytes(b"")
+    path.chmod(0o600)
+    assert stored.check().digest_bytes == 0  # the same shape with a regular file passes
+    path.unlink()
+    os.mkfifo(path, 0o600)
+    signal.alarm(20)
+    try:
+        stored.refused("digest_mismatch")
+    finally:
+        signal.alarm(0)
 
 
 # --- the context -------------------------------------------------------------------------------
@@ -548,3 +615,25 @@ def test_a_retro_stored_before_the_release_that_added_resume_is_digest_missing(
     (stored.dir / "context.json").unlink()
     set_row(stored.corpus.home, stored.id, context_sha256=None)
     error_of(resume(stored.capsys, stored.gw, stored.id), 20, "digest_missing")
+
+
+def test_a_context_changed_in_a_valid_way_without_the_row_is_digest_mismatch(
+    stored: Stored,
+) -> None:
+    """Only the row's ``context_sha256`` anchor tells this context from the one that was stored."""
+    path = stored.dir / "context.json"
+    old = path.read_bytes()
+    new = old.replace(b'"s1.output_tokens":10', b'"s1.output_tokens":11')
+    assert new != old
+    path.write_bytes(new)
+    stored.refused("digest_mismatch")
+
+
+def test_a_manifest_changed_by_one_byte_in_a_valid_way_is_digest_mismatch(stored: Stored) -> None:
+    """Valid JSON of the right shape and size: only the context's ``manifest_sha256`` fails."""
+    path = stored.dir / "manifest.json"
+    old = path.read_bytes()
+    new = old.replace(b'"s1.i002"', b'"s1.i009"')
+    assert new != old and len(new) == len(old)
+    path.write_bytes(new)
+    stored.refused("digest_mismatch")

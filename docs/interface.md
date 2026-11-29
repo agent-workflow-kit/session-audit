@@ -1876,6 +1876,8 @@ The run files check (R9 and R13; copy):
 ```text
 open <state>/digests/<retro_id>/ through descriptors from the state directory (O_NOFOLLOW at every component; a directory owned by me,
     mode 0700); each of context.json, digest.md, manifest.json opened O_NOFOLLOW: a regular file, one link, owned by me, mode 0600
+    (a wrong owner or mode, a link, or a file or directory this user cannot open, or a socket, device or FIFO, is a refusal: digest_mismatch;
+    only another error, such as EIO, is an I/O error, exit 12)
 row.context_sha256 null, or the directory or any of the three files absent                                  -> digest_missing
 context.json: at most 8 MiB, SHA-256 == row.context_sha256, strict JSON (as Retro validation check 4), the closed shape above,
     retro_id == row.id, digest_sha256 == row.digest_sha256                                                  -> else digest_mismatch

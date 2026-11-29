@@ -189,15 +189,20 @@ def set_row(home: Path, retro_id: str, **columns: Any) -> None:
         conn.close()
 
 
-def stage_inputs(tmp_path: Path, home: Path, retro_id: str, csid: str, *, tamper: str = "") -> None:
+def stage_inputs(
+    tmp_path: Path, home: Path, retro_id: str, csid: str, *, tamper: str = "", flip: str = ""
+) -> None:
     """What claude-session stages into the new session: copies of the stored digest and manifest
-    under ``inputs/1/`` of the session directory (``tamper`` names a file that gets extra bytes)."""
+    under ``inputs/1/`` of the session directory (``tamper`` names a file that gets extra bytes,
+    ``flip`` one whose first byte changes: the same size)."""
     target = sessions_root(tmp_path) / csid / "inputs" / "1"
     target.mkdir(parents=True, exist_ok=True)
     for name in ("digest.md", "manifest.json"):
         data = (digest_dir(home, retro_id) / name).read_bytes()
         if name == tamper:
             data += b"x"
+        if name == flip:
+            data = bytes([data[0] ^ 1]) + data[1:]
         (target / name).write_bytes(data)
 
 

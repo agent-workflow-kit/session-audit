@@ -291,11 +291,20 @@ def _io_error() -> FilesError:
 
 def _classify(exc: OSError) -> RunFilesError:
     """An ``OSError`` of an open: a path that is gone is ``digest_missing``, a symlink, a
-    non-directory or a directory where a file belongs is ``digest_mismatch``; every other error
-    is an I/O error."""
+    non-directory, a directory where a file belongs, or a path this user may not open or that is
+    not a regular file (``EACCES``, ``EPERM``, ``ENXIO``, ``ENODEV``) is ``digest_mismatch``;
+    every other error is an I/O error."""
     if exc.errno == errno.ENOENT:
         return RunFilesError("digest_missing")
-    if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+    if exc.errno in (
+        errno.ELOOP,
+        errno.ENOTDIR,
+        errno.EISDIR,
+        errno.EACCES,
+        errno.EPERM,
+        errno.ENXIO,
+        errno.ENODEV,
+    ):
         return RunFilesError("digest_mismatch")
     raise _io_error() from exc
 
