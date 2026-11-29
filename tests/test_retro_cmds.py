@@ -853,6 +853,26 @@ def test_delete_never_touches_retro_starts_or_retro_sessions_and_the_cleanup_goe
     assert session_rows(corpus.home)[CSID]["cleanup_state"] == "done"
 
 
+def test_delete_keeps_the_retro_agents_row_of_a_deleted_interactive_retro(
+    gw: RetroGateway, corpus: Corpus, store: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    one = done(corpus.home, 1, csession_id=CSID)
+    conn = connect(corpus.home)
+    conn.execute(
+        "INSERT INTO retro_agents (agent_id, retro_id, csession_id, teardown_state, created_at) "
+        "VALUES ('ag-aaaaaaaa', ?, ?, 'pending', 1)",
+        (one, CSID),
+    )
+    conn.commit()
+    conn.close()
+    assert delete(capsys, gw, one).code == 0
+    conn = connect(corpus.home)
+    try:
+        assert conn.execute("SELECT teardown_state FROM retro_agents").fetchall() == [("pending",)]
+    finally:
+        conn.close()
+
+
 def test_a_busy_checkpoint_is_a_retryable_exit_12_after_the_rows_are_gone(
     gw: RetroGateway,
     corpus: Corpus,

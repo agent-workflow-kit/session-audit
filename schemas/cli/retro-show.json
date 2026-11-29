@@ -290,6 +290,25 @@
           "type": "null"
         }
       ]
+    },
+    "mode": {
+      "enum": [
+        "headless",
+        "interactive"
+      ],
+      "description": "How the retro was launched; always printed, absent in older documents (headless)."
+    },
+    "agent_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^ag-[a-z2-7]{8}(?![\\s\\S])"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The agent-spawn agent of an interactive retro (null for headless or before 16a recorded it); always printed, absent in older documents."
     }
   },
   "required": [
@@ -390,6 +409,7 @@
               "runner_lost",
               "session_not_started",
               "claude_session_error",
+              "agent_spawn_error",
               "session_failed",
               "no_artifact",
               "artifact_invalid",

@@ -95,7 +95,7 @@ def test_reopening_changes_nothing(tmp_path: Path) -> None:
         assert store.conn.execute(
             "SELECT count(*), max(applied_at) FROM schema_migrations"
         ).fetchone() == (
-            1,
+            2,
             1767225600000,
         )
 
@@ -611,7 +611,7 @@ def test_concurrent_first_opens_in_processes_all_succeed(tmp_path: Path) -> None
         for child in children:
             code = child.wait(timeout=120)
             assert code == 0, child.stderr.read() if child.stderr else b""
-        assert ledger(directory) == [800]
+        assert ledger(directory) == [800, 4000]
 
 
 def test_a_wal_switch_that_stays_busy_gives_up_at_the_budget(tmp_path: Path) -> None:

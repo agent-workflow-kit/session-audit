@@ -27,9 +27,13 @@ from .redact import DIGEST_FORMAT
 __all__ = ["retro_key"]
 
 
-def retro_key(sections: Iterable[SectionHash], skill: str, model: str | None) -> str:
+def retro_key(
+    sections: Iterable[SectionHash], skill: str, model: str | None, mode: str = "headless"
+) -> str:
     """The key of the digested ``sections`` (every skip already applied), the skill name and the
-    model (None or empty both mean "Claude Code's default": the key holds ``""``)."""
+    model (None or empty both mean "Claude Code's default": the key holds ``""``). The mode enters
+    the document only for ``interactive`` (a human-steered retro is a different product), so every
+    stored headless key is unchanged."""
     parts = sorted((s.session_id, s.sha256) for s in sections)
     doc = {
         "v": DIGEST_FORMAT,
@@ -37,5 +41,7 @@ def retro_key(sections: Iterable[SectionHash], skill: str, model: str | None) ->
         "skill": skill,
         "model": model or "",
     }
+    if mode == "interactive":
+        doc["mode"] = "interactive"
     text = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

@@ -103,6 +103,7 @@ class Retro:
         retro_id: str,
         key: str,
         again_of: str | None,
+        mode: str = "headless",
     ) -> None:
         self.ctx = ctx
         self.store = store
@@ -110,6 +111,8 @@ class Retro:
         self.id = retro_id
         self.key = key
         self.again_of = again_of
+        self.mode = mode
+        self.agent_id: str | None = None
         self.digest_sha256: str | None = None
         self.csession_id: str | None = None
         self.state = "digesting"
@@ -149,6 +152,8 @@ class Retro:
             self.digest_sha256 = values["digest_sha256"]
         if "csession_id" in values:
             self.csession_id = values["csession_id"]
+        if "agent_id" in values:
+            self.agent_id = values["agent_id"]
         if "cost_usd" in values:
             self.cost_usd = values["cost_usd"]
         self.log(
@@ -180,6 +185,7 @@ class Retro:
             hook_output_ignored=output_ignored,
             findings=findings,
             candidates=candidates,
+            mode=self.mode,
         )
 
     def set_columns(self, columns: Mapping[str, Any]) -> None:
@@ -211,6 +217,7 @@ class Retro:
             findings=findings,
             candidates=candidates,
             cost_usd=self.cost_usd,
+            mode=self.mode,
         )
         for line in hooks.warning_text(
             hooks.run_hooks(gw, settings, payload, cancel=cancel), hooks.POST_RETRO
@@ -321,8 +328,8 @@ def insert_retro(
         conn.execute(
             "INSERT INTO retros (id, key, state, reason, scope, resolved_scope, skill, model, "
             "created_at, session_map, again_of, lease_pid, lease_start, lease_expires_at, "
-            "counts, dropped, redacted, warnings) "
-            "VALUES (?, ?, 'digesting', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            "counts, dropped, redacted, warnings, mode) "
+            "VALUES (?, ?, 'digesting', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
             (
                 retro_id,
                 prepared.key,
@@ -339,6 +346,7 @@ def insert_retro(
                 json.dumps(counts, separators=(",", ":")),
                 json.dumps({"findings": 0, "candidates": 0}, separators=(",", ":")),
                 json.dumps(_row_warnings(ctx, prepared), separators=(",", ":")),
+                prepared.mode,
             ),
         )
     held = lease.Lease(
@@ -349,7 +357,7 @@ def insert_retro(
         lease.LEASE_SECONDS,
         lease.RENEW_SECONDS,
     )
-    row = Retro(ctx, store, held, retro_id, prepared.key, again_of)
+    row = Retro(ctx, store, held, retro_id, prepared.key, again_of, prepared.mode)
     try:
         row.log()
     except BaseException:

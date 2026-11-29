@@ -1,5 +1,6 @@
 {
   "again_of": null,
+  "agent_id": null,
   "candidates": [],
   "cleanup": null,
   "cost_usd": null,
@@ -28,6 +29,7 @@
   "id": "ra-jaaaaaaa",
   "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "metrics": {},
+  "mode": "headless",
   "model": null,
   "num_turns": null,
   "outcome": null,

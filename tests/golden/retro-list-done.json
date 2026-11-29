@@ -7,6 +7,7 @@
       "finished_at": null,
       "id": "ra-caaaaaaa",
       "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "headless",
       "reason": null,
       "scope": {
         "kind": null,
