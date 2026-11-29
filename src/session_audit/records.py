@@ -30,6 +30,7 @@ columns. A violation is one error and leaves the stored row as it was.
 
 from __future__ import annotations
 
+import collections
 import enum
 import json
 import math
@@ -499,12 +500,18 @@ REVIEW_COLUMNS = (
     "finished_at",
 )
 # Never change once stored (review-run sets them when it creates the run).
-_REVIEW_IDENTITY = ("skill", "repo", "pr", "mode", "previous_run")
+_REVIEW_IDENTITY = ("skill", "repo", "pr", "mode", "previous_run", "created_at")
 # NULL until review-run launches the agent, then fixed: a value may be set once, never changed.
 _REVIEW_SET_ONCE = ("agent_id", "csession_id")
 # Final once the run is finished (``finished_at`` stored); ``teardown``, ``warnings`` still change.
+# review-run sets the agent only on a running or escalated run and ends a run (state, reason, exit
+# code, ``finished_at``) in one transaction after which the run is immutable, so a finished run
+# gains no agent or session and keeps its reason.
 _REVIEW_FINAL = (
+    "agent_id",
+    "csession_id",
     "state",
+    "reason",
     "exit_code",
     "finished_at",
     "verdict",
@@ -604,7 +611,17 @@ def parse_review_list(
             kept.extend(forms.values())
         else:
             errors += len(forms)
-    return kept, errors, doc["truncated"]
+    # One agent and one csession per run: entries that share either are all dropped (a forged
+    # claim can neither take over nor shadow the real run). ``previous_run`` may repeat.
+    agents = collections.Counter(r.agent_id for r in kept if r.agent_id is not None)
+    sessions = collections.Counter(r.csession_id for r in kept if r.csession_id is not None)
+    unique = [
+        r
+        for r in kept
+        if (r.agent_id is None or agents[r.agent_id] == 1)
+        and (r.csession_id is None or sessions[r.csession_id] == 1)
+    ]
+    return unique, errors + len(kept) - len(unique), doc["truncated"]
 
 
 # --- the store --------------------------------------------------------------------------------
@@ -715,6 +732,21 @@ _REVIEW_UPSERT = (
     "ON CONFLICT (run_id) DO UPDATE SET "
     + ", ".join(f"{name} = excluded.{name}" for name in REVIEW_COLUMNS[1:])
 )
+
+
+def _claimed_elsewhere(conn: sqlite3.Connection, record: ReviewRecord) -> bool:
+    """Whether a stored row of another run already holds this run's agent or csession (the first
+    claim wins; review-run gives each run its own agent)."""
+    for column, value in (("agent_id", record.agent_id), ("csession_id", record.csession_id)):
+        if (
+            value is not None
+            and conn.execute(
+                f"SELECT 1 FROM review_records WHERE {column} = ? AND run_id != ? LIMIT 1",
+                (value, record.run_id),
+            ).fetchone()
+        ):
+            return True
+    return False
 
 
 def _meta_text(conn: sqlite3.Connection, key: str) -> str | None:
@@ -1101,7 +1133,9 @@ class _ReviewCollection(_Collection):
         rows = conn.execute("SELECT COUNT(*) FROM review_records").fetchone()[0]
         for record in batch:
             verdict = classify_review(stored.get(record.run_id), record)
-            if verdict is None:
+            if verdict is None or (
+                verdict is not Upsert.UNCHANGED and _claimed_elsewhere(conn, record)
+            ):
                 self.counts.errors += 1
             elif verdict is Upsert.INSERTED and rows >= ROW_CAP:
                 # todo(#43): a capped table recovers only as rows age out (PR 5, prune).

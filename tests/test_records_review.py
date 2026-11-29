@@ -16,7 +16,7 @@ import pytest
 
 from session_audit import records, rrversion
 from session_audit.config import Settings
-from session_audit.gateway import CallResult, CallStatus
+from session_audit.gateway import CallResult, CallStatus, SystemGateway
 from session_audit.harness import Invalid
 from session_audit.store import Store, open_store
 
@@ -24,6 +24,8 @@ from .fake_agent_spawn import FakeAgentSpawn
 from .fake_agent_spawn import list_doc as as_list_doc
 from .fake_agent_spawn import step as as_step
 from .fake_agent_spawn import version_step as as_version
+from .fake_claude_session import FakeClaudeSession
+from .fake_claude_session import version_step as cs_version_step
 from .fake_review_run import (
     AGENT,
     CSID,
@@ -37,6 +39,7 @@ from .fake_review_run import (
 from .ingesthelp import S1, Corpus, connect, ingest, messages, meta, scalar
 from .schemas import REVIEW_RUN_SCHEMA_ROOT, validate
 from .storehelp import ClockedGateway
+from .test_harness import CS1, World
 from .test_records import CUTOFF_MS, DAY_MS, NOW, NOW_MS, Quick, Recording, _dt, stamp
 
 DEFS = json.loads((REVIEW_RUN_SCHEMA_ROOT / "defs.json").read_text(encoding="utf-8"))["$defs"]
@@ -47,13 +50,20 @@ def rid(n: int) -> str:
     return "rr-" + "".join(alphabet[(n >> (5 * i)) & 31] for i in range(8))
 
 
+def ids(n: int) -> dict[str, Any]:
+    """The agent and csession of run ``n``: one agent per run (review-run's exclusive_agent), so
+    run 1 has the fake's ``AGENT`` and ``CSID`` and every other run its own."""
+    tail = rid(n - 1)[3:]
+    return {"agent_id": f"ag-{tail}", "csession_id": f"cs-{tail}"}
+
+
 def doc(n: int = 1, **changes: Any) -> dict[str, Any]:
     """A finished run created two days ago and finished one day ago."""
-    return run_doc(rid(n), created_at=stamp(2), finished_at=stamp(1), changes=changes or None)
+    return run_doc(rid(n), created_at=stamp(2), finished_at=stamp(1), changes={**ids(n), **changes})
 
 
 def running(n: int = 1, **changes: Any) -> dict[str, Any]:
-    return run_doc(rid(n), state="running", created_at=stamp(2), changes=changes or None)
+    return run_doc(rid(n), state="running", created_at=stamp(2), changes={**ids(n), **changes})
 
 
 def parse(document: object) -> tuple[list[records.ReviewRecord], int, bool]:
@@ -359,6 +369,7 @@ def test_classify_a_new_run_an_equal_run_and_a_changed_one() -> None:
         ("pr", "git.example.com/team/app#7"),
         ("mode", "interactive"),
         ("previous_run", "rr-bbbbbbbb"),
+        ("created_at", NOW_MS),
         ("agent_id", "ag-bbbbbbbb"),
         ("csession_id", "cs-bbbbbbbb"),
     ],
@@ -392,6 +403,7 @@ def test_an_agent_or_session_id_may_be_set_once_but_never_changed_or_cleared() -
         ("verdict", None),
         ("risk", "high"),
         ("coverage_status", "partial"),
+        ("reason", "timeout"),
         ("severity_counts", None),
         ("severity_counts", '{"blocker":9}'),
     ],
@@ -399,6 +411,22 @@ def test_an_agent_or_session_id_may_be_set_once_but_never_changed_or_cleared() -
 def test_a_finished_runs_final_columns_never_change(column: str, value: Any) -> None:
     record = only(doc(1))
     assert records.classify_review(stored_of(record, **{column: value}), record) is None
+
+
+@pytest.mark.parametrize("column", ["agent_id", "csession_id"])
+def test_a_finished_run_never_gains_an_agent_or_session_id(column: str) -> None:
+    record = only(doc(1))
+    assert records.classify_review(stored_of(record, **{column: None}), record) is None
+    unfinished = only(running(1))
+    assert (
+        records.classify_review(stored_of(unfinished, **{column: None}), unfinished)
+        is records.Upsert.UPDATED
+    )
+
+
+def test_a_finished_run_that_never_had_ids_keeps_none() -> None:
+    bare = only(doc(1, agent_id=None, csession_id=None))
+    assert records.classify_review(stored_of(bare), bare) is records.Upsert.UNCHANGED
 
 
 def test_a_finished_run_never_returns_to_unfinished() -> None:
@@ -409,7 +437,7 @@ def test_a_finished_run_never_returns_to_unfinished() -> None:
 
 @pytest.mark.parametrize(
     ("column", "value"),
-    [("phase", "session"), ("reason", "x"), ("escalated_at", NOW_MS), ("teardown", "pending")]
+    [("phase", "session"), ("escalated_at", NOW_MS), ("teardown", "pending")]
     + [("warnings", '["hook_failed"]')],
 )
 def test_a_finished_run_still_takes_its_teardown_and_warnings(column: str, value: Any) -> None:
@@ -631,9 +659,12 @@ def test_a_running_run_is_followed_to_its_end(gw: Script, store: Store) -> None:
         {"pr": "git.example.com/team/app#9"},
         {"mode": "interactive"},
         {"previous_run": "rr-bbbbbbbb"},
+        {"created_at": "2026-05-30T00:00:00Z"},
+        {"reason": "timeout"},
         {"agent_id": "ag-bbbbbbbb"},
         {"agent_id": None},
         {"csession_id": "cs-bbbbbbbb"},
+        {"csession_id": None},
         {"state": "failed"},
         {"exit_code": 16},
         {"finished_at": "2026-05-31T13:00:00Z"},
@@ -651,6 +682,81 @@ def test_a_violation_is_one_error_and_leaves_the_row_unchanged(
     assert counts.review_run.errors == 1 and counts.review_run.captured == 0
     assert counts.review_run.state == "ok"
     assert rows(store, "SELECT * FROM review_records ORDER BY run_id") == before
+
+
+def test_a_finished_run_listed_later_with_ids_it_never_had_is_an_error(
+    gw: Script, store: Store
+) -> None:
+    gw.listing = list_doc([doc(1, agent_id=None, csession_id=None)])
+    collect(gw, store)
+    before = rows(store, "SELECT * FROM review_records")
+    gw.listing = list_doc([doc(1)])
+    counts = collect(gw, store)
+    assert counts.review_run.errors == 1 and counts.review_run.captured == 0
+    assert rows(store, "SELECT * FROM review_records") == before
+
+
+def test_two_listed_runs_sharing_an_agent_or_session_id_are_all_dropped() -> None:
+    found, errors, _ = parse(list_doc([doc(1), doc(2, agent_id=ids(1)["agent_id"]), doc(3)]))
+    assert [r.run_id for r in found] == [rid(3)] and errors == 2
+    found, errors, _ = parse(list_doc([doc(1), doc(2, csession_id=ids(1)["csession_id"]), doc(3)]))
+    assert [r.run_id for r in found] == [rid(3)] and errors == 2
+
+
+def test_runs_without_ids_do_not_collide_and_a_shared_previous_run_is_fine() -> None:
+    bare = {"agent_id": None, "csession_id": None}
+    found, errors, _ = parse(
+        list_doc(
+            [
+                doc(1, **bare),
+                doc(2, **bare),
+                doc(3, previous_run=rid(1)),
+                doc(4, previous_run=rid(1)),
+            ]
+        )
+    )
+    assert len(found) == 4 and errors == 0
+
+
+def test_a_listed_run_claiming_a_stored_runs_agent_or_session_is_refused(
+    gw: Script, store: Store
+) -> None:
+    publish(gw, [1])
+    collect(gw, store)
+    before = rows(store, "SELECT * FROM review_records")
+    gw.listing = list_doc([doc(2, agent_id=AGENT), doc(3, csession_id=CSID), doc(4)])
+    counts = collect(gw, store)
+    assert counts.review_run.errors == 2 and counts.review_run.captured == 1
+    assert rows(store) == [rid(1), rid(4)]
+    assert rows(store, f"SELECT * FROM review_records WHERE run_id = '{rid(1)}'") == before
+
+
+def test_a_stored_run_cannot_take_the_agent_of_another_run_later(gw: Script, store: Store) -> None:
+    gw.listing = list_doc([doc(1), running(2, agent_id=None, csession_id=None)])
+    collect(gw, store)
+    before = rows(store, "SELECT * FROM review_records ORDER BY run_id")
+    gw.listing = list_doc([running(2, agent_id=AGENT)])
+    counts = collect(gw, store)
+    assert counts.review_run.errors == 1 and counts.review_run.captured == 0
+    assert rows(store, "SELECT * FROM review_records ORDER BY run_id") == before
+    gw.listing = list_doc([running(2, csession_id=CSID)])
+    assert collect(gw, store).review_run.errors == 1
+    assert rows(store, "SELECT * FROM review_records ORDER BY run_id") == before
+    gw.listing = list_doc([doc(1), running(2)])  # its own ids: the normal NULL to value
+    counts = collect(gw, store)
+    assert counts.review_run.errors == 0 and counts.review_run.captured == 1
+    assert rows(store, f"SELECT agent_id FROM review_records WHERE run_id = '{rid(2)}'") == [
+        ids(2)["agent_id"]
+    ]
+
+
+def test_a_shared_agent_in_one_document_stores_neither_run_across_batches(
+    gw: Script, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(records, "REVIEW_BATCH", 1)
+    gw.listing = list_doc([doc(1), doc(2, agent_id=AGENT), doc(3)])
+    counts = collect(gw, store)
+    assert counts.review_run.errors == 2 and rows(store) == [rid(3)]
 
 
 def test_a_finished_summary_that_turns_null_is_an_error(gw: Script, store: Store) -> None:
@@ -998,6 +1104,37 @@ def test_the_fake_documents_are_the_pinned_ones() -> None:
     assert REVIEW_RUN_PINNED_VERSION == "0.24.0"
 
 
+@pytest.mark.parametrize(
+    "since",
+    ["0", "0s", "5ms", "5s", "5m", "5h", "400d", "36500d", "2026-05-31T13:00:00Z"]
+    + ["2026-05-31T13:00:00.123+02:00"],
+)
+def test_the_fake_takes_the_since_values_the_real_program_takes(tmp_path: Path, since: str) -> None:
+    fake = FakeReviewRun(tmp_path)
+    fake.script("list", step(list_doc([])))
+    done = SystemGateway(kill_grace=1).run(
+        [str(fake.program), "list", "--since", since, "--json"], env=fake.env(), timeout=10
+    )
+    assert done.ok, since
+
+
+@pytest.mark.parametrize(
+    "since",
+    ["5", "00001", "36501d", "876001h", "3153600000001s", "99999999999999999999d", "-5d"]
+    + ["2026-13-45T25:61:61Z", "2026-02-30T00:00:00Z", "2026-05-31", "5 d", "soon", ""],
+)
+def test_the_fake_refuses_the_since_values_the_real_program_refuses(
+    tmp_path: Path, since: str
+) -> None:
+    fake = FakeReviewRun(tmp_path)
+    fake.script("list", step(list_doc([])))
+    done = SystemGateway(kill_grace=1).run(
+        [str(fake.program), "list", "--since", since, "--json"], env=fake.env(), timeout=10
+    )
+    assert done.status is CallStatus.EXITED and done.returncode == 2, since
+    assert fake.keys() == ["<usage>"]
+
+
 def test_the_default_config_starts_no_review_run_at_all(
     fake: FakeReviewRun, capsys: pytest.CaptureFixture[str], _private_environment: Path
 ) -> None:
@@ -1022,25 +1159,27 @@ def test_a_run_without_a_harness_step_reports_not_run_and_starts_nothing(
     assert run.doc["records"]["review_run"]["state"] == "not_run" and fake.calls() == []
 
 
-class UsableClaudeSession(Recording):
-    """A claude-session that is usable (``--version``) and whose ``status`` fails."""
-
-    def run(self, argv: Any, **kwargs: Any) -> CallResult:
-        if Path(str(argv[0])).name == "claude-session":
-            self.programs.append("claude-session")
-            if argv[1:] == ["--version"]:
-                return CallResult(CallStatus.EXITED, 0, stdout="claude-session 0.45.3\n")
-            return CallResult(CallStatus.EXITED, 1, stdout="")
-        return super().run(argv, **kwargs)
-
-
 def test_the_hook_path_never_collects_records(
-    fake: FakeReviewRun, capsys: pytest.CaptureFixture[str], _private_environment: Path
+    fake: FakeReviewRun,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _private_environment: Path,
 ) -> None:
-    configure(_private_environment, fake)
+    directory = tmp_path / "fake-cs"
+    directory.mkdir()
+    sessions = FakeClaudeSession(directory)
+    monkeypatch.setenv("FAKE_CLAUDE_SESSION_SCENARIO", str(sessions.scenario_path))
+    monkeypatch.setenv("FAKE_CLAUDE_SESSION_LOG", str(sessions.log_path))
+    sessions.script("--version", cs_version_step("0.45.3"))
+    configure(_private_environment, fake, extra=f"  claude_session_cmd: {sessions.program}\n")
     script_world(fake, [1])
-    run = ingest(capsys, UsableClaudeSession(), "--session", "cs-abcdefgh")
-    assert run.code in (0, 12)  # the scripted status fails: the hook path has its snapshot only
+    World(sessions).add(CS1, [S1]).publish()
+    gateway = ClockedGateway()
+    gateway.clock.advance(30 * 86400)
+    run = ingest(capsys, gateway, "--session", CS1)
+    assert run.code == 0, run.out + run.err
+    assert run.doc["records"]["review_run"]["state"] == "not_run"
     assert fake.calls() == []
 
 
