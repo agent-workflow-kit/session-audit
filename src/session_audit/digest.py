@@ -130,10 +130,27 @@ _SUBAGENT = _KIND_CODE["subagent"]
 _URGENT = frozenset(_KIND_CODE[k] for k in ("tool_error", "denial", "interruption", "rejection"))
 _USD4 = Decimal("0.0001")
 
-# Packed sort key of an item in time order: (rank, time, line offset, block, sequence). Rank 0 is
-# an item of the main file (a null time sorts first, as it lies before the first timestamp), rank
-# 1 a subagent item whose parent call is unknown (last).
-_TS_BITS, _OFF_BITS, _BLK_BITS, _SEQ_BITS = 42, 50, 10, 40
+# Packed sort key of an item in time order: (rank, time, line offset, block, source, sequence), a
+# Python int of about 165 bits (a tuple of the six fields costs about 192 bytes per item, the int
+# about 104: roughly 1.85 times less memory on a session with a million items). Rank 0 is an item
+# of the main file (a null time sorts first, as it lies before the first timestamp), rank 1 an
+# item whose place in the main file is unknown (last: a subagent whose parent call is not in the
+# file), rank 2 and above is for items that must follow all of those. The source is MAIN_SOURCE
+# (-1) for an item of the main file or one derived from the store, else the index of the agent
+# the item belongs to, so an item with no time of its own sorts directly after its own agent's
+# item and not after another agent's (equal rank, time, offset and block, then the source, then
+# the sequence).
+_TS_BITS, _OFF_BITS, _BLK_BITS, _SRC_BITS, _SEQ_BITS = 42, 50, 10, 20, 40
+MAIN_SOURCE = -1
+
+# Priority of an item (0 is kept first). ``_FIXED_PRIORITY`` holds the kinds that ignore the hot
+# turns; every other kind is 1 in a hot turn, else its ``_COLD_PRIORITY`` entry or the default.
+# ``PRIORITY_LEVELS`` is the number of levels; level 3 exists for a kind that should be dropped
+# before any other (format 4 uses it, format 3 has no item of it).
+PRIORITY_LEVELS = 4
+_DEFAULT_PRIORITY = 2
+_FIXED_PRIORITY: dict[int, int] = {code: 0 for code in _URGENT}
+_COLD_PRIORITY: dict[int, int] = {}
 
 _TURN_COST_SQL = (
     "SELECT line_offset, input_tokens + output_tokens + cache_read_tokens + "
@@ -536,13 +553,97 @@ def _body_size(time: str, kind: str, text: str) -> int:
 @dataclass
 class _Agent:
     text: str = field(repr=False)  # "<type> tool_calls=<n> tool_errors=<n> tokens=<n>", rendered
+    # The stored path of the agent's transcript (``agents.file_id`` joined to ``files``), or None:
+    # no file row means the file is unread. Nothing in format 3 reads it; pass 2 can.
+    path: bytes | None = field(default=None, repr=False)
+
+
+def item_priority(kind: int, hot: bool) -> int:
+    """The priority of an item of ``kind`` (0 first) in a turn that is hot or not."""
+    fixed = _FIXED_PRIORITY.get(kind)
+    if fixed is not None:
+        return fixed
+    return 1 if hot else _COLD_PRIORITY.get(kind, _DEFAULT_PRIORITY)
+
+
+def _join_fields(head: str, *fields: tuple[str, int | str]) -> str:
+    """``head name=value name=value``: names and numbers the tool wrote itself, joined AFTER the
+    text pipeline. They must never go through ``digest_text``: its ``assignment`` pattern reads
+    ``tokens=1234567`` as a secret assignment and redacts it."""
+    return " ".join([head, *(f"{name}={value}" for name, value in fields)])
+
+
+def _field_value(text: str, empty: str = "-") -> str:
+    """A value copied from a transcript, a meta file or a snapshot (already through
+    ``digest_text``) as one space-free token: leading and trailing spaces removed, ``empty`` when
+    nothing is left, every other run of spaces one ``_``. Without it a value such as ``x denial``
+    would forge a field of the item line."""
+    return "_".join(part for part in text.strip(" ").split(" ") if part) or empty
+
+
+MAX_AGENT_OPENS = 50  # agent files opened per session, across both passes and every restart
+MAX_RESTARTS = 2  # builds of one session started again because an agent file changed
+# Opens that pass 1 may not use, so pass 2 can still re-open the agents it keeps items of: the
+# per-session cap of ``agent_error`` items (format 4).
+# todo(#47): the open cap is cumulative, so after round 1 a restart rescan's pass 1 sees opens >= 30
+# and refuses every agent, including unchanged tried ones (they end up transcript=unread); issue 2
+# must budget opens per round or count pass-1 opens separately.
+PASS2_OPEN_RESERVE = 20
+
+
+class _AgentBooks:
+    """What pass 1 and pass 2 have done to the agent files of ONE session (it lives on the ``_Run``
+    by session id and every scan of the session shares it, so a rescan after a restart keeps it):
+    which agents were opened, how many opens were spent, which are marked unread, and how many
+    restarts were used. A restart reuses the tried set: an agent pass 1 did not try is never
+    opened, an agent marked unread keeps its slot and is never opened again."""
+
+    def __init__(self) -> None:
+        self.opens = 0
+        self.restarts = 0
+        self.tried: set[int] = set()
+        self.unread: set[int] = set()
+        self.frozen = False  # set by the first restart: the tried set no longer grows
+
+    def take(self, index: int, *, pass_two: bool = False) -> bool:
+        """Spend one open on agent ``index``; False (no open) when it is unread, was not tried
+        before a restart, or the session has used its opens: pass 1 may use at most
+        ``MAX_AGENT_OPENS - PASS2_OPEN_RESERVE`` of them, pass 2 (``pass_two``) all of them."""
+        if index in self.unread or (self.frozen and index not in self.tried):
+            return False
+        # todo(#47): cumulative cap, see PASS2_OPEN_RESERVE: a restart rescan's pass 1 is refused.
+        limit = MAX_AGENT_OPENS if pass_two else MAX_AGENT_OPENS - PASS2_OPEN_RESERVE
+        if self.opens >= limit:
+            return False
+        self.opens += 1
+        self.tried.add(index)
+        return True
+
+    def fail(self, indexes: Iterable[int]) -> bool:
+        """Agents whose file no longer gives what pass 1 saw (or could not be opened): mark them
+        unread. True when the build of the session must start again: some agent was newly marked
+        and the session has restarts left (at most one per agent, ``MAX_RESTARTS`` per session)."""
+        fresh = {i for i in indexes if i not in self.unread}
+        self.unread |= fresh
+        if not fresh or self.restarts >= MAX_RESTARTS:
+            return False
+        self.restarts += 1
+        self.frozen = True
+        return True
 
 
 class _Scan:
     """The items of one session as columns. Index = sequence: the main file's items in the order
     they are finished, then one item per agent. Holds no text but the agents' short summaries."""
 
-    def __init__(self, session_id: str, file_id: int, path: bytes, main_items: int) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        file_id: int,
+        path: bytes,
+        main_items: int,
+        books: _AgentBooks | None = None,
+    ) -> None:
         self.session_id = session_id
         self.file_id = file_id
         self.path = path
@@ -553,48 +654,61 @@ class _Scan:
         self.size = array("q")  # bytes after the ref
         self.kind = array("b")
         self.rank = array("b")
+        self.source = array("q")  # MAIN_SOURCE, or the agent index (ordering, see _SRC_BITS)
+        self.read = array("b")  # 1: the text is re-read from the file of ``source`` in pass 2
         self.turn = array("q")  # -1: no turn
         self.prompts = array("q")  # line offsets of the prompt items, in file order
         self.hot: frozenset[int] = frozenset()
         self.agents: list[_Agent] = []
+        self.books = books if books is not None else _AgentBooks()
 
     def __len__(self) -> int:
         return len(self.kind)
 
-    def add(self, kind: int, ts: int | None, offset: int, block: int, size: int, rank: int) -> None:
+    def add(
+        self,
+        kind: int,
+        ts: int | None,
+        offset: int,
+        block: int,
+        size: int,
+        rank: int,
+        source: int = MAIN_SOURCE,
+        read: bool = True,
+    ) -> None:
         self.ts.append(-1 if ts is None else ts)
         self.offset.append(offset)
         self.block.append(block)
         self.size.append(size)
         self.kind.append(kind)
         self.rank.append(rank)
+        self.source.append(source)
+        self.read.append(1 if read else 0)
 
     def sort_key(self, seq: int) -> int:
-        ts = max(0, self.ts[seq])
-        return (
-            (
-                (
-                    (((self.rank[seq] << _TS_BITS) | min(ts, (1 << _TS_BITS) - 1)) << _OFF_BITS)
-                    | min(max(0, self.offset[seq]), (1 << _OFF_BITS) - 1)
-                )
-                << _BLK_BITS
-                | min(self.block[seq], (1 << _BLK_BITS) - 1)
-            )
-            << _SEQ_BITS
-        ) | min(seq, (1 << _SEQ_BITS) - 1)
+        """The packed key (see ``_TS_BITS``): each field is clamped to its width, never masked."""
+        key = self.rank[seq]
+        for value, bits in (
+            (max(0, self.ts[seq]), _TS_BITS),
+            (max(0, self.offset[seq]), _OFF_BITS),
+            (self.block[seq], _BLK_BITS),
+            (self.source[seq] + 1, _SRC_BITS),  # main and derived items first
+            (seq, _SEQ_BITS),
+        ):
+            key = (key << bits) | min(value, (1 << bits) - 1)
+        return key
 
     def time_order(self) -> list[int]:
         return sorted(range(len(self)), key=self.sort_key)
 
     def priority(self, seq: int) -> int:
-        if self.kind[seq] in _URGENT:
-            return 0
-        return 1 if self.turn[seq] in self.hot else 2
+        return item_priority(self.kind[seq], self.turn[seq] in self.hot)
 
     def newest_key(self, seq: int) -> int:
-        """Ascending = newest first, for the total cap. An agent with no parent call time (rank 1)
-        counts as the newest, as it does in the per-session cap."""
-        return -(1 << 62) if self.rank[seq] == 1 else -self.ts[seq]
+        """Ascending = newest first, for the total cap. An item of rank >= 1 (a subagent with no
+        parent call time) counts as the newest, as it does in the per-session cap; a rank 0 item
+        with no time sorts oldest (key +1)."""
+        return -(1 << 62) if self.rank[seq] >= 1 else -self.ts[seq]
 
     def time_text(self, seq: int) -> str:
         return _stamp(self.ts[seq] if self.ts[seq] >= 0 else None)
@@ -625,6 +739,12 @@ class _Run:
         )
         self.now_ms = int(ctx.gateway.now().timestamp() * 1000)
         self.quiet_ms = int(scope.quiet_after.total_seconds() * 1000)
+        self._books: dict[str, _AgentBooks] = {}
+
+    def books_of(self, session_id: str) -> _AgentBooks:
+        """The agent books of one session, kept for the whole run: a restart rescans the session
+        and must not forget its opens, restarts, tried, unread and frozen state."""
+        return self._books.setdefault(session_id, _AgentBooks())
 
     # --- opening a stored transcript, checked ----------------------------------------------------
 
@@ -700,8 +820,11 @@ class _Changed(Exception):
     """The transcript is not the one the store counted (read or re-read differently)."""
 
 
-def _stored_items(run: _Run, opened: Opened, previous: Progress) -> Iterator[_Raw]:
-    """The digest items of the main file up to its stored offset and no further. Raises
+def _stored_items(
+    run: _Run, opened: Opened, previous: Progress, *, main: bool = True
+) -> Iterator[_Raw]:
+    """The digest items of a stored file (the main file, or an agent file with ``main`` False)
+    up to its stored offset and no further. Raises
     ``_Changed`` when the bytes up to the offset do not end exactly at it (a line that straddles
     it, or a file that now ends earlier)."""
     view = Opened(
@@ -715,7 +838,7 @@ def _stored_items(run: _Run, opened: Opened, previous: Progress) -> Iterator[_Ra
         file_budget=NEVER,
         run_deadline=None,
     )
-    context = ParseContext(mtime_ns=opened.stat.st_mtime_ns, main=True, digest=True)
+    context = ParseContext(mtime_ns=opened.stat.st_mtime_ns, main=main, digest=True)
     yield from _raw_items(read, context)
     if read.stop is not Stop.EOF or read.checkpoint().offset != previous.offset:
         raise _Changed
@@ -741,7 +864,7 @@ def _scan_session(run: _Run, session_id: str) -> _Scan | str:
         if run.live(session_id, opened.stat.st_mtime_ns):
             return "live"
         agents, _ = derive.agent_values(run.conn, session_id)
-        scan = _Scan(session_id, int(row[0]), path, 0)
+        scan = _Scan(session_id, int(row[0]), path, 0, run.books_of(session_id))
         parents: dict[str, list[int]] = {}
         for i, a in enumerate(agents):  # agents may share one parent call
             if a.parent_tool_call_id:
@@ -776,9 +899,11 @@ def _scan_session(run: _Run, session_id: str) -> _Scan | str:
 
 def _agent_text(run: _Run, agent: AgentValues) -> str:
     kind = redact.digest_text(agent.agent_type or "unknown", NAME_CAP, run.redactor) or "unknown"
-    return (
-        f"{kind} tool_calls={agent.tool_calls} tool_errors={agent.tool_errors} "
-        f"tokens={agent.tokens.total}"
+    return _join_fields(
+        kind,
+        ("tool_calls", agent.tool_calls),
+        ("tool_errors", agent.tool_errors),
+        ("tokens", agent.tokens.total),
     )
 
 
@@ -791,6 +916,8 @@ def _add_agents(
     """One ``subagent`` item per agent, at its parent call's time (rank 1, last, when the parent
     call is not in the main file or the agent has none)."""
     for index, agent in enumerate(agents):
+        # todo(#47): fill ``_Agent.path`` from the agents.file_id join (with a test); it stays
+        # None in format 3, which reads no agent file.
         text = _agent_text(run, agent)
         where = found.get(index)
         ts, offset, block = where if where is not None else (None, -1, 0)
@@ -802,6 +929,8 @@ def _add_agents(
             block,
             _body_size(_stamp(ts), "subagent", text),
             0 if where is not None else 1,
+            index,
+            False,  # a summary from the store, not text read from a file
         )
 
 
@@ -811,6 +940,8 @@ def _assign_turns(run: _Run, scan: _Scan) -> None:
     row line offset lies in the turn, a turn of cost 0 never counts)."""
     prompts = scan.prompts
     for seq in range(len(scan)):
+        # todo(#47): this reads "after the main items" as "a subagent item"; issue 2 must use
+        # ``scan.source[seq]`` once derived items follow the subagent items.
         if seq >= scan.main_items and scan.rank[seq] == 1:
             scan.turn.append(-1)
         else:
@@ -822,21 +953,44 @@ def _assign_turns(run: _Run, scan: _Scan) -> None:
     scan.hot = frozenset(-negative for _, negative in top)
 
 
-def _render_kept(run: _Run, scan: _Scan, wanted: set[int]) -> dict[int, str] | None:
-    """Pass 2: the rendered text of the wanted main-file items, or None when the transcript no
-    longer gives exactly what pass 1 saw (the caller starts again without this session)."""
+@dataclass
+class _Pass2:
+    """The result of pass 2 for one session: the rendered text of the wanted items, and which
+    files no longer gave what pass 1 saw (the main file, or agents by index)."""
+
+    texts: dict[int, str] = field(default_factory=dict, repr=False)
+    main_changed: bool = False
+    bad_agents: tuple[int, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.main_changed and not self.bad_agents
+
+
+def _render_file(
+    run: _Run, scan: _Scan, path: bytes, main: bool, seqs: list[int], wanted: set[int]
+) -> dict[int, str] | None:
+    """The rendered text of the wanted items of ONE stored file, or None when the file no longer
+    gives exactly the items of pass 1. ``seqs[i]`` is the sequence of the file's i-th item.
+
+    Contract: the file's items are mapped to scan items by position, so the scan must hold EVERY
+    item of the file (``seqs`` lists them all, kept or not); a scan that misses one makes the file
+    count as changed.
+    todo(#47): issue 2 must either store every item of an agent file in the scan (with a read
+    flag) or key the items by (offset, block) instead of by position."""
     texts: dict[int, str] = {}
-    got = run.open_checked(scan.path)
+    got = run.open_checked(path)
     if isinstance(got, str):
         return None
     opened, previous = got
     try:
         count = 0
         try:
-            for seq, raw in enumerate(_stored_items(run, opened, previous)):
-                count = seq + 1
-                if seq >= scan.main_items:
+            for position, raw in enumerate(_stored_items(run, opened, previous, main=main)):
+                count = position + 1
+                if position >= len(seqs):
                     return None
+                seq = seqs[position]
                 if seq in wanted:
                     text = _render_text(raw, run.caps, run.redactor)
                     kind = raw.kind.value
@@ -850,9 +1004,45 @@ def _render_kept(run: _Run, scan: _Scan, wanted: set[int]) -> dict[int, str] | N
                     texts[seq] = text
         except (_Changed, OSError):
             return None
-        return texts if count == scan.main_items else None
+        return texts if count == len(seqs) else None
     finally:
         opened.close()
+
+
+def _render_kept(run: _Run, scan: _Scan, wanted: set[int]) -> _Pass2:
+    """Pass 2: the rendered text of the wanted items that are read from a file. The main file is
+    read first (a change there ends it: the caller starts again without the session); then each
+    agent file that has a wanted item, by agent index, if the session's open budget allows (an
+    agent that cannot be opened or no longer matches is in ``bad_agents``)."""
+    seqs_of: dict[int, list[int]] = {}
+    sources = {scan.source[seq] for seq in wanted if scan.read[seq]}
+    for seq in range(len(scan)):  # file order = sequence order within one source
+        if scan.read[seq] and scan.source[seq] in sources:
+            seqs_of.setdefault(scan.source[seq], []).append(seq)
+    out = _Pass2()
+    if MAIN_SOURCE in sources:
+        main = _render_file(run, scan, scan.path, True, seqs_of[MAIN_SOURCE], wanted)
+        if main is None:
+            out.main_changed = True
+            return out
+        out.texts.update(main)
+    bad: list[int] = []
+    for index in sorted(s for s in sources if s != MAIN_SOURCE):
+        path = scan.agents[index].path
+        got = (
+            _render_file(run, scan, path, False, seqs_of[index], wanted)
+            if path is not None and scan.books.take(index, pass_two=True)
+            else None
+        )
+        if got is None:
+            # todo(#47): a refused open (agent already unread, restarts used up) is not told apart
+            # from a changed file, so ``_Pass2.ok`` stays false for it; issue 2 decides what a
+            # bad agent whose restarts are exhausted should do.
+            bad.append(index)
+        else:
+            out.texts.update(got)
+    out.bad_agents = tuple(bad)
+    return out
 
 
 # --- the candidates ----------------------------------------------------------------------------
@@ -926,16 +1116,21 @@ class _Kept:
         return f"s{self.number}.i{self.numbers[seq]:03d}"
 
 
+def _priority_order(scan: _Scan, order: list[int]) -> list[int]:
+    """The sequences of ``order`` (time order) by priority, newest first within a priority."""
+    buckets: list[list[int]] = [[] for _ in range(PRIORITY_LEVELS)]
+    for seq in reversed(order):
+        buckets[scan.priority(seq)].append(seq)
+    return list(chain(*buckets))
+
+
 def _select(kept: list[_Kept], preamble: int, run: _Run) -> bool:
     """Apply the per-session cap, then the total cap. Returns True when the fixed parts alone
     exceed the total cap."""
     settings = run.ctx.settings.digest
     for each in kept:
-        buckets: tuple[list[int], list[int], list[int]] = ([], [], [])
-        for seq in reversed(each.order):  # newest first within a priority
-            buckets[each.scan.priority(seq)].append(seq)
         used = each.base - _fence_bytes()  # the section's own bytes: the fence is not counted
-        for seq in chain(*buckets):
+        for seq in _priority_order(each.scan, each.order):
             size = len(each.ref_of(seq)) + each.scan.size[seq]
             if used + size > settings.session_max_bytes:
                 break  # keep while it fits: nothing of a lower priority is kept past a drop
@@ -1022,11 +1217,15 @@ def _attempt(
     changed: dict[str, str] = {}
     texts: list[dict[int, str]] = []
     for each in kept:
-        wanted = {seq for seq in each.final if seq < each.scan.main_items}
-        rendered = _render_kept(run, each.scan, wanted) if wanted else {}
-        if rendered is None:
+        wanted = {seq for seq in each.final if each.scan.read[seq]}
+        rendered = _render_kept(run, each.scan, wanted) if wanted else _Pass2()
+        if not rendered.ok:
+            # todo(#47): this branch is the opposite of the design for a bad agent, which restarts
+            # the build of the session with that agent unread (``scan.books.fail``) and keeps the
+            # session. It is unreachable for an agent in format 3 (no agent file is read), so only
+            # the main file can fail here, and the session is then skipped.
             changed[each.values.session_id] = "transcript_changed"
-        texts.append(rendered or {})
+        texts.append(rendered.texts)
     if changed:
         return None, changed
 
@@ -1038,9 +1237,10 @@ def _attempt(
                 each.ref_of(seq),
                 ITEM_KINDS[scan.kind[seq]],
                 scan.time_text(seq),
-                scan.agents[seq - scan.main_items].text
-                if seq >= scan.main_items
-                else rendered[seq],
+                # todo(#47): ``seq - scan.main_items`` is the agent index only while every item
+                # after the main items is a subagent item; issue 2 must use ``scan.source[seq]``
+                # or store the text on the item before it adds derived items.
+                scan.agents[seq - scan.main_items].text if not scan.read[seq] else rendered[seq],
             )
             for seq in each.order
             if seq in each.final
