@@ -31,6 +31,7 @@ from typing import Literal
 from .config import ModelPrice, PriceTable, Settings
 from .grammar import format_timestamp
 from .incremental import current_rules_version
+from .store import has_rollups
 
 SLOT_SECONDS = 900  # a slot is the epoch second divided by this (D22)
 MAX_MODELS = 64  # Session `models`
@@ -50,6 +51,7 @@ FLAGS = (
     "old_rules",
     "project_from_dir",
     "cost_invalid",
+    "rolled_up",
 )
 
 Unit = Literal["day", "week", "month"]
@@ -82,26 +84,77 @@ COUNTED_EVENTS_SQL = (
 # The statements of ``_derive_batch``; ``{marks}`` is the placeholder list of the session ids.
 # Kept as constants so a test can run ``EXPLAIN QUERY PLAN`` on the real text.
 COUNTS_SQL = (
-    "SELECT session_id, SUM(kind = 'tool_call'), SUM(kind = 'tool_error'), "
-    "SUM(kind = 'denial'), SUM(kind = 'interruption'), SUM(kind = 'compaction'), "
-    f"SUM(kind = 'turn'), SUM(CASE WHEN kind = 'turn' THEN {SECONDS_MS_SQL} END), "
-    "MIN(ts), MAX(ts), SUM(ts IS NULL), SUM(kind = 'message') "
+    "SELECT session_id AS sid, SUM(kind = 'tool_call') AS calls, SUM(kind = 'tool_error') AS errs, "
+    "SUM(kind = 'denial') AS dens, SUM(kind = 'interruption') AS ints, "
+    "SUM(kind = 'compaction') AS comps, "
+    "SUM(kind = 'turn') AS turns, "
+    f"SUM(CASE WHEN kind = 'turn' THEN {SECONDS_MS_SQL} END) AS turn_ms, "
+    "MIN(ts) AS first_ts, MAX(ts) AS last_ts, SUM(ts IS NULL) AS untimed, "
+    "SUM(kind = 'message') AS msgs "
     "FROM events WHERE counted = 1 AND session_id IN ({marks}) GROUP BY session_id"
+)
+# The rollup twin of ``COUNTS_SQL``: the same columns, a bucket counting ``events`` times.
+ROLLUP_COUNTS_SQL = (
+    "SELECT session_id AS sid, "
+    + ", ".join(
+        f"SUM(CASE WHEN kind = '{k}' THEN events ELSE 0 END) AS {a}"
+        for k, a in (
+            ("tool_call", "calls"),
+            ("tool_error", "errs"),
+            ("denial", "dens"),
+            ("interruption", "ints"),
+            ("compaction", "comps"),
+            ("turn", "turns"),
+        )
+    )
+    + ", SUM(CASE WHEN kind = 'turn' THEN seconds_ms END) AS turn_ms, "
+    "MIN(min_ts) AS first_ts, MAX(max_ts) AS last_ts, "
+    "SUM(CASE WHEN timed = 0 THEN events ELSE 0 END) AS untimed, "
+    "SUM(CASE WHEN kind = 'message' THEN events ELSE 0 END) AS msgs "
+    "FROM rollups WHERE session_id IN ({marks}) GROUP BY session_id"
+)
+# Both arms folded: sums add, the first and last ``ts`` combine, a null ``turn_ms`` stays null
+# only when neither arm had a turn. Each ``{marks}`` list is bound once, events arm first.
+COUNTS_ALL_SQL = (
+    "SELECT sid, SUM(calls), SUM(errs), SUM(dens), SUM(ints), SUM(comps), SUM(turns), "
+    "SUM(turn_ms), MIN(first_ts), MAX(last_ts), SUM(untimed), SUM(msgs) FROM ("
+    + COUNTS_SQL
+    + " UNION ALL "
+    + ROLLUP_COUNTS_SQL
+    + ") GROUP BY sid"
+)
+_TOKEN_SUMS = (
+    "SUM(input_tokens) AS i, SUM(output_tokens) AS o, SUM(cache_read_tokens) AS cr, "
+    "SUM(cache_write_5m_tokens) AS w5, SUM(cache_write_1h_tokens) AS w1, "
+    "SUM(CASE WHEN agent_id IS NULL THEN input_tokens ELSE 0 END) AS mi, "
+    "SUM(CASE WHEN agent_id IS NULL THEN output_tokens ELSE 0 END) AS mo, "
+    "SUM(CASE WHEN agent_id IS NULL THEN cache_read_tokens ELSE 0 END) AS mcr, "
+    "SUM(CASE WHEN agent_id IS NULL THEN cache_write_5m_tokens ELSE 0 END) AS mw5, "
+    "SUM(CASE WHEN agent_id IS NULL THEN cache_write_1h_tokens ELSE 0 END) AS mw1"
 )
 # One row per (session, model name): all-agent sums, then the main agent's sums. A message
 # with no model is the model ``unknown`` (so it merges with one named that).
 TOKENS_SQL = (
-    "SELECT session_id, COALESCE(model, 'unknown'), "
-    "SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), "
-    "SUM(cache_write_5m_tokens), SUM(cache_write_1h_tokens), "
-    "SUM(CASE WHEN agent_id IS NULL THEN input_tokens ELSE 0 END), "
-    "SUM(CASE WHEN agent_id IS NULL THEN output_tokens ELSE 0 END), "
-    "SUM(CASE WHEN agent_id IS NULL THEN cache_read_tokens ELSE 0 END), "
-    "SUM(CASE WHEN agent_id IS NULL THEN cache_write_5m_tokens ELSE 0 END), "
-    "SUM(CASE WHEN agent_id IS NULL THEN cache_write_1h_tokens ELSE 0 END) "
-    "FROM events WHERE counted = 1 AND kind = 'message' AND session_id IN ({marks}) "
+    "SELECT session_id AS sid, COALESCE(model, 'unknown') AS name, "
+    + _TOKEN_SUMS
+    + " FROM events WHERE counted = 1 AND kind = 'message' AND session_id IN ({marks}) "
     "GROUP BY session_id, COALESCE(model, 'unknown')"
 )
+ROLLUP_TOKENS_SQL = (
+    "SELECT session_id AS sid, COALESCE(model, 'unknown') AS name, "
+    + _TOKEN_SUMS
+    + " FROM rollups WHERE kind = 'message' AND session_id IN ({marks}) "
+    "GROUP BY session_id, COALESCE(model, 'unknown')"
+)
+TOKENS_ALL_SQL = (
+    "SELECT sid, name, SUM(i), SUM(o), SUM(cr), SUM(w5), SUM(w1), SUM(mi), SUM(mo), SUM(mcr), "
+    "SUM(mw5), SUM(mw1) FROM ("
+    + TOKENS_SQL
+    + " UNION ALL "
+    + ROLLUP_TOKENS_SQL
+    + ") GROUP BY sid, name"
+)
+ROLLED_SQL = "SELECT DISTINCT session_id FROM rollups WHERE session_id IN ({marks})"
 # Sessions whose main file holds a copy (counted 0) owned by another session.
 COPIED_SQL = (
     "SELECT DISTINCT s.session_id FROM sessions s "
@@ -415,6 +468,18 @@ class SessionValues:
         }
 
 
+def is_rolled_up(conn: sqlite3.Connection, session_id: str) -> bool:
+    """Whether the session has any rolled-up row (the digest skips such a session: it has no
+    per-event detail left, and its transcript is gone by the rollup gate)."""
+    return (
+        has_rollups(conn)
+        and conn.execute(
+            "SELECT 1 FROM rollups WHERE session_id = ? LIMIT 1", (session_id,)
+        ).fetchone()
+        is not None
+    )
+
+
 def _marks(n: int) -> str:
     return ",".join("?" * n)
 
@@ -486,14 +551,24 @@ def _derive_batch(
             ids,
         )
     }
-    counts = {row[0]: row for row in conn.execute(COUNTS_SQL.format(marks=marks), ids)}
+    rolled = has_rollups(conn)
+    if rolled:
+        counts = {
+            row[0]: row for row in conn.execute(COUNTS_ALL_SQL.format(marks=marks), [*ids, *ids])
+        }
+    else:
+        counts = {row[0]: row for row in conn.execute(COUNTS_SQL.format(marks=marks), ids)}
+    rolled_ids = (
+        {row[0] for row in conn.execute(ROLLED_SQL.format(marks=marks), ids)} if rolled else set()
+    )
     # One pass over (session, model) rows: cost is added per row and only the top MAX_MODELS
     # names are kept, so memory is bounded however many distinct model names a session has.
     accumulators: dict[str, CostAccumulator] = {}
     shown: dict[str, list[tuple[int, str]]] = {}  # (-tokens, name) candidates
     subagent_total: dict[str, int] = {}
     main_total: dict[str, TokenSums] = {}
-    for sid, name, *sums in conn.execute(TOKENS_SQL.format(marks=marks), ids):
+    token_sql, token_ids = (TOKENS_ALL_SQL, [*ids, *ids]) if rolled else (TOKENS_SQL, ids)
+    for sid, name, *sums in conn.execute(token_sql.format(marks=marks), token_ids):
         everyone, main = TokenSums(*sums[:5]), TokenSums(*sums[5:])
         accumulators.setdefault(sid, CostAccumulator(settings.prices)).add(name, everyone)
         main_total[sid] = main_total.get(sid, TokenSums()) + main
@@ -560,6 +635,7 @@ def _derive_batch(
             ),
             "project_from_dir": from_dir,
             "cost_invalid": bool(cost_invalid),
+            "rolled_up": sid in rolled_ids,
         }
         yield SessionValues(
             session_id=sid,
@@ -626,14 +702,30 @@ def agent_values(
     total = conn.execute(
         "SELECT COUNT(*) FROM agents WHERE session_id = ?", (session_id,)
     ).fetchone()[0]
+    rolled = has_rollups(conn)
+    token_sum = (
+        "SUM(input_tokens + output_tokens + cache_read_tokens "
+        "+ cache_write_5m_tokens + cache_write_1h_tokens)"
+    )
+    arms = (
+        f"SELECT agent_id, {token_sum} AS tok FROM events "
+        "WHERE counted = 1 AND kind = 'message' AND session_id = ? AND agent_id IS NOT NULL "
+        "GROUP BY agent_id"
+    )
+    arm_params: list[object] = [session_id]
+    if rolled:  # the rolled-up buckets add their tokens to the ordering
+        arms += (
+            f" UNION ALL SELECT agent_id, {token_sum} FROM rollups "
+            "WHERE kind = 'message' AND session_id = ? AND agent_id IS NOT NULL "
+            "GROUP BY agent_id"
+        )
+        arm_params.append(session_id)
     head = conn.execute(
         "SELECT a.agent_id, a.parent_tool_call_id, a.agent_type FROM agents a "
-        "LEFT JOIN (SELECT agent_id, SUM(input_tokens + output_tokens + cache_read_tokens "
-        "+ cache_write_5m_tokens + cache_write_1h_tokens) AS tok FROM events "
-        "WHERE counted = 1 AND kind = 'message' AND session_id = ? AND agent_id IS NOT NULL "
-        "GROUP BY agent_id) t ON t.agent_id = a.agent_id WHERE a.session_id = ? "
+        f"LEFT JOIN (SELECT agent_id, SUM(tok) AS tok FROM ({arms}) GROUP BY agent_id) t "
+        "ON t.agent_id = a.agent_id WHERE a.session_id = ? "
         "ORDER BY COALESCE(t.tok, 0) DESC, a.agent_id LIMIT ?",
-        (session_id, session_id, limit),
+        (*arm_params, session_id, limit),
     ).fetchall()
     if not head:
         return [], False
@@ -652,16 +744,35 @@ def agent_values(
             (session_id, *chunk),
         ):
             counters[row[0]] = (row[1], row[2], row[3], row[4])
-        for row in conn.execute(
+        model_sql = (
             "SELECT agent_id, model, SUM(input_tokens), SUM(output_tokens), "
             "SUM(cache_read_tokens), SUM(cache_write_5m_tokens), SUM(cache_write_1h_tokens) "
-            "FROM events WHERE counted = 1 AND kind = 'message' AND session_id = ? "
-            f"AND agent_id IN ({marks}) GROUP BY agent_id, model",
-            (session_id, *chunk),
-        ):
-            name = UNKNOWN_MODEL if row[1] is None else row[1]
-            per = models.setdefault(row[0], {})
-            per[name] = per.get(name, TokenSums()) + TokenSums(*row[2:])
+            "FROM {table} WHERE {counted}kind = 'message' AND session_id = ? "
+            f"AND agent_id IN ({marks}) GROUP BY agent_id, model"
+        )
+        sources = [model_sql.format(table="events", counted="counted = 1 AND ")]
+        if rolled:
+            kinds = ("tool_call", "tool_error", "denial", "interruption")
+            for row in conn.execute(
+                "SELECT agent_id, "
+                + ", ".join(f"SUM(CASE WHEN kind = '{k}' THEN events ELSE 0 END)" for k in kinds)
+                + f" FROM rollups WHERE session_id = ? AND agent_id IN ({marks}) "
+                "GROUP BY agent_id",
+                (session_id, *chunk),
+            ):
+                before = counters.get(row[0], (0, 0, 0, 0))
+                counters[row[0]] = (
+                    before[0] + int(row[1]),
+                    before[1] + int(row[2]),
+                    before[2] + int(row[3]),
+                    before[3] + int(row[4]),
+                )
+            sources.append(model_sql.format(table="rollups", counted=""))
+        for sql in sources:
+            for row in conn.execute(sql, (session_id, *chunk)):
+                name = UNKNOWN_MODEL if row[1] is None else row[1]
+                per = models.setdefault(row[0], {})
+                per[name] = per.get(name, TokenSums()) + TokenSums(*row[2:])
     out: list[AgentValues] = []
     for agent_id, parent, agent_type in head:
         per = models.get(agent_id, {})
@@ -707,6 +818,7 @@ __all__ = [
     "bucket_key",
     "format_ms",
     "is_mismatch",
+    "is_rolled_up",
     "iter_session_values",
     "map_entrypoint",
     "reported_from_file",

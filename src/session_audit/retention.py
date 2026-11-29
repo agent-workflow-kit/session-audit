@@ -39,12 +39,17 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .eventstore import DELETE_BATCH, delete_session_batch, ensure_margin
+from .eventstore import (
+    DELETE_BATCH,
+    delete_session_batch,
+    delete_session_rollups,
+    ensure_margin,
+)
 from .gateway import DirHandle, Gateway
 from .lease import IngestTarget, Lease, is_live
 from .log import LogWriter
 from .removal import remove_tree
-from .store import Store
+from .store import Store, has_rollups
 
 PRUNE_TABLES = (
     "sessions",
@@ -61,6 +66,7 @@ PRUNE_TABLES = (
     "retro_sessions",
     "retro_agents",
     "pruned_sessions",
+    "rollups",
 )
 FINAL_RETRO_STATES = ("done", "failed", "escalated", "canceled")
 CLEANUP_SETTLED = ("done", "incomplete", "skipped")
@@ -72,11 +78,20 @@ _RETRO_ID = re.compile(r"ra-[a-z2-7]{8}")
 _PAGE = 500
 _MS = timedelta(milliseconds=1)
 
+
 # The age of a session (interface.md, Retention): the end of its counted events (agents included),
 # else of its files, else when it was last ingested.
-_AGE_SQL = """
+def _age_sql(rolled: bool) -> str:
+    """The statement of ``expired_sessions``. With rollups the end of the counted events is the
+    larger of the last counted ``ts`` and the last ``max_ts`` of the session's buckets (a rolled
+    session has few or no events left); without the table it is the events alone."""
+    events = "(SELECT MAX(e.ts) FROM events e WHERE e.session_id = s.session_id AND e.counted = 1)"
+    if rolled:
+        buckets = "(SELECT MAX(r.max_ts) FROM rollups r WHERE r.session_id = s.session_id)"
+        events = f"NULLIF(MAX(COALESCE({events}, -1), COALESCE({buckets}, -1)), -1)"
+    return f"""
 SELECT s.session_id, COALESCE(
-  (SELECT MAX(e.ts) FROM events e WHERE e.session_id = s.session_id AND e.counted = 1),
+  {events},
   NULLIF(MAX(
     COALESCE((SELECT f.max_ts FROM files f WHERE f.id = s.main_file_id), -1),
     COALESCE((SELECT MAX(f.max_ts) FROM agents a JOIN files f ON f.id = a.file_id
@@ -120,8 +135,9 @@ class Settings:
 def expired_sessions(conn: sqlite3.Connection, cutoff_ms: int) -> Iterator[str]:
     """The ids of the sessions older than the cutoff, in id order, read a page at a time."""
     after = ""
+    sql = _age_sql(has_rollups(conn))
     while True:
-        rows = conn.execute(_AGE_SQL, (after, _PAGE)).fetchall()
+        rows = conn.execute(sql, (after, _PAGE)).fetchall()
         if not rows:
             return
         for session_id, age in rows:
@@ -220,8 +236,15 @@ def _prune_session(
             _set_marker(conn, session_id, start)
             event_files = _event_files(conn, session_id, batch)
             count, done = delete_session_batch(conn, session_id, batch)
+            rolled_count = 0
+            if done and has_rollups(conn):  # the rolled-up rows share the transaction's limit
+                rolled_count, rolled_files, done = delete_session_rollups(
+                    conn, session_id, batch - count
+                )
+                event_files = sorted({*event_files, *rolled_files})
             tables["files"] += _drop_unreferenced_files(conn, event_files)
         tables["events"] += count
+        tables["rollups"] += rolled_count
         if done:
             break
     while True:  # 2. agents, each with its files row
@@ -278,13 +301,17 @@ def _drop_unreferenced_files(conn: sqlite3.Connection, file_ids: list[int]) -> i
     """Delete the files rows that no event, agent or session refers to any more. A row an agent
     or a main file still names is the business of the later steps (or of another session)."""
     count = 0
+    rolled = (
+        "AND NOT EXISTS (SELECT 1 FROM rollups WHERE file_id = ?) " if has_rollups(conn) else ""
+    )
     for file_id in file_ids:
         count += conn.execute(
             "DELETE FROM files WHERE id = ? "
             "AND NOT EXISTS (SELECT 1 FROM events WHERE file_id = ?) "
             "AND NOT EXISTS (SELECT 1 FROM agents WHERE file_id = ?) "
+            f"{rolled}"
             "AND NOT EXISTS (SELECT 1 FROM sessions WHERE main_file_id = ?)",
-            (file_id, file_id, file_id, file_id),
+            (file_id, file_id, file_id, *((file_id,) if rolled else ()), file_id),
         ).rowcount
     return count
 
@@ -307,6 +334,7 @@ def plan_sessions(
     planned = set(ids)
     file_ids: set[int] = set()
     event_files: set[int] = set()
+    rolled = has_rollups(conn)
     for session_id in ids:
         tables["sessions"] += 1
         tables["events"] += conn.execute(
@@ -315,6 +343,16 @@ def plan_sessions(
         tables["agents"] += conn.execute(
             "SELECT COUNT(*) FROM agents WHERE session_id = ?", (session_id,)
         ).fetchone()[0]
+        if rolled:
+            tables["rollups"] += conn.execute(
+                "SELECT COUNT(*) FROM rollups WHERE session_id = ?", (session_id,)
+            ).fetchone()[0]
+            event_files.update(
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT file_id FROM rollups WHERE session_id = ?", (session_id,)
+                )
+            )
         file_ids.update(
             r[0]
             for r in conn.execute(
@@ -331,17 +369,22 @@ def plan_sessions(
             )
         )
     for file_id in event_files - file_ids:
-        if _only_planned_sessions_use(conn, file_id, planned):
+        if _only_planned_sessions_use(conn, file_id, planned, rolled):
             file_ids.add(file_id)
     tables["files"] += len(file_ids)
 
 
-def _only_planned_sessions_use(conn: sqlite3.Connection, file_id: int, planned: set[str]) -> bool:
-    for sql in (
+def _only_planned_sessions_use(
+    conn: sqlite3.Connection, file_id: int, planned: set[str], rolled: bool = False
+) -> bool:
+    statements = [
         "SELECT DISTINCT session_id FROM events WHERE file_id = ?",
         "SELECT DISTINCT session_id FROM agents WHERE file_id = ?",
         "SELECT DISTINCT session_id FROM sessions WHERE main_file_id = ?",
-    ):
+    ]
+    if rolled:
+        statements.append("SELECT DISTINCT session_id FROM rollups WHERE file_id = ?")
+    for sql in statements:
         if any(r[0] not in planned for r in conn.execute(sql, (file_id,))):
             return False
     return True
@@ -655,6 +698,7 @@ def retro_sessions(
     cutoff = now_ms - ms(RETRO_SESSION_MAX_AGE)
     marks = ",".join("?" * len(CLEANUP_SETTLED))
     after = ""
+    has_agents = _has_table(conn, "retro_agents")  # absent before migration 4000
     while True:
         rows = conn.execute(
             "SELECT csession_id, project_dir, created_at FROM retro_sessions "
@@ -667,12 +711,12 @@ def retro_sessions(
         old = [r[0] for r in rows if r[2] < cutoff or not roots.holds(r[1])]
         if transaction is None or not old:
             report.tables["retro_sessions"] += len(
-                [c for c in old if not _held_by_pending_agent(conn, c)]
+                [c for c in old if not (has_agents and _held_by_pending_agent(conn, c))]
             )
             continue
         with transaction() as tx:
             for csession_id in old:
-                if _held_by_pending_agent(tx, csession_id):
+                if has_agents and _held_by_pending_agent(tx, csession_id):
                     continue
                 report.tables["retro_sessions"] += tx.execute(
                     f"DELETE FROM retro_sessions WHERE csession_id = ? "
@@ -694,6 +738,15 @@ def _held_by_pending_agent(conn: sqlite3.Connection, csession_id: str) -> bool:
     return row is not None
 
 
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
 def retro_agents(
     conn: sqlite3.Connection,
     transaction: Transaction | None,
@@ -709,6 +762,8 @@ def retro_agents(
         "(teardown_state IN ('done', 'skipped') OR (teardown_state = 'pending' AND created_at < ?))"
     )
     if transaction is None:
+        if not _has_table(conn, "retro_agents"):  # a read-only plan never applies migration 4000
+            return
         report.tables["retro_agents"] += conn.execute(
             f"SELECT COUNT(*) FROM retro_agents WHERE {where}", (cutoff,)
         ).fetchone()[0]

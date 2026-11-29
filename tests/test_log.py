@@ -42,7 +42,7 @@ FILES = dict.fromkeys(
 LINES = {"parsed": 5, "errors": 0, "oversized": 0, "unknown": 2}
 TABLES = dict.fromkeys(
     ["sessions", "agents", "events", "files", "harness_runs", "retros", "digests", "log_entries",
-     "retro_starts", "retro_sessions", "pruned_sessions"], 0
+     "retro_starts", "retro_sessions", "pruned_sessions", "rollups"], 0
 )  # fmt: skip
 
 INGEST: dict[str, Any] = {

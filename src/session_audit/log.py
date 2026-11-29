@@ -112,6 +112,7 @@ class PruneTables(_Closed):
     retro_sessions: _Count
     retro_agents: _Count = 0  # optional in the schema: an older entry has none
     pruned_sessions: _Count
+    rollups: _Count
 
 
 class IngestEntry(_Closed):
