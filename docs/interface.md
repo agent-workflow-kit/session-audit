@@ -205,7 +205,7 @@ A run that ends `done` prints the stored Retro object with `reused: false` (huma
 Starts a new attempt of an `escalated` or `failed` retro and blocks until the retro is final again. The retro keeps its id, key, scope, skill, model, mode, digest, manifest and identity echoes (`retro_id`, `run_token`, `digest_sha256`); the new attempt runs in a fresh claude-session session over the stored digest, and the earlier session is never resumed (see Retro resume for the rules, the order of checks and the exact effects). `RETRO_ID` is a retro id or a prefix (`ra-` and at least 4 characters), exactly one. The scope, `--skill`, `--model`, `--mode` and `--again` are not accepted (they are fixed by the retro; an unknown flag is exit 2).
 
 - `--timeout` and `--max-turns`: as on `retro run` (default `retro.timeout` and `retro.max_turns`, the same bounds, exit 2 naming the flag); they are not part of the key. For a retro whose stored mode is `interactive`, `--max-turns` is exit 2 as on `retro run --mode interactive`.
-- `--dry-run`: applies steps R1 to R3 and R5 to R10 of Retro resume, Order of checks (no housekeeping, no write, no hook, no launch; step R10 runs `claude-session start --dry-run`), every refusal included, and prints the resume plan `{dry_run: true, retro_id, attempt, key, skill, model, mode, launcher, launch_flags, digest_bytes, items, daily_remaining}`: `attempt` is the number the new attempt would get, `digest_bytes` the stored digest's size, `items` the stored `counts.items`, `launch_flags` and `daily_remaining` as in the `retro run` plan. It never prints digest text. Without housekeeping, a non-final retro whose holder died is still non-final, so a dry run refuses it `not_resumable` where a real run would first recover it.
+- `--dry-run`: applies steps R1 to R3 and R5 to R10 of Retro resume, Order of checks (no housekeeping, no write, no hook, no launch; step R10 runs `claude-session start --dry-run`, or `agent-spawn launch --dry-run` for a stored interactive mode), every refusal included, and prints the resume plan `{dry_run: true, retro_id, attempt, key, skill, model, mode, launcher, launch_flags, digest_bytes, items, daily_remaining}`: `attempt` is the number the new attempt would get, `digest_bytes` the stored digest's size, `items` the stored `counts.items`, `launch_flags` and `daily_remaining` as in the `retro run` plan. It never prints digest text. Without housekeeping, a non-final retro whose holder died is still non-final, so a dry run refuses it `not_resumable` where a real run would first recover it.
 
 A `pre-retro` veto or an interrupt of a resume before a session is recorded ends the retro `canceled` (exit 11, or 128 + n) and removes its digest, so it is no longer resumable: use `retro run --again`; the attempt number is consumed (Retro launch item 2).
 
@@ -1520,15 +1520,17 @@ retro resume:
            set (the session ran, state unknown; a launch-phase end with null sandbox is resumable;
            hint: retro run --again)                                                  -> 20 not_resumable
        a retro_sessions row of the retro whose forgotten_at is null and whose cleanup is not skipped,
-           or a pending retro_agents row of the retro (builds with the interactive mode)   -> 20 cleanup_pending
+           or a pending retro_agents row of the retro (migration 4000)   -> 20 cleanup_pending
        a non-final retro with the same key and a live lease (lookup_key)        -> 20 already_running (details.retro_id names it)
        a done retro with the same key that lookup_key would reuse               -> 20 key_answered (details.retro_id: the newest)
  R7  stored mode interactive: the rules of Interactive retro, Availability (exit 2 mode_unsupported; --max-turns exit 2 naming it;
-     retro.sandbox other than required -> 20 config_unsafe; agent-spawn missing or too old -> 12), applied as for --mode interactive
+     retro.sandbox other than required -> 20 config_unsafe; agent-spawn missing or too old -> 12), applied as for --mode interactive (a stored interactive
+     row exists only from a build with MIN_AS set, so this step is unreachable until #40 PR 2 sets it)
  R8  skill preflight of the stored skill (Retro launch item 0) -> else 12 skill_not_found | 12 unsafe_plugin_dir
  R9  run files check (Run files) -> else 20 digest_missing | digest_mismatch | format_changed | skill_changed
  R10 launch plan check with the stored skill, model and mode (Retro launch item 1, with its empty placeholder files, as for a run;
-     interactive: Interactive retro, Plan check) -> else 12; nothing is stored
+     interactive: Interactive retro, Plan check, which runs agent-spawn launch --dry-run and checks claude-session's own plan;
+     a failing interactive plan is 12 agent_spawn_error) -> else 12; nothing is stored
  R11 --dry-run -> print the resume plan and exit 0
  R12 BEGIN IMMEDIATE: read the row again; gone -> 10; not in the state, reason and attempt R6 read, or its lease live -> the R6
      refusal that now applies; repeat the two key checks of R6 (same outcomes); reserved(today) >= limits.retros_per_day
@@ -1543,9 +1545,12 @@ retro resume:
      delete_local(retro_id); write prompts/<id>/prompt.md (the same content as the first attempt's: retro id, run token,
      digest hash, input paths); a prompt that cannot be written -> failed/session_not_started, exit 12 store_unwritable, refunded
  R16 step 16 of retro run (start, adopting exec, collect, validate, final state, cleanup, post-retro, exit) with the stored
-     digests/<id>/digest.md and manifest.json as the input files; --mode interactive: the 16a to 16d of Interactive retro;
-     after start returns and before the adopting exec: hash the staged inputs/1/digest.md and inputs/1/manifest.json against
-     context.json; a mismatch -> stop the session, final failed/session_not_started, start refunded (the stored files could
+     digests/<id>/digest.md and manifest.json as the input files; --mode interactive: the 16a to 16d of Interactive retro (the
+     launcher is retrolaunch.Launcher with retrointeractive.Interactive, as for a run; retros.agent_id and the retro_agents row
+     are those of the new attempt);
+     after start returns and before the adopting exec (interactive: after 16a returned, before 16b): hash the staged
+     inputs/1/digest.md and inputs/1/manifest.json against context.json; a mismatch -> stop the session (interactive: the pending
+     run by its id, as 16b's refusals do), final failed/session_not_started, start refunded (the stored files could
      have been swapped between R13 and claude-session's staging)
 ```
 
@@ -1556,9 +1561,9 @@ From R12 on the run is a retro run in every respect: the leases, the signals, th
 The R12 update of the retro row (copy):
 
 ```text
-archive (insert retro_attempts): retro_id, attempt, state, reason, csession_id, agent_id (null without the interactive mode),
+archive (insert retro_attempts): retro_id, attempt, state, reason, csession_id, agent_id (null for a headless attempt),
     outcome, cost_usd, turns, sandbox, started_at, finished_at of the row as it is; archived_at = now
-update retros: attempt = attempt + 1; state = digesting; reason = null; csession_id = null; agent_id = null (interactive builds);
+update retros: attempt = attempt + 1; state = digesting; reason = null; csession_id = null; agent_id = null (a new attempt records its own agent at 16a);
     cost_usd = turns = outcome = sandbox = started_at = finished_at = null; dropped = {"findings": 0, "candidates": 0};
     redacted = 0; counts.findings = counts.candidates = 0 (sessions, skipped, over_cap and items unchanged);
     warnings = ["ingest_busy"] when the stored warnings hold it (it describes the digest), plus ["transcripts_kept"] when
@@ -1613,7 +1618,7 @@ Everything a retro run checks before it spends is checked again, against the cur
 
 ### Store and outputs
 
-Migration 4400 (additive; issue #44's number range). As for the interactive mode, the schema files change in the same PR as the code, because `tests/test_errors.py`, the config tests and `tests/test_store_schema.py` pin the schema enums, keys and store columns to the code; the block below is the specified interface:
+Migration 4400 (additive; issue #44's number range). As for migration 4000 (#40 PR 1, already on main), the schema files change in the same PR as the code, because `tests/test_errors.py`, the config tests and `tests/test_store_schema.py` pin the schema enums, keys and store columns to the code; the block below is the specified interface:
 
 - `retros.attempt` INTEGER NOT NULL DEFAULT 1 CHECK `attempt BETWEEN 1 AND 20`; `retros.context_sha256` TEXT NULL CHECK `context_sha256 IS NULL OR length(context_sha256) = 64`. An old store migrates with `attempt = 1` and `context_sha256` null on every row.
 - `retro_attempts`: `retro_id` TEXT NOT NULL (length 11), `attempt` INTEGER NOT NULL CHECK 1 to 19, `state` TEXT NOT NULL CHECK IN (`failed`, `escalated`), `reason` TEXT NOT NULL (at most 128), `csession_id` TEXT NULL (at most 128), `agent_id` TEXT NULL (length 11), `outcome` TEXT NULL (at most 128), `cost_usd` REAL NULL, `turns` INTEGER NULL, `sandbox` INTEGER NULL, `started_at` INTEGER NULL, `finished_at` INTEGER NULL, `archived_at` INTEGER NOT NULL; PRIMARY KEY (`retro_id`, `attempt`); index `retro_attempts_csession` on (`csession_id`). No text column. Removed with its retro (`retro delete`, `retention.retros`).
@@ -1653,7 +1658,7 @@ schemas/cli/retro-show.json, cli/retro-run.json   inline the Retro object with a
                            pick the new properties up: explicit edits to each: properties "attempt" and "attempts" (items
                            $ref ../defs.json#/$defs/retro_attempt) and the retro_attempt $def's own reason enumeration
                            (a $ref of #/$defs/retro_reason, so it follows defs.json); #44 adds no Retro reason, so no
-                           failure-reason copy changes; with #40 merged (PR 2 and PR 3 require it), every copy found by
+                           failure-reason copy changes; #40 PR 1 has landed, so every copy found by
                            `grep -rn no_valid_findings schemas/` (defs.json, retro-run.json, retro-show.json,
                            hooks/post-retro.json, hooks/post-attention.json) already accepts agent_spawn_error and the
                            retro_attempt reason follows it
