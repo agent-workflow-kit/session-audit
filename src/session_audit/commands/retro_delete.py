@@ -18,7 +18,8 @@ The flow, all or nothing:
    (a busy one is a retryable exit 12; it is attempted on every path, a failure included).
 
 ``retro_starts``, ``retro_sessions`` and ``retro_agents`` rows are never touched: a pending
-cleanup of a deleted retro goes on in the housekeeping of ``retro run`` and ``prune`` (``retrorecovery``).
+cleanup of a deleted retro goes on in the housekeeping of
+``retro run`` and ``prune`` (``retrorecovery``).
 """
 
 from __future__ import annotations
