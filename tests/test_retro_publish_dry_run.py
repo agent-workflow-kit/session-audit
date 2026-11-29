@@ -1,7 +1,7 @@
 """``retro publish`` from P6 to P12 (issue #42, step 2): the target checks, the retro lookup and its
 state, the payload, ``--expect-payload``, the pair and the daily limit, and the dry run that prints
 the exact bytes and their SHA-256 without storing, sending or running anything. Real runs end in
-the not-implemented seam after P11 (the confirmation is the next step).
+the confirmation (a real run is tested in test_retro_publish_send.py).
 
 The real CLI runs in the private environment with a gateway that fails the test on any program."""
 
@@ -857,16 +857,16 @@ def test_the_hostile_artifact_is_neutralized_end_to_end(
     assert out["pipeline"]["mentions"] >= 3 and out["pipeline"]["html"] >= 2
 
 
-# --- a real run stops at the seam after P11 ------------------------------------------------------
+# --- a real run that passes P11 asks, and without a yes sends and stores nothing ----------------
 
 
-def test_a_real_run_that_passes_p11_ends_in_the_not_implemented_seam(
+def test_a_real_run_that_passes_p11_without_a_yes_stores_and_sends_nothing(
     capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
 ) -> None:
     prepare(home)
     before = untouched(home)
     result = run(capsys, gw, RETRO, tty=True)
-    assert result.code == 1 and result.error["message"] == "this command is not implemented yet"
+    assert result.code == 2 and result.error["details"]["reason"] == "confirmation_required"
     assert gw.runs == []
     conn = connect(home)
     assert conn.execute("SELECT COUNT(*) FROM retro_publications").fetchone()[0] == 0
@@ -875,7 +875,7 @@ def test_a_real_run_that_passes_p11_ends_in_the_not_implemented_seam(
     assert before  # (the wal-index of a live store may be touched by any reader)
 
 
-def test_a_real_run_checks_expect_payload_before_the_seam(
+def test_a_real_run_checks_expect_payload_before_the_confirmation(
     capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
 ) -> None:
     prepare(home, config() + "  allow_yes: true\n")
