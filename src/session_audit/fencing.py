@@ -11,7 +11,8 @@
   them) are the same for every build of the same content; ``digest_sha256`` is over the final
   bytes of ``digest.md`` and differs between builds, an identity echo only;
 * ``manifest.json`` (``schemas/slot/manifest.json``) holds ids, counts and enums only: no
-  transcript-derived string and no project.
+  transcript-derived string and no project. From format 4 it also holds ``digest_format`` and
+  ``item_kinds`` (the kinds that format can hold); ``unicode_version`` stays off it.
 
 Text never carries a fence tag of its own: ``redact.digest_text`` neutralizes ``</untrusted`` and
 ``<untrusted`` in every part, and ``finish_digest`` checks every section again (a section that
@@ -31,7 +32,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import grammar, textsafe
-from .digest import FENCE_CLOSE, FENCE_OPEN, NONCE_HEX_LEN, DigestResult, SessionSection
+from .digest import (
+    FENCE_CLOSE,
+    FENCE_OPEN,
+    ITEM_KINDS,
+    NONCE_HEX_LEN,
+    DigestResult,
+    SessionSection,
+)
 from .gateway import Gateway
 
 __all__ = [
@@ -83,8 +91,9 @@ class SectionHash:
 class FencedDigest:
     """The finished digest. ``digest_bytes`` is ``digest.md`` and ``manifest_bytes`` is
     ``manifest.json`` (``manifest`` is the same document as a dict). ``unicode_version`` and
-    ``digest_format`` are the facts the section hashes depend on (the manifest schema is closed
-    and has no place for them: they are for the caller's log and key)."""
+    ``digest_format`` are the facts the section hashes depend on, for the caller's log and key;
+    ``digest_format`` is also in the manifest (from format 4), ``unicode_version`` is not (the
+    manifest schema is closed and has no place for it)."""
 
     digest_bytes: bytes = field(repr=False)
     digest_sha256: str
@@ -175,6 +184,8 @@ def _manifest(
         "limits": copy.deepcopy(LIMITS),
         "finding_categories": list(FINDING_CATEGORIES),
         "target_classes": list(TARGET_CLASSES),
+        "digest_format": result.digest_format,
+        "item_kinds": list(ITEM_KINDS),
     }
 
 

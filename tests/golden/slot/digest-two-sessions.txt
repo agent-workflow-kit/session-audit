@@ -9,9 +9,10 @@ models: model-a
 time: 2021-05-06T07:00:02Z to 2021-05-06T07:00:05Z
 metrics: tool_calls=1 tool_errors=1 denials=0 interruptions=0 compactions=0 agents=0 active_seconds=null input_tokens=2 output_tokens=20 cache_read_tokens=0 cache_write_tokens=0 estimated_usd=0.0000
 s1.i001 2021-05-06T07:00:01Z prompt hello
-s1.i002 2021-05-06T07:00:02Z assistant hi there
-s1.i003 2021-05-06T07:00:03Z tool_call Bash ls -l
-s1.i004 2021-05-06T07:00:05Z tool_error boom
+s1.i002 2021-05-06T07:00:01Z turn tokens=22 agent_tokens=0 agents=0 tool_calls=1 tool_errors=1 active_seconds=null
+s1.i003 2021-05-06T07:00:02Z assistant hi there
+s1.i004 2021-05-06T07:00:03Z tool_call Bash ls -l
+s1.i005 2021-05-06T07:00:05Z tool_error boom
 dropped: session_cap=0 total_cap=0
 </untrusted id="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1">
 <untrusted source="transcript" id="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1">
@@ -22,6 +23,7 @@ models: model-b
 time: 2021-05-06T07:00:02Z to 2021-05-06T07:00:02Z
 metrics: tool_calls=0 tool_errors=0 denials=0 interruptions=0 compactions=0 agents=0 active_seconds=null input_tokens=1 output_tokens=10 cache_read_tokens=0 cache_write_tokens=0 estimated_usd=0.0000
 s2.i001 2021-05-06T07:00:01Z prompt second
-s2.i002 2021-05-06T07:00:02Z assistant ok
+s2.i002 2021-05-06T07:00:01Z turn tokens=11 agent_tokens=0 agents=0 tool_calls=0 tool_errors=0 active_seconds=null
+s2.i003 2021-05-06T07:00:02Z assistant ok
 dropped: session_cap=0 total_cap=0
 </untrusted id="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1">

@@ -273,7 +273,7 @@ def test_at_most_two_restarts_and_one_per_agent() -> None:
 
 
 def test_cap_counts_opens_across_restarts() -> None:
-    # Pins the current cumulative behavior of the open cap (see todo(#47) in digest.py).
+    # The cap is cumulative by design; a rescan replays pass 1 (_AgentBooks.reads), opens nothing.
     books = _AgentBooks()
     for i in range(30):
         assert books.take(i)
@@ -288,18 +288,28 @@ def test_cap_counts_opens_across_restarts() -> None:
 def scan_stored_file(
     run: digest._Run, scan: _Scan, path: bytes, *, main: bool, source: int
 ) -> None:
-    """Add the items of a stored file to ``scan`` the way pass 1 does."""
+    """Add the items of a stored file to ``scan`` the way pass 1 does: every item of the main
+    file, and only the failures (``agent_error`` items, token ``agent``) of an agent file."""
     got = run.open_checked(path)
     assert not isinstance(got, str)
     opened, previous = got
     try:
-        for item in digest._stored_items(run, opened, previous, main=main):
-            text = digest._render_text(item, run.caps, run.redactor)
-            kind = item.kind.value
-            size = digest._body_size(digest._stamp(item.ts), kind, text)
-            scan.add(
-                digest._KIND_CODE[kind], item.ts, item.offset, item.block, size, 0, source, True
+        if main:
+            for item in digest._stored_items(run, opened, previous, main=True):
+                text = digest._render_text(item, run.caps, run.redactor)
+                kind = item.kind.value
+                size = digest._body_size(digest._stamp(item.ts), kind, text)
+                scan.add(
+                    digest._KIND_CODE[kind], item.ts, item.offset, item.block, size, 0, source, True
+                )
+            return
+        for item in digest._agent_failures(run, opened, previous, 5):
+            text = digest._agent_error_text(run, "agent", item)
+            size = digest._line_size(
+                digest._stamp(item.ts), "agent_error", len(text.encode("utf-8"))
             )
+            scan.agent_at[len(scan)] = (item.offset, item.block)
+            scan.add(digest._AGENT_ERROR, item.ts, item.offset, item.block, size, 0, source, True)
     finally:
         opened.close()
 
@@ -377,13 +387,14 @@ def test_pass_2_rereads_the_main_file_and_an_agent_file(
 
     def body(run: digest._Run, conn: sqlite3.Connection) -> None:
         scan, main_path, agent_path = two_file_scan(run, conn)
-        scan.agents.append(digest._Agent("agent", agent_path))
+        scan.agents.append(digest._Agent("agent", agent_path, "agent"))
         everything = set(range(len(scan)))
         out = digest._render_kept(run, scan, everything)
         assert out.ok and set(out.texts) == everything
-        assert "agent says hi" in out.texts.values() and "boom" in out.texts.values()
+        assert "agent tool_error boom" in out.texts.values() and "main one" in out.texts.values()
+        assert "agent says hi" not in out.texts.values()  # not a failure: never an item
         assert scan.books.opens == 1 and scan.books.tried == {0}
-        assert (scan.main_items, len(scan)) == (2, 4)
+        assert (scan.main_items, len(scan)) == (2, 3)
 
     with_run(corpus, gw, body)
 
@@ -395,7 +406,7 @@ def test_a_changed_agent_file_is_reported_by_index_and_the_main_file_still_reads
 
     def body(run: digest._Run, conn: sqlite3.Connection) -> None:
         scan, main_path, agent_path = two_file_scan(run, conn)
-        scan.agents.append(digest._Agent("agent", agent_path))
+        scan.agents.append(digest._Agent("agent", agent_path, "agent"))
         agent.write_bytes(b"x" * 400)  # between pass 1 and pass 2
         os.utime(agent, (OLD, OLD))
         out = digest._render_kept(run, scan, set(range(len(scan))))
@@ -432,7 +443,7 @@ def test_a_main_file_that_changed_stops_before_any_agent_is_opened(
 
     def body(run: digest._Run, conn: sqlite3.Connection) -> None:
         scan, main_path, agent_path = two_file_scan(run, conn)
-        scan.agents.append(digest._Agent("agent", agent_path))
+        scan.agents.append(digest._Agent("agent", agent_path, "agent"))
         Path(os.fsdecode(main_path)).write_bytes(b"y" * 400)
         out = digest._render_kept(run, scan, set(range(len(scan))))
         assert not out.ok and out.main_changed and scan.books.opens == 0
@@ -440,22 +451,28 @@ def test_a_main_file_that_changed_stops_before_any_agent_is_opened(
     with_run(corpus, gw, body)
 
 
-def test_a_scan_missing_an_item_of_the_agent_file_makes_the_agent_bad(
+def test_an_agent_file_that_gives_more_items_than_the_scan_holds_makes_the_agent_bad(
     corpus: Corpus, gw: TickGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Pass 2 maps the file's items to scan items by position: the scan must hold every item of
-    the file (format 3 does; issue 2 must keep that, or key by offset and block)."""
-    two_file_session(corpus, gw, capsys)
+    """Pass 2 maps the file's failures to the agent's scan items by position: a file that now
+    gives more (or fewer) than pass 1 stored is not what was counted."""
+    agent = two_file_session(corpus, gw, capsys)
 
     def body(run: digest._Run, conn: sqlite3.Connection) -> None:
         scan, main_path, agent_path = two_file_scan(run, conn)
-        scan.agents.append(digest._Agent("agent", agent_path))
-        assert len(scan) == 4
-        scan.read[scan.main_items] = 0  # the agent's first (non-error) item is not in the scan
-        out = digest._render_kept(run, scan, {scan.main_items + 1})
+        scan.agents.append(digest._Agent("agent", agent_path, "agent"))
+        assert len(scan) == 3 and scan.agents[0].limit == 5
+        scan.read[scan.main_items] = 0  # the scan lost the agent's only item
+        out = digest._render_kept(run, scan, {1})
+        assert out.ok  # nothing wanted from the agent: not opened
+        scan.read[scan.main_items] = 1
+        scan.kind[scan.main_items] = digest._SUBAGENT  # ...or holds another kind of item
+        scan.size[scan.main_items] += 1
+        out = digest._render_kept(run, scan, {scan.main_items})
         assert out.bad_agents == (0,) and not out.ok and not out.texts
 
     with_run(corpus, gw, body)
+    assert agent.exists()
 
 
 def test_with_restarts_exhausted_a_bad_agent_stays_bad(
@@ -467,7 +484,7 @@ def test_with_restarts_exhausted_a_bad_agent_stays_bad(
 
     def body(run: digest._Run, conn: sqlite3.Connection) -> None:
         scan, main_path, agent_path = two_file_scan(run, conn)
-        scan.agents.append(digest._Agent("agent", agent_path))
+        scan.agents.append(digest._Agent("agent", agent_path, "agent"))
         scan.books.restarts = digest.MAX_RESTARTS
         agent.write_bytes(b"x" * 400)
         os.utime(agent, (OLD, OLD))
@@ -489,7 +506,7 @@ def test_an_agent_path_that_is_not_the_stored_file_is_bad_with_no_agent_text(
 
     def body(run: digest._Run, conn: sqlite3.Connection) -> None:
         scan, main_path, agent_path = two_file_scan(run, conn)
-        scan.agents.append(digest._Agent("agent", agent_path))
+        scan.agents.append(digest._Agent("agent", agent_path, "agent"))
         main = Path(os.fsdecode(main_path))
         agent.unlink()
         if swap == "symlink":
@@ -543,7 +560,7 @@ def test_the_main_flag_reaches_the_parser_for_each_file(
     def body(run: digest._Run, conn: sqlite3.Connection) -> None:
         scan, _, _ = two_file_scan(run, conn)
         assert seen == [(True, 1.5), (False, None)]
-        assert [scan.kind[seq] for seq in range(len(scan))] == [P, TC, A]
+        assert [scan.kind[seq] for seq in range(len(scan))] == [P, TC]  # no failure in the agent
 
     with_run(corpus, gw, body)
 

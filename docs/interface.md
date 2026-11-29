@@ -676,9 +676,10 @@ agent_error: from the subagent transcripts, only of agents that have a subagent 
             cap is a source cap; an agent file's read stops after its 5th agent_error item, and no more files are
             tried once 20 items are collected for the session; pass 2 stops at the same point; the 50-open cap
             counts opens per session across all passes and restarts; a restart reuses pass 1's tried set (an
-            agent marked unread keeps its slot and no agent that pass 1 did not try is opened); at most 2
+            agent marked unread keeps its slot and no agent that pass 1 did not try is opened, and a
+            restart reads no agent file again in pass 1: it reuses what the first pass found); at most 2
             restarts per session, after which every agent whose file still differs is marked unread without
-            another restart
+            another restart; pass 2 reads again only the items it has not verified in an earlier round
   text  = "<agent_type> <source> <text>": agent_type through digest_text with cap 128, leading and trailing spaces
           removed, "unknown" when empty after that (null included), otherwise every remaining run of spaces
           replaced by one "_"; source is the fixed word tool_error, denial, rejection or interruption, so it

@@ -219,6 +219,8 @@ def test_the_manifest_holds_no_transcript_derived_text(
         "limits",
         "finding_categories",
         "target_classes",
+        "digest_format",
+        "item_kinds",
     }
     assert fenced.manifest["sessions"][0]["csession_id"] is None
     assert fenced.manifest["sessions"][0]["items"][0] == "s1.i001"
