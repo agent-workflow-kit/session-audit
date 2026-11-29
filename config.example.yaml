@@ -146,8 +146,8 @@ redaction:
 #       since: 7d
 #       project: /path/to/project
 
-# Hook lists: pre-retro, post-retro, post-attention. Each entry has cmd (run via
-# sh -c, payload on stdin), timeout (default 30s) and, on post- hooks, async.
+# Hook lists: pre-retro, post-retro, post-attention, pre-publish, post-publish. Each entry has
+# cmd (run via sh -c, payload on stdin), timeout (default 30s) and, on post- hooks, async.
 # Default: no hooks.
 hooks: {}
 # hooks:
@@ -160,6 +160,39 @@ hooks: {}
 #   post-attention:      # reasons: retro_failed, ingest_failing
 #     - cmd: "my-alert --stdin-json"
 #       async: true
+#   pre-publish:         # runs after the human confirmed a retro publish; exit 0 continue, 13 escalate
+#     - cmd: "my-publish-gate --stdin-json"
+#       timeout: 30s
+#   post-publish:
+#     - cmd: "my-publish-log --stdin-json"
+#       async: true
+
+# Retro publish: the one action that sends retro text anywhere. Off until a target is named.
+# A target is a command (argv, never a shell; the payload JSON on stdin; only the variables in
+# env_allowlist plus four SESSION_AUDIT_* values) or a file (a note written into directory).
+# argv[0] and directory are absolute or start with exactly ~/. include is a subset of summary,
+# findings, candidates; candidates are left out unless listed. max_bytes is at most 1MB; a larger
+# payload is refused, never cut. Publishing asks a human to type yes unless allow_yes is true and
+# the call carries --yes --expect-payload. per_day counts publications over all targets.
+# Targets run programs: under an unsafe config (the ownership rules of Config) they are not honored.
+publish:
+  allow_yes: false
+  per_day: 10
+  targets: {}
+# publish:
+#   targets:
+#     team-chat:
+#       type: command
+#       argv: [~/.local/bin/post-to-chat, --channel, retros]
+#       timeout: 30s
+#       env_allowlist: [PATH, HOME, LANG, CHAT_TOKEN]
+#       include: [summary, findings]
+#       max_bytes: 32KB
+#     notes:
+#       type: file
+#       directory: ~/notes/retros
+#       include: [summary, findings]
+#       max_bytes: 64KB
 
 # Actor name (me.name) written to log.jsonl. Default: the OS user name, with characters
 # outside [A-Za-z0-9._@/-] replaced by _ and cut to 64.

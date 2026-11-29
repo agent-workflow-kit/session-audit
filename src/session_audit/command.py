@@ -86,6 +86,8 @@ class Context:
     actor: str | None = None
     stdin_is_tty: bool = False
     stdout_is_tty: bool = False
+    # ``retro publish`` shows its confirmation on stderr, so it needs to know stderr is a terminal.
+    stderr_is_tty: bool = False
     # The loaded config (the built-in defaults when it is invalid), its ownership problems and
     # the error a command reports (set by ``cli._context``).
     settings: Settings = field(default_factory=_default_settings)
@@ -145,6 +147,21 @@ class Context:
         """Print a progress line on stderr unless ``--quiet``."""
         if not self.quiet:
             stderr_line(text)
+
+    def stderr_line(self, line: str) -> None:
+        """One line on stderr through the sanitizer (what ``note`` does, whatever ``--quiet``
+        says): for text that must be shown, such as a confirmation."""
+        stderr_line(line)
+
+    def stderr_raw(self, line: str) -> None:
+        """One line on stderr exactly as given, with no sanitizer: the sanitizer would rewrite the
+        tool's own ``<U+XXXX>`` markers and so hide the bytes of a publish body. The caller must
+        have checked that every character is one the sanitizer keeps (or the ASCII ``<`` of a
+        tool marker). A broken stderr is not worth dying for (as ``stderr_line``)."""
+        try:
+            self.gateway.write_stderr(line + "\n")
+        except (OSError, ValueError, AttributeError):
+            discard_stream(sys.stderr)
 
 
 @dataclass(frozen=True)

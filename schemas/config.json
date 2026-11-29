@@ -711,6 +711,81 @@
           },
           "maxItems": 32,
           "default": []
+        },
+        "pre-publish": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "Run via sh -c in its own process group."
+              },
+              "timeout": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 600
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "pattern": "^(?!0+(\\.0+)?(ms|s|m)?(?![\\s\\S]))[0-9]{1,9}(\\.[0-9]+)?(ms|s|m)?(?![\\s\\S])"
+                  }
+                ],
+                "description": "Default 30 seconds, at most 600 s."
+              }
+            },
+            "required": [
+              "cmd"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 32,
+          "default": []
+        },
+        "post-publish": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "Run via sh -c in its own process group."
+              },
+              "timeout": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 600
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "pattern": "^(?!0+(\\.0+)?(ms|s|m)?(?![\\s\\S]))[0-9]{1,9}(\\.[0-9]+)?(ms|s|m)?(?![\\s\\S])"
+                  }
+                ],
+                "description": "Default 30 seconds, at most 600 s."
+              },
+              "async": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "cmd"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 32,
+          "default": []
         }
       },
       "required": [],
@@ -726,6 +801,196 @@
           "maxLength": 64,
           "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._@/-]{0,63}(?![\\s\\S])",
           "description": "Actor name: starts with a letter or digit, no \"..\". Default: the OS user name with every character outside [A-Za-z0-9._@/-] replaced by _, every run of dots by one _, leading characters that are not a letter or digit dropped, cut to 64."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "publish": {
+      "type": "object",
+      "properties": {
+        "targets": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}(?![\\s\\S])"
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "command"
+                  },
+                  "argv": {
+                    "type": "array",
+                    "prefixItems": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096,
+                        "pattern": "^(?:/|~/)(?!(?:[\\s\\S]*/)?\\.{1,2}(?:/|(?![\\s\\S])))[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])",
+                        "description": "Absolute, or starting with exactly ~/ (the home directory); no . or .. segment."
+                      }
+                    ],
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096,
+                      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"
+                    },
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "description": "The program and its arguments, never run through a shell and never built from retro text."
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 300
+                      },
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32,
+                        "pattern": "^(?!0+(\\.0+)?(ms|s|m)?(?![\\s\\S]))[0-9]{1,9}(\\.[0-9]+)?(ms|s|m)?(?![\\s\\S])"
+                      }
+                    ],
+                    "default": "30s",
+                    "description": "Default 30 seconds, at most 300 s."
+                  },
+                  "env_allowlist": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "pattern": "^(?!SESSION_AUDIT_|LD_|DYLD_|PYTHON|GIT_|(?:BASH_ENV|ENV|IFS|NODE_OPTIONS|PERL5LIB|RUBYOPT|SSH_AUTH_SOCK)(?![\\s\\S]))(?![\\s\\S]*_(?:PRELOAD|[Pp][Rr][Oo][Xx][Yy])(?![\\s\\S]))[A-Za-z_][A-Za-z0-9_]{0,63}(?![\\s\\S])"
+                    },
+                    "maxItems": 64,
+                    "uniqueItems": true,
+                    "default": [
+                      "PATH",
+                      "HOME",
+                      "LANG"
+                    ],
+                    "description": "The only variables of this process the command gets, besides four SESSION_AUDIT_* values. Loader, interpreter, GIT_*, SSH_AUTH_SOCK and proxy names are refused."
+                  },
+                  "include": {
+                    "type": "array",
+                    "items": {
+                      "enum": [
+                        "summary",
+                        "findings",
+                        "candidates"
+                      ]
+                    },
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "uniqueItems": true,
+                    "default": [
+                      "summary",
+                      "findings"
+                    ],
+                    "description": "The parts published, in the fixed order summary, findings, candidates. Candidates are left out unless listed."
+                  },
+                  "max_bytes": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1048576
+                      },
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 16,
+                        "pattern": "^[1-9][0-9]{0,9}(B|KB|MB)?(?![\\s\\S])"
+                      }
+                    ],
+                    "default": "64KB",
+                    "description": "Largest payload in bytes (at most 1MB); a larger one is refused, never cut."
+                  }
+                },
+                "required": [
+                  "type",
+                  "argv"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "file"
+                  },
+                  "directory": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "pattern": "^(?:/|~/)(?!(?:[\\s\\S]*/)?\\.{1,2}(?:/|(?![\\s\\S])))[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])",
+                    "description": "Where the note is written; absolute or starting with exactly ~/."
+                  },
+                  "include": {
+                    "type": "array",
+                    "items": {
+                      "enum": [
+                        "summary",
+                        "findings",
+                        "candidates"
+                      ]
+                    },
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "uniqueItems": true,
+                    "default": [
+                      "summary",
+                      "findings"
+                    ],
+                    "description": "The parts published, in the fixed order summary, findings, candidates. Candidates are left out unless listed."
+                  },
+                  "max_bytes": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1048576
+                      },
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 16,
+                        "pattern": "^[1-9][0-9]{0,9}(B|KB|MB)?(?![\\s\\S])"
+                      }
+                    ],
+                    "default": "64KB",
+                    "description": "Largest payload in bytes (at most 1MB); a larger one is refused, never cut."
+                  }
+                },
+                "required": [
+                  "type",
+                  "directory"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "maxProperties": 16,
+          "default": {},
+          "description": "Named publish targets; empty (the default) turns retro publish off. An exec-bearing key: not honored under an unsafe config."
+        },
+        "allow_yes": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, retro publish --yes --expect-payload may publish without the interactive confirmation."
+        },
+        "per_day": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 10,
+          "description": "Publications counted per local day over all targets."
         }
       },
       "required": [],
