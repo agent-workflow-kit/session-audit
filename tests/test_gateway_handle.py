@@ -89,13 +89,16 @@ def test_signal_goes_to_the_child_alone_not_its_group(tmp_path: Path) -> None:
     code = (
         "import os, subprocess, sys, time\n"
         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-        f"open({str(grandchild)!r}, 'w').write(str(p.pid))\n"
+        # write-then-rename: the pid file never exists half written
+        f"open({str(grandchild)!r} + '.tmp', 'w').write(str(p.pid))\n"
+        f"os.replace({str(grandchild)!r} + '.tmp', {str(grandchild)!r})\n"
         "time.sleep(60)\n"
     )
     with gateway().spawn(python(code), timeout=60) as h:
         end = time.monotonic() + 30
         while not grandchild.exists() and time.monotonic() < end:
             h.wait(0.05)
+        assert grandchild.exists(), "the child never published the grandchild pid"
         member = int(grandchild.read_text())
         time.sleep(0.2)  # the leader is in its sleep: SIGTERM ends it
         assert h.signal(signal.SIGTERM) is True
