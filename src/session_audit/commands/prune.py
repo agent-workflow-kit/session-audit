@@ -5,8 +5,9 @@ The flow of a real run (``retention`` holds the rules):
 1. The ingest lease is taken as ingest takes it. When it is held, session retention (sessions and
    the old ``pruned_sessions`` rows) is skipped with the warning ``ingest_busy`` and the rest runs.
    The lease is released as soon as session retention is done.
-2. ``harness_runs``, final retros with their artifacts and digests, expired digests,
-   ``retro_starts``, ``retro_resume_starts`` and ``retro_sessions``, each in its own transaction.
+2. ``harness_runs``, the record rows (``agent_records`` and ``review_records`` by their own age,
+   every row of a source not in ``harness.records``), final retros with their artifacts and
+   digests, expired digests, ``retro_starts``, ``retro_resume_starts`` and ``retro_sessions``, each in its own transaction.
 3. Old ``log.jsonl`` entries (rewritten under ``log.lock``), then this run's ``prune`` entry.
 4. ``Store.checkpoint()``: a checkpoint that cannot finish is a retryable exit 12, never
    swallowed. It also runs when a step failed, so the bytes deleted so far leave the disk.
@@ -44,6 +45,7 @@ from ..retention import (
     ingest_is_running,
     log_entries,
     plan_sessions,
+    record_rows,
     retro_agents,
     retro_resume_starts,
     retro_sessions,
@@ -71,6 +73,7 @@ def _settings(ctx: Context) -> Settings:
         s.retention.log,
         s.transcript_roots,
         s.zone(),
+        s.harness.records,
     )
 
 
@@ -143,6 +146,7 @@ def _plan(ctx: Context, directory: str, conn: ReadConnection | None) -> Report:
             plan_sessions(conn, now_ms, settings, report)
         report.recoveries.extend(retrorecovery.planned(conn, ctx.gateway))
         harness_runs(conn, None, now, settings, report)
+        record_rows(conn, None, now_ms, settings, report)
         retros(conn, None, ctx.gateway, directory, now_ms, settings, report)
         retro_starts(conn, now, settings, report, apply=False)
         retro_resume_starts(conn, now, settings, report, apply=False)
@@ -179,6 +183,7 @@ def _apply(ctx: Context, store: Store, report: Report) -> None:
             report.warnings.append(warning)
     now = gateway.now()
     harness_runs(store.conn, store.transaction, now, settings, report)
+    record_rows(store.conn, store.transaction, now_ms(), settings, report)
     retros(store.conn, store.transaction, gateway, store.directory, now_ms(), settings, report)
     roots = TranscriptRoots(gateway, settings.roots)
     try:

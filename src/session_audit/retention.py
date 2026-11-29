@@ -57,6 +57,8 @@ PRUNE_TABLES = (
     "events",
     "files",
     "harness_runs",
+    "agent_records",
+    "review_records",
     "retros",
     "digests",
     "log_entries",
@@ -127,6 +129,7 @@ class Settings:
     log: timedelta
     roots: tuple[str, ...]
     zone: ZoneInfo
+    records: tuple[str, ...] = ()  # ``harness.records``: the record sources that count
 
 
 # --- sessions ---------------------------------------------------------------------------------
@@ -440,6 +443,85 @@ def harness_runs(
                     "DELETE FROM harness_runs WHERE csession_id = ? AND updated_at = ?",
                     (csession_id, updated_at),
                 ).rowcount
+
+
+# --- records (1.x, #43: interface, Record enrichment, Retention, prune and validate) ------------
+
+_RECORD_SOURCES = {
+    "agent-spawn": ("agent_records", "agent_id", "updated_at", "agent_record_runs"),
+    "review-run": (
+        "review_records",
+        "run_id",
+        "coalesce(finished_at, escalated_at, created_at)",
+        None,
+    ),
+}
+
+
+def record_rows(
+    conn: sqlite3.Connection,
+    transaction: Transaction | None,
+    now_ms: int,
+    settings: Settings,
+    report: Report,
+) -> None:
+    """Remove record rows (``transaction`` is None for the planning form). A record lives by its
+    own age: an ``agent_records`` row by its ``updated_at`` (with its run rows), a
+    ``review_records`` row by ``coalesce(finished_at, escalated_at, created_at)``, both against
+    ``retention.sessions``, never by the age of a session it joins. Every row of a source that is
+    not in ``harness.records`` goes whatever its age, with the ``meta records.<source>*`` rows (the
+    failure cache and the cursor included); a source that is listed keeps its ``meta`` rows. A
+    store without the tables (a migration 4300 not yet applied) has nothing to remove. A row
+    changed since it was read is the collection's: it stays."""
+    cutoff = now_ms - settings.sessions // timedelta(milliseconds=1)
+    for source, (table, key, age, child) in _RECORD_SOURCES.items():
+        listed = source in settings.records
+        if _has_table(conn, table) and (child is None or _has_table(conn, child)):
+            _record_table(conn, transaction, report, table, key, age, child, cutoff, listed)
+        if not listed and transaction is not None and _has_table(conn, "meta"):
+            with transaction() as tx:
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ? OR substr(key, 1, ?) = ?",
+                    (f"records.{source}", len(source) + 9, f"records.{source}."),
+                )
+
+
+def _record_table(
+    conn: sqlite3.Connection,
+    transaction: Transaction | None,
+    report: Report,
+    table: str,
+    key: str,
+    age: str,
+    child: str | None,
+    cutoff: int,
+    listed: bool,
+) -> None:
+    condition = f"{age} < ?" if listed else "1"
+    params: tuple[int, ...] = (cutoff,) if listed else ()
+    after = ""
+    while True:
+        rows = conn.execute(
+            f"SELECT {key}, {age} FROM {table} WHERE {key} > ? AND {condition} "
+            f"ORDER BY {key} LIMIT ?",
+            (after, *params, _PAGE),
+        ).fetchall()
+        if not rows:
+            return
+        after = rows[-1][0]
+        if transaction is None:
+            report.tables[table] += len(rows)
+            continue
+        with transaction() as tx:
+            for row_key, stamp in rows:
+                # A row the collection changed since the read (its age moved) stays.
+                gone = tx.execute(
+                    f"DELETE FROM {table} WHERE {key} = ? AND {age} IS ? AND ({condition})",
+                    (row_key, stamp, *params),
+                ).rowcount
+                report.tables[table] += gone
+                if gone and child is not None:
+                    tx.execute(f"DELETE FROM {child} WHERE {key} = ?", (row_key,))
 
 
 # --- retros and digests -----------------------------------------------------------------------
