@@ -226,7 +226,7 @@ def test_the_builder_covers_an_empty_env_allowlist_a_plugin_dir_and_the_timeout_
     from session_audit import interactiveplan
     from session_audit.config import RetroSettings
 
-    settings = RetroSettings(env_allowlist=[], tools=["Read", "Skill"])
+    settings = RetroSettings.model_validate({"env_allowlist": [], "tools": ["Read", "Skill"]})
     launch = launchplan.Launch.of(
         settings,
         skill="p:s",
