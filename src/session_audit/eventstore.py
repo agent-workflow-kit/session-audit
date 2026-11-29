@@ -453,6 +453,25 @@ def delete_session_batch(
     return len(rows), done
 
 
+def delete_session_rollups(
+    conn: sqlite3.Connection, session_id: str, limit: int
+) -> tuple[int, list[int], bool]:
+    """Delete up to ``limit`` rolled-up rows of a session (``limit`` may be 0). Returns the number
+    deleted, the ids of the files they named, and whether the session has none left. ``limit`` is
+    what remains of the transaction's shared budget after the session's events (design.md,
+    Rollup), so a prune transaction never touches more than ``DELETE_BATCH`` rows in all."""
+    rows = conn.execute(
+        "SELECT id, file_id FROM rollups WHERE session_id = ? ORDER BY id LIMIT ?",
+        (session_id, max(limit, 0)),
+    ).fetchall()
+    conn.executemany("DELETE FROM rollups WHERE id = ?", [(r[0],) for r in rows])
+    done = (
+        conn.execute("SELECT 1 FROM rollups WHERE session_id = ? LIMIT 1", (session_id,)).fetchone()
+        is None
+    )
+    return len(rows), sorted({r[1] for r in rows}), done
+
+
 @dataclass
 class Budget:
     """The budgets of one file: the run deadline and this file's own, on the gateway's
@@ -678,6 +697,7 @@ __all__ = [
     "CHUNK_EVENTS",
     "CHUNK_LINES",
     "DELETE_BATCH",
+    "delete_session_rollups",
     "LEASE_MARGIN_SECONDS",
     "MAX_COPIES",
     "FileRef",
