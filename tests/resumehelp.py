@@ -30,7 +30,8 @@ from .fake_claude_session import (
 )
 from .ingesthelp import Corpus, Run, connect, state_dir_of
 from .retrohelp import RetroGateway
-from .test_retro_launch import EXIT_OF, launch, prepared_corpus, rows
+from .test_retro_launch import EXIT_OF, error_of, launch, prepared_corpus, rows, write_config
+from .test_retro_launch_flow import hook_config, payloads, recorder
 
 CSID1 = "cs-aaaaaaab"
 CSID2 = "cs-aaaaaaac"
@@ -208,3 +209,62 @@ def reanchor(home: Path, retro_id: str, context: dict[str, Any]) -> None:
 
 def context_of(home: Path, retro_id: str) -> dict[str, Any]:
     return json.loads((digest_dir(home, retro_id) / CONTEXT_NAME).read_text("ascii"))  # type: ignore[no-any-return]
+
+
+TABLES = ("retros", "retro_attempts", "retro_resume_starts", "retro_starts", "retro_sessions")
+
+
+def dump(home: Path) -> list[list[tuple[Any, ...]]]:
+    """Every row of the tables a resume could write."""
+    out = []
+    conn = connect(home)
+    try:
+        for table in TABLES:
+            out.append([tuple(r) for r in conn.execute(f"SELECT * FROM {table}")])  # noqa: S608
+    finally:
+        conn.close()
+    return out
+
+
+class Failed:
+    """A first attempt that ended failed, a pre-retro recorder, and the call count of the fake."""
+
+    def __init__(
+        self,
+        corpus: Corpus,
+        gw: RetroGateway,
+        cs: FakeClaudeSession,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        outcome: str = "failed",
+        **script: Any,
+    ) -> None:
+        self.corpus, self.gw, self.cs, self.capsys, self.tmp = corpus, gw, cs, capsys, tmp_path
+        freeze_resume(monkeypatch, tmp_path)
+        self.pre = tmp_path / "pre-retro.jsonl"
+        write_config(corpus.home, hook_config(tmp_path, pre_retro=recorder(self.pre)))
+        self.id = first_attempt(capsys, gw, corpus, cs, tmp_path, outcome, **script)
+        self.pre.unlink(missing_ok=True)  # the first attempt's own hook entry
+        self.calls = len(cs.calls())
+
+    def refused(
+        self,
+        *argv: str,
+        code: int = 20,
+        reason: str | None = None,
+        dry: bool = False,
+        allowed: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        """Resume, expect the refusal, and check nothing was stored, no hook ran and no
+        claude-session call but ``--version`` was made."""
+        before = dump(self.corpus.home)
+        flags = ("--dry-run",) if dry else ()
+        result = resume(self.capsys, self.gw, *flags, *(argv or (self.id,)))
+        envelope = error_of(result, code, reason)
+        assert dump(self.corpus.home) == before
+        assert payloads(self.pre) == []
+        new = [c["key"] for c in self.cs.calls()[self.calls :]]
+        assert set(new) <= {"--version", *allowed}, new
+        assert "start" not in new and "exec" not in new
+        return envelope
