@@ -6,7 +6,8 @@ One ``attempted`` record before the send (appended and ``fsync``ed; a failure ra
 never raised: the run warns ``audit_incomplete``). Records are validated against models that
 mirror ``schemas/audit.json`` (``tests/test_audit.py`` pins the two together), so a field that
 could hold text (payload, argv, a path, ``ref``) cannot be written; a record that does not
-validate is a bug in the caller (``ValueError``).
+validate is never written: ``render`` raises ``ValueError``, which, like any other exception of
+an append, is converted to ``AuditFailed`` (a publish run must not crash after a send).
 
 The files are opened through ``Gateway.open_private`` (never following a final symlink, mode 0600
 on creation, ``O_APPEND``) and checked with ``fstat``: a regular file of this user with

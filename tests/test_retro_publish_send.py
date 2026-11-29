@@ -1285,6 +1285,30 @@ def test_a_final_write_that_keeps_failing_is_publish_unknown_not_a_retryable_sto
     )
 
 
+def test_a_final_write_on_a_locked_store_gives_up_within_seconds_not_minutes(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    import time
+
+    prepare(home)
+    holder = connect(home)
+    holder.isolation_level = None
+
+    def lock() -> None:  # the send is done; the store is locked
+        holder.execute("BEGIN IMMEDIATE")
+
+    gw.after_run = lock
+    started = time.monotonic()
+    try:
+        result = run(capsys, gw, RETRO)
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    elapsed = time.monotonic() - started
+    error(result, 12, "publish_unknown")
+    assert elapsed < 15, elapsed  # three tries at the default 30 s busy timeout took about 91 s
+
+
 def test_a_final_write_that_keeps_failing_names_the_note_of_a_file_target(
     capsys: pytest.CaptureFixture[str],
     gw: SendGateway,

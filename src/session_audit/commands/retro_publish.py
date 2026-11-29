@@ -696,6 +696,7 @@ def failure_error(state: str, reason: str | None, publication_id: str) -> errors
 
 FINISH_ATTEMPTS = 3  # P18: the compare-and-set is tried this often when the store is busy
 FINISH_RETRY_SECONDS = 0.5
+FINISH_BUSY_MS = 1000  # each try waits this long for the write lock (the payload is already sent)
 
 
 def write_final(ctx: Context, held: lease.Lease, sent: publishtarget.SendResult) -> bool | None:
@@ -704,7 +705,8 @@ def write_final(ctx: Context, held: lease.Lease, sent: publishtarget.SendResult)
     ``FINISH_ATTEMPTS`` short tries: the row stays ``sending``."""
     for attempt in range(FINISH_ATTEMPTS):
         try:
-            return publish.finish(held, sent.state, sent.reason, sent.ref)
+            with publish._busy(held.store.conn, FINISH_BUSY_MS):
+                return publish.finish(held, sent.state, sent.reason, sent.ref)
         except errors.CliError:
             if attempt + 1 < FINISH_ATTEMPTS:
                 ctx.gateway.sleep(FINISH_RETRY_SECONDS)
