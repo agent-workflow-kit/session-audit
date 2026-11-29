@@ -81,8 +81,10 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
             found = heapq.nsmallest(
                 args.limit + 1, selected(conn, ctx, filters), key=sort_key(args.sort)
             )
-        joined = RecordJoin(conn, listed)
-        docs = [session_json(v, s, joined) for v, s in found[: args.limit]] if ctx.json else []
+        docs: list[dict[str, object]] = []
+        if ctx.json:  # the record index is only read for the document, never for the table
+            joined = RecordJoin(conn, listed)
+            docs = [session_json(v, s, joined) for v, s in found[: args.limit]]
         return found, freshness(conn, listed), docs
 
     rows, store, docs = read_store(ctx, read)

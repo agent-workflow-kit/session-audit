@@ -60,7 +60,15 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         agents, agents_cut = derive.agent_values(conn, session_id)
         usage, usage_cut = usage_rows(conn, session_id, ctx.settings.zone())
         return {
-            "session": session_json(values, snapshot, RecordJoin(conn, listed)),
+            "session": session_json(
+                values,
+                snapshot,
+                RecordJoin(
+                    conn,
+                    listed,
+                    only=(session_id, None if snapshot is None else snapshot.csession_id),
+                ),
+            ),
             "agents": [x.to_json() for x in agents],
             "usage": usage,
             "truncated": agents_cut or usage_cut,

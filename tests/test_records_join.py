@@ -6,6 +6,7 @@ its own tests). Nothing here starts a sibling program."""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -473,12 +474,12 @@ def test_hostile_review_text_is_sanitized_in_the_human_line(
 ) -> None:
     configure(home, BOTH)
     add_agent(home, A1, claude=S1)
-    # The collection never stores this (grammar); a tampered store must still print safely.
+    # The collection never stores this (grammar); a tampered store reads as no record at all.
     add_review(home, R1, agent=A1, repo="x\nforged: line\x1b[31m")
     out = run(capsys, gw, "show", S1).out
     assert "\x1b" not in out
     assert not any(x.startswith("forged:") for x in out.splitlines())
-    assert "<U+000A>" in out
+    assert "review-run:" not in out
 
 
 def test_store_records_report_the_last_collection(
@@ -609,8 +610,9 @@ def test_usage_review_keys_pass_sanitize_at_print_time(
     add_review(home, R1, agent=A1, repo="x\nforged  1 session\x1b[0m")
     out = run(capsys, gw, "usage", "--by", "review_repo").out
     assert "\x1b" not in out
-    assert "<U+000A>" in out
     assert not any(x.startswith("forged") for x in out.splitlines())
+    keys = [r["key"] for r in usage(capsys, gw, "--by", "review_repo")["rows"]]
+    assert keys == [[None]]  # a repo off its grammar is the null group, whatever it says
 
 
 def test_usage_by_hint_and_pattern_accept_the_new_dimensions(
@@ -664,3 +666,304 @@ def test_a_matched_slot_without_a_record_is_invalid() -> None:
         except Exception:  # noqa: BLE001
             passed = False
         assert passed is ok
+
+
+# --- round 1: the forged tie, the timestamp bound, hostile stored values, the lean index --------
+
+
+def tamper(home: Path, text: str) -> None:
+    """Edit stored rows the way a tampered store would: CHECK constraints are length-only, and a
+    hostile writer is not bound by them either."""
+    conn = db(home)
+    try:
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        conn.execute(text)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_a_forged_agent_tie_does_not_exclude_the_real_review(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH)
+    add_snapshot(home, C1, [S1])
+    add_agent(home, A1, csession=C1, claude=None, updated=T0)  # the real agent, by csession only
+    add_agent(home, A2, csession=C1, claude=None, updated=T0 + 99)  # forged, newer: wins the tie
+    add_review(home, R1, agent=A1, csession=C1)  # the real review names a candidate
+    add_review(home, R2, agent=A3, csession=C1, created=T0 + 50)  # names a non-candidate
+    got = slots(capsys, gw)
+    assert (got["agent_spawn"]["record"]["agent_id"], got["agent_spawn"]["conflict"]) == (A2, True)
+    review = got["review_run"]
+    assert (review["record"]["run_id"], review["via"], review["matches"]) == (R1, "csession_id", 1)
+
+
+def test_a_timestamp_past_the_year_9999_reads_as_unset_in_both_places(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH, collect=False)
+    late = 300_000_000_000_000  # under 1 << 50, over the last representable millisecond
+    value = {"state": "ok", "checked_at": late, "last_ok_at": late}
+    sql(home, "INSERT INTO meta (key, value) VALUES ('records.agent-spawn', ?)", json.dumps(value))
+    doc = run(capsys, gw, "show", "--json", S1).doc
+    assert doc["session"]["records"]["agent_spawn"]["state"] == "not_collected"
+    assert doc["store"]["records"]["agent_spawn"] == {
+        "state": "ok",
+        "checked_at": None,
+        "last_ok_at": None,
+    }
+
+
+def _walk(value: Any) -> Any:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _walk(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk(item)
+    else:
+        yield value
+
+
+_BAD_TEXT = "[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]"
+_HUGE = "replace(hex(zeroblob(1500000)), '0', 'a')"  # three million characters
+_FEW = '{"blocker":1,"major":2,"minor":3,"nit":4,"info":5,"unspecified":6}'
+HOSTILE = {
+    "agent_updated_text": "UPDATE agent_records SET updated_at = 'x'",
+    "agent_created_blob": "UPDATE agent_records SET created_at = x'ff00'",
+    "agent_updated_huge": "UPDATE agent_records SET updated_at = 9223372036854775807",
+    "agent_updated_past_9999": "UPDATE agent_records SET updated_at = 300000000000000",
+    "agent_torn_down_negative": "UPDATE agent_records SET torn_down_at = -5",
+    "agent_status_escape": "UPDATE agent_records SET status = char(27) || '[31mred'",
+    "agent_mode_nul": "UPDATE agent_records SET mode = 'a' || char(0) || 'b'",
+    "agent_mode_not_utf8": "UPDATE agent_records SET mode = CAST(x'80ff' AS TEXT)",
+    "agent_park_reason_bidi": "UPDATE agent_records SET park_reason = char(8238) || 'gnp'",
+    "agent_park_reason_huge": f"UPDATE agent_records SET park_reason = {_HUGE}",
+    "agent_needs_attention_blob": "UPDATE agent_records SET needs_attention = x'ff'",
+    "agent_ephemeral_text": "UPDATE agent_records SET ephemeral = 'yes'",
+    "agent_run_float": "UPDATE agent_records SET run = 1.5",
+    "agent_run_text": "UPDATE agent_records SET run = '1'",
+    "agent_forked_from_bad": (
+        "UPDATE agent_records SET forked_from = 'ag-' || char(27) || '1234567'"
+    ),
+    "agent_csession_bad": "UPDATE agent_records SET csession_id = 'cs-!!!!!!!!'",
+    "agent_id_bad": "UPDATE agent_records SET agent_id = 'ag-!!!!!!!!'",
+    "run_exit_float": "UPDATE agent_record_runs SET exit_code = 1.5",
+    "run_exit_range": "UPDATE agent_record_runs SET exit_code = 999",
+    "run_exit_text": "UPDATE agent_record_runs SET exit_code = 'x'",
+    "run_cost_inf": "UPDATE agent_record_runs SET cost_usd = 9e999",
+    "run_cost_text": "UPDATE agent_record_runs SET cost_usd = 'x'",
+    "run_cost_negative": "UPDATE agent_record_runs SET cost_usd = -1",
+    "run_outcome_escape": "UPDATE agent_record_runs SET outcome = char(27)",
+    "run_end_reason_huge": f"UPDATE agent_record_runs SET end_reason = {_HUGE}",
+    "run_adopted_text": "UPDATE agent_record_runs SET adopted_at = 'x'",
+    "run_number_zero": "UPDATE agent_record_runs SET run = 0",
+    "run_flag_text": "UPDATE agent_record_runs SET promoted = 'x'",
+    "review_state_blob": "UPDATE review_records SET state = x'ff'",
+    "review_repo_huge": f"UPDATE review_records SET repo = {_HUGE}",
+    "review_repo_none_label": "UPDATE review_records SET repo = '(none)'",
+    "review_skill_escape": "UPDATE review_records SET skill = char(27) || '[2J'",
+    "review_pr_newline": "UPDATE review_records SET pr = 'x' || char(10) || 'forged: 1'",
+    "review_verdict_bidi": "UPDATE review_records SET verdict = char(8238) || 'x'",
+    "review_exit_float": "UPDATE review_records SET exit_code = 1.5",
+    "review_created_text": "UPDATE review_records SET created_at = 'x'",
+    "review_finished_huge": "UPDATE review_records SET finished_at = 9223372036854775807",
+    "review_warnings_nested": (
+        "UPDATE review_records SET warnings = "
+        '\'[1, {"a": [[]]}, "\\u001b[31m", "ok_code", null, ["x"], "A-b"]\''
+    ),
+    "review_warnings_object": "UPDATE review_records SET warnings = '{\"a\":1}'",
+    "review_warnings_huge_item": (
+        f"UPDATE review_records SET warnings = '[\"' || {_HUGE} || '\"]'"
+    ),
+    "review_counts_text": 'UPDATE review_records SET severity_counts = \'{"blocker":"x"}\'',
+    "review_counts_list": "UPDATE review_records SET severity_counts = '[1]'",
+    "review_counts_float": (
+        "UPDATE review_records SET severity_counts = "
+        '\'{"blocker":1.5,"major":2,"minor":3,"nit":4,"info":5,"unspecified":6}\''
+    ),
+    "review_counts_negative": (
+        "UPDATE review_records SET severity_counts = "
+        '\'{"blocker":-1,"major":2,"minor":3,"nit":4,"info":5,"unspecified":6}\''
+    ),
+    "review_counts_huge": (
+        "UPDATE review_records SET severity_counts = "
+        '\'{"blocker":99999999999999999999,"major":2,"minor":3,"nit":4,"info":5,'
+        '"unspecified":6}\''
+    ),
+    "review_counts_extra_keys": (
+        "UPDATE review_records SET severity_counts = "
+        '\'{"blocker":1,"major":2,"minor":3,"nit":4,"info":5,"unspecified":6,"zzz":7}\''
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(HOSTILE))
+def test_hostile_stored_values_never_break_or_poison_any_output(
+    name: str, home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH)
+    add_snapshot(home, C1, [S1])
+    add_agent(home, A1, csession=C1, claude=S1)
+    add_review(home, R1, agent=A1, csession=C1, counts=_FEW)
+    add_agent(home, A2, csession=C2, claude=S2)  # a healthy neighbour
+    if name.startswith("agent_"):
+        tamper(home, HOSTILE[name] + f" WHERE agent_id = '{A1}'")
+        if name == "agent_id_bad":
+            tamper(
+                home,
+                f"UPDATE agent_record_runs SET agent_id = 'ag-!!!!!!!!' WHERE agent_id = '{A1}'",
+            )
+    elif name.startswith("run_"):
+        tamper(home, HOSTILE[name] + f" WHERE agent_id = '{A1}'")
+    else:
+        tamper(home, HOSTILE[name] + f" WHERE run_id = '{R1}'")
+    shown = run(capsys, gw, "show", "--json", S1)
+    assert shown.code == 0, shown.err
+    validate(shown.doc, "session-audit/cli/show.json")
+    listing = run(capsys, gw, "sessions", "--json")
+    assert listing.code == 0, listing.err
+    validate(listing.doc, "session-audit/cli/sessions.json")
+    exported = run(capsys, gw, "export", "sessions")
+    assert exported.code == 0, exported.err
+    for line in exported.out.splitlines():
+        validate(json.loads(line), "session-audit/cli/export-sessions.json")
+    for doc in (shown.doc["session"]["records"], listing.doc["sessions"]):
+        for text in _walk(doc):
+            if isinstance(text, str):
+                assert not re.search(_BAD_TEXT, text), (name, text)
+                assert len(text) <= 300, (name, len(text))
+    for dims in ("review_repo", "review_state", "review_repo,review_state"):
+        used = usage(capsys, gw, "--by", dims)
+        for text in _walk(used):
+            if isinstance(text, str):
+                assert not re.search(_BAD_TEXT, text) and len(text) <= 300
+    human = run(capsys, gw, "show", S1)
+    assert human.code == 0, human.err
+    assert not re.search("[\x1b‮]", human.out)
+    by_session = {s["session_id"]: s["records"] for s in listing.doc["sessions"]}
+    assert by_session[S2]["agent_spawn"]["record"]["agent_id"] == A2  # the neighbour is intact
+
+
+def test_a_stored_repo_none_is_the_null_group_not_a_forged_label(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH)
+    add_agent(home, A1, claude=S1)
+    add_review(home, R1, agent=A1, repo="(none)")
+    doc = usage(capsys, gw, "--by", "review_repo")
+    assert [r["key"] for r in doc["rows"]] == [[None]]
+
+
+def test_review_key_validates_repo_and_state_independently(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH)
+    add_agent(home, A1, claude=S1)
+    add_review(home, R1, agent=A1, state="done")
+    tamper(home, f"UPDATE review_records SET repo = 'bad repo' WHERE run_id = '{R1}'")
+    doc = usage(capsys, gw, "--by", "review_state,review_repo")
+    assert {tuple(r["key"]) for r in doc["rows"]} == {("done", None), (None, None)}
+
+
+def test_usage_review_dimensions_with_a_limit_keep_the_totals(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH)
+    seed_reviews(home)
+    full = usage(capsys, gw, "--by", "review_state")
+    cut = usage(capsys, gw, "--by", "review_state", "--limit", "1")
+    assert cut["truncated"] is True and len(cut["rows"]) == 1
+    assert cut["totals"] == full["totals"]
+    assert cut["rows"][0] == full["rows"][0]
+
+
+def test_a_failed_only_collection_still_matches_stored_agent_rows(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH, collect=False)
+    collected(home, "agent-spawn", ok=False)  # failed, never ok: no last_ok_at
+    add_agent(home, A1, claude=S1)
+    doc = run(capsys, gw, "show", "--json", S1).doc
+    assert doc["session"]["records"]["agent_spawn"]["state"] == "matched"
+    assert doc["store"]["records"]["agent_spawn"]["state"] == "failed"
+    assert doc["store"]["records"]["agent_spawn"]["last_ok_at"] is None
+
+
+def test_run_count_is_capped_while_runs_lists_only_the_matching_runs(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH)
+    add_agent(home, A1, claude=S1)
+    for number in range(2, 71):
+        sql(
+            home,
+            "INSERT INTO agent_record_runs (agent_id, run, csession_id, claude_session_id, mode, "
+            "promoted, auto_resumed) VALUES (?, ?, ?, NULL, 'headless', 0, 0)",
+            A1,
+            number,
+            C3,
+        )
+    record = slots(capsys, gw)["agent_spawn"]["record"]
+    assert (len(record["runs"]), record["run_count"]) == (1, 64)
+
+
+def test_malformed_stored_warnings_and_counts_read_as_empty_and_null(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH)
+    add_agent(home, A1, claude=S1)
+    add_review(home, R1, agent=A1, counts='"text"')
+    sql(home, "UPDATE review_records SET warnings = '\"text\"'")
+    record = slots(capsys, gw)["review_run"]["record"]
+    assert (record["warnings"], record["severity_counts"]) == ([], None)
+    sql(home, "UPDATE review_records SET warnings = '[1, \"ok_code\", {}]'")
+    assert slots(capsys, gw)["review_run"]["record"]["warnings"] == ["ok_code"]
+
+
+def test_the_show_index_reads_only_the_rows_that_can_join_the_session(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_agent(home, A1, csession=C1, claude=S1)
+    add_agent(home, A2, claude=S2)
+    add_agent(home, A3, csession=C3, claude=None)
+    add_review(home, R1, agent=A1)
+    add_review(home, R2, agent=A2)
+    add_review(home, R3, csession=C1)
+    conn = db(home)
+    try:
+        full = records.record_index(conn, ["agent-spawn", "review-run"])
+        part = records.record_index(conn, ["agent-spawn", "review-run"], only=(S1, C1))
+        assert set(part.agent_updated) == {A1}
+        assert set(part.review_created) == {R1, R3}
+        assert set(full.agent_updated) == {A1, A2, A3}
+        for session, snapshot in ((S1, C1), (S2, None), (S3, None)):
+            narrow = records.record_index(
+                conn, ["agent-spawn", "review-run"], only=(session, snapshot)
+            )
+            for index in (full, narrow):
+                found = records.records_for(conn, index, session, _Snapshot(snapshot))
+                assert found == records.records_for(conn, full, session, _Snapshot(snapshot))
+    finally:
+        conn.close()
+
+
+class _Snapshot:
+    def __init__(self, csession_id: str | None) -> None:
+        self.csession_id = csession_id
+
+
+def test_human_sessions_never_build_the_record_index(
+    home: Path,
+    gw: TickGateway,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configure(home, BOTH)
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the index is only needed for --json")
+
+    monkeypatch.setattr(records, "record_index", boom)
+    assert run(capsys, gw, "sessions").code == 0

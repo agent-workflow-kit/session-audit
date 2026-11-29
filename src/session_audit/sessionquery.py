@@ -293,11 +293,21 @@ class RecordJoin:
     transaction: the index of the listed sources is read once, and a session's records are read
     only when it matched. With no source listed nothing is read at all."""
 
-    def __init__(self, conn: sqlite3.Connection | None, listed: Iterable[str]) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection | None,
+        listed: Iterable[str],
+        *,
+        only: tuple[str, str | None] | None = None,
+    ) -> None:
+        """``only=(session_id, csession_id)`` reads just the rows that can join that one session
+        (``show``); the join of any other session is then not defined."""
         self.conn = conn
         listed = tuple(listed)
         self.index = (
-            records.record_index(conn, listed) if conn is not None else records.RecordIndex()
+            records.record_index(conn, listed, only=only)
+            if conn is not None
+            else records.RecordIndex()
         )
         self.active = conn is not None and any(source in records.SOURCES for source in listed)
 
@@ -306,7 +316,9 @@ class RecordJoin:
             return records.empty_records()
         return records.records_for(self.conn, self.index, session_id, snapshot)
 
-    def review_key(self, session_id: str, snapshot: Snapshot | None) -> tuple[str, str] | None:
+    def review_key(
+        self, session_id: str, snapshot: Snapshot | None
+    ) -> tuple[str | None, str | None] | None:
         if not self.active or self.conn is None:
             return None
         return records.review_key(self.conn, self.index, session_id, snapshot)
