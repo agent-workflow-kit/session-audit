@@ -10,7 +10,7 @@
 PROPOSED INTERFACE, NOT YET REAL (``tests/schemas/agent-spawn/README.md``): ``launch --tools``
 (ask A1), ``launch --defer-placement`` and ``place`` (ask A2) exist in no agent-spawn release;
 they are exactly what ``docs/design.md`` (Interactive retro, agent-spawn requirements) proposes.
-Everything else is agent-spawn 0.38.2: every scripted document is validated against its pinned
+Everything else is agent-spawn 0.38.3: every scripted document is validated against its pinned
 schemas (``tests/schemas/agent-spawn``) when the step is written, and ``assert_outputs_valid``
 validates what the fake actually printed. The deferred launch document (``{"agent": ...}``) is
 checked by hand: the agent against the pinned ``$defs/agent`` (status ``launching``) and the
@@ -42,6 +42,7 @@ SCHEMA_FOR_KEY = {
     "launch": "agent-spawn/cli/launch.json",
     "place": "agent-spawn/cli/launch.json",  # PROPOSED: the result object of ``launch --wait``
     "show": "agent-spawn/cli/show.json",
+    "list": "agent-spawn/cli/list.json",
     "teardown": "agent-spawn/cli/teardown.json",
 }
 DEFER_KEY = "launch --defer-placement"  # PROPOSED (ask A2)
@@ -80,6 +81,8 @@ EXITS_FOR_KEY = {
     # show reads one agent: not found, an ambiguous prefix, an expected failure (docs/interface.md,
     # Exit codes); it has no hook, no refusal and no wait
     "show": frozenset({0, 1, 2, 10, 12, 21}),
+    # list reads many agents: an expected failure (an older schema, a damaged row) or a usage error
+    "list": frozenset({0, 1, 2, 12}),
     "teardown": frozenset({0}) | _ERROR_EXITS,
 }
 
@@ -342,6 +345,46 @@ def show_doc(
         "warnings": [],
         "liveness_checked": False,
     }
+    return doc
+
+
+def list_doc(agents: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """A valid ``list --no-liveness --json`` document: the tool always passes ``--no-liveness``, so
+    the top-level ``liveness_checked: false`` is present (cli/list.json allows it there only)."""
+    return {"agents": agents if agents is not None else [], "liveness_checked": False}
+
+
+def run_doc(
+    run: int = 1,
+    *,
+    csession_id: str = CSID,
+    agent_id: str = AGENT,
+    claude_session_id: str | None = "0b9a3c1e-4d5f-4a6b-8c7d-9e0f1a2b3c4d",
+    outcome: str | None = "done",
+    cost_usd: float | None = 0.25,
+    changes: dict[str, Any] | None = None,
+    outcome_changes: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One valid item of ``show``'s ``runs`` (``outcome`` None: a run still live or pending)."""
+    result: dict[str, Any] | None = None
+    if outcome is not None:
+        result = outcome_object(agent_id, csession_id, outcome, run=run, cost_usd=cost_usd)
+        result["claude_session_id"] = claude_session_id
+        result.update(outcome_changes or {})
+    doc: dict[str, Any] = {
+        "run": run,
+        "csession_id": csession_id,
+        "run_kind": "audit",
+        "mode": "headless",
+        "promoted": False,
+        "auto_resumed": False,
+        "adopted_at": "2026-01-01T00:00:10Z",
+        "ended_at": None if result is None else "2026-01-01T00:05:00Z",
+        "first_working_at": None,
+        "window": None,
+        "outcome": result,
+    }
+    doc.update(changes or {})
     return doc
 
 
@@ -641,8 +684,10 @@ __all__ = [
     "dry_run_doc",
     "error_doc",
     "exit_of",
+    "list_doc",
     "outcome_object",
     "result_doc",
+    "run_doc",
     "show_doc",
     "step",
     "teardown_doc",
