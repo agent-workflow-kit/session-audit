@@ -1,16 +1,16 @@
 {
   "coverage": {
-    "digest_bytes": 1746,
-    "items_kept": 6,
-    "items_total": 6,
+    "digest_bytes": 1976,
+    "items_kept": 8,
+    "items_total": 8,
     "sessions": [
       {
         "dropped": {
           "session_cap": 0,
           "total_cap": 0
         },
-        "items_kept": 4,
-        "items_total": 4,
+        "items_kept": 5,
+        "items_total": 5,
         "ref": "s1"
       },
       {
@@ -18,18 +18,33 @@
           "session_cap": 0,
           "total_cap": 0
         },
-        "items_kept": 2,
-        "items_total": 2,
+        "items_kept": 3,
+        "items_total": 3,
         "ref": "s2"
       }
     ]
   },
-  "digest_sha256": "6c3245072f8be6327e81f2132263e0b623f08f1bafc6e6174b1193ca22701d44",
+  "digest_format": 4,
+  "digest_sha256": "537b94ad8c2a7b79ed6567ce2c073cfa5be86e310c90991db44ef23063b6ff53",
   "finding_categories": [
     "went_well",
     "went_badly",
     "friction",
     "cost"
+  ],
+  "item_kinds": [
+    "prompt",
+    "assistant",
+    "tool_call",
+    "tool_error",
+    "denial",
+    "interruption",
+    "rejection",
+    "compaction",
+    "subagent",
+    "turn",
+    "outcome",
+    "agent_error"
   ],
   "limits": {
     "max_candidates": 20,
@@ -51,7 +66,8 @@
         "s1.i001",
         "s1.i002",
         "s1.i003",
-        "s1.i004"
+        "s1.i004",
+        "s1.i005"
       ],
       "ref": "s1"
     },
@@ -59,7 +75,8 @@
       "csession_id": null,
       "items": [
         "s2.i001",
-        "s2.i002"
+        "s2.i002",
+        "s2.i003"
       ],
       "ref": "s2"
     }

@@ -130,7 +130,8 @@ def test_a_dry_run_prints_the_plan_validated_against_the_schema_and_no_digest_te
     assert plan["dry_run"] is True and plan["skill"] == "session-audit:audit"
     assert sorted(plan["matched"]) == [S1, S2] and plan["matched_total"] == 2
     assert plan["skipped"] == [] and plan["over_cap"] == 0
-    assert plan["items"] == 4 and sum(plan["items_by_kind"].values()) == 4
+    assert plan["items"] == 6 and sum(plan["items_by_kind"].values()) == 6
+    assert plan["items_by_kind"]["turn"] == 2  # a turn item per prompt that has counts
     assert plan["model"] == "opus" and plan["reused_retro"] is None
     assert plan["running_retro"] is None and plan["daily_remaining"] == 5
     assert plan["scope"] == {
@@ -209,7 +210,7 @@ def test_the_dry_run_key_is_the_key_of_a_real_run_over_the_same_bytes(
         state_snapshot(corpus.home) == before
     )  # not a byte of state, no log line, no offset moved
     assert plan["key"] != stale  # it read the appended bytes
-    assert plan["items"] == 5
+    assert plan["items"] == 7
     ctx = retro_ctx(gw, corpus)
     try:
         real = retro.prepare(ctx, args_for(project="/work"), env={})  # a real refresh, then the key
@@ -296,6 +297,24 @@ def test_a_dry_run_reports_what_a_real_run_would_reuse_or_refuse(
               lease=live_lease(gw))  # fmt: skip
     plan = dry(capsys, gw).doc
     assert plan["running_retro"] == "ra-aaaaaaac" and plan["reused_retro"] == "ra-aaaaaaab"
+
+
+def test_a_retro_stored_under_digest_format_3_is_not_reused_under_format_4(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit import retrokey
+
+    two(gw, corpus, capsys)
+    with monkeypatch.context() as old:
+        old.setattr(retrokey, "DIGEST_FORMAT", 3)
+        format_3_key = dry(capsys, gw).doc["key"]
+    add_retro(corpus.home, format_3_key, retro_id="ra-aaaaaaab", created=5)
+    plan = dry(capsys, gw).doc
+    assert plan["key"] != format_3_key and plan["reused_retro"] is None
 
 
 def test_daily_remaining_counts_the_starts_of_today_and_the_live_digesting_retros(

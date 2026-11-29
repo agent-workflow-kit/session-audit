@@ -109,7 +109,7 @@ def test_the_row_has_every_column_written_as_the_data_model_says(
         "sessions": 2,
         "skipped": 0,
         "over_cap": 0,
-        "items": 4,
+        "items": 6,
         "findings": 0,
         "candidates": 0,
     }
@@ -531,7 +531,7 @@ def test_a_veto_cancels_the_retro_exit_11_and_fires_post_retro_once(
     [seen] = payloads(pre)
     validate(seen, "session-audit/hooks/pre-retro.json")
     assert (seen["key"], seen["sessions"], seen["object_id"]) == (row["key"], 2, row["id"])
-    assert seen["max_turns"] == 12 and seen["timeout_seconds"] == 1200 and seen["items"] == 4
+    assert seen["max_turns"] == 12 and seen["timeout_seconds"] == 1200 and seen["items"] == 6
     [after] = payloads(post)
     validate(after, "session-audit/hooks/post-retro.json")
     assert (after["state"], after["reason"]) == ("canceled", "hook_vetoed")
