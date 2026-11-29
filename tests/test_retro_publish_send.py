@@ -26,7 +26,6 @@ from session_audit.cli import main
 from session_audit.commands import retro_publish
 from session_audit.gateway import CallResult, CallStatus, SystemGateway
 from session_audit.interrupt import Interrupted
-from session_audit.store import STAMP_MARGIN_SECONDS
 
 from .ingesthelp import connect, state_dir_of
 from .retrohelp import add_retro  # noqa: F401 - re-exported for readers
@@ -74,12 +73,6 @@ class SendGateway(ClockedGateway):
         self.before_run: Callable[[], None] | None = None
         self.after_run: Callable[[], None] | None = None
         self.poison_script = False
-
-    def sleep(self, seconds: float) -> None:
-        # The store's racy-stamp wait compares a real ctime with the fake clock, so it always runs
-        # its four looks; skipping the real wait changes nothing in what a run does.
-        if seconds != STAMP_MARGIN_SECONDS:
-            super().sleep(seconds)
 
     def ask(self, prompt: str, *, limit: int = 64) -> str:
         self.prompts.append(prompt)
