@@ -464,6 +464,7 @@ def as_attempt(monkeypatch: pytest.MonkeyPatch, home: Path, number: int, day: st
 
     def inserted(*args: Any, **kwargs: Any) -> Any:
         found = real(*args, **kwargs)
+        assert isinstance(found, retrostate.Inserted)
         row = found.retro
         row.attempt = number
         conn = connect(home)
@@ -528,6 +529,7 @@ def test_the_refund_of_a_first_attempt_never_removes_a_resume_start_row(
 
     def inserted(*args: Any, **kwargs: Any) -> Any:
         found = real(*args, **kwargs)
+        assert isinstance(found, retrostate.Inserted)
         conn = connect(corpus.home)
         conn.execute(
             "INSERT INTO retro_resume_starts (day, retro_id, attempt) VALUES (?, ?, 2)",
@@ -844,3 +846,29 @@ def test_the_state_hook_and_log_attempt_bounds_equal_the_columns() -> None:
     statements = " ".join(next(m for m in MIGRATIONS if m.number == 4400).statements)
     assert "attempt BETWEEN 1 AND 20" in statements  # the schema maximum of the Retro object
     assert retroview.MAX_ATTEMPT == 20
+
+
+def test_the_largest_context_stays_far_below_the_resume_reader_cap() -> None:
+    """500 sections with every metric and 1000 skipped rows: the cap the run files check will read
+    (8 MiB, PR 2) is never near, so a writer never produces a context its reader refuses."""
+    from session_audit.fencing import FencedDigest
+    from session_audit.retrocontext import build_context
+
+    digest = b"x" * 1000
+    sha = hashlib.sha256(digest).hexdigest()
+    sections = tuple(
+        SectionHash(f"s{n}", f"{n:08x}-1111-4111-8111-111111111111", sha) for n in range(1, 501)
+    )
+    fenced = FencedDigest(digest, sha, {}, b"{}\n", sections, "n", "15", 4)
+    names = ("tool_calls", "tool_errors", "denials", "interruptions", "compactions", "agents")
+    names += ("active_seconds", "input_tokens", "output_tokens", "cache_read_tokens")
+    names += ("cache_write_tokens", "estimated_usd")
+    metrics = {f"s{n}.{m}": 123456789.1234 for n in range(1, 501) for m in names}
+    skipped = [
+        {"session_id": f"{n:08x}-2222-4222-8222-222222222222", "reason": "transcript_changed"}
+        for n in range(1000)
+    ]
+    context = build_context(
+        "ra-abcdefgh", fenced, marker="m" * 64, metrics=metrics, skipped=skipped
+    )
+    assert len(context.data) < 1024 * 1024 and context.data.endswith(b"\n")
