@@ -47,13 +47,18 @@ COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("finished_at", N), ("csession_id", T), ("session_map", T), ("cost_usd", R), ("turns", N),
         ("outcome", T), ("sandbox", N), ("again_of", T), ("lease_pid", N), ("lease_start", T),
         ("lease_expires_at", N), ("counts", T), ("dropped", T), ("redacted", N), ("warnings", T),
-        ("run_token", T), ("digest_sha256", T), ("mode", T), ("agent_id", T)],
+        ("run_token", T), ("digest_sha256", T), ("mode", T), ("agent_id", T), ("attempt", N),
+        ("context_sha256", T)],
     "retro_artifacts": [("retro_id", T), ("artifact", T), ("summary", T)],
     "retro_starts": [("day", T), ("retro_id", T)],
     "retro_sessions": [("csession_id", T), ("retro_id", T), ("csession_dir", T), ("private_dir", T),
         ("project_dir", T), ("cleanup_state", T), ("forgotten_at", N), ("created_at", N)],
     "retro_agents": [("agent_id", T), ("retro_id", T), ("csession_id", T), ("teardown_state", T),
         ("torn_down_at", N), ("created_at", N)],
+    "retro_attempts": [("retro_id", T), ("attempt", N), ("state", T), ("reason", T),
+        ("csession_id", T), ("agent_id", T), ("outcome", T), ("cost_usd", R), ("turns", N),
+        ("sandbox", N), ("started_at", N), ("finished_at", N), ("archived_at", N)],
+    "retro_resume_starts": [("day", T), ("retro_id", T), ("attempt", N)],
     "retro_publications": [("id", T), ("retro_id", T), ("retro_key", T), ("digest_sha256", T),
         ("target", T), ("target_type", T), ("state", T), ("reason", T), ("payload_sha256", T),
         ("payload_bytes", N), ("payload_format", N), ("target_sha256", T), ("include", T),
@@ -81,6 +86,9 @@ COLUMNS: dict[str, list[tuple[str, str]]] = {
 # stored (interface.md, Retro artifact). Every other TEXT column holds an id, a name, a hash, a
 # date, a path or a small JSON list of those.
 UNTRUSTED = {("retro_artifacts", "artifact"), ("retro_artifacts", "summary")}
+# Named for the run context file, holds its SHA-256 (a 64-character hash, CHECKed): "context" is
+# not conversation text.
+NAMED_FOR_TEXT_BUT_A_HASH = {("retros", "context_sha256")}
 TEXT_NAMES = re.compile(
     r"text|content|prompt|message|body|output(?!_tokens)|input(?!_tokens)|transcript|line$|stdout|stderr"
 )
@@ -102,7 +110,7 @@ def test_no_column_is_named_for_conversation_text() -> None:
         (t, c)
         for t, cols in COLUMNS.items()
         for c, _ in cols
-        if TEXT_NAMES.search(c) and (t, c) not in UNTRUSTED
+        if TEXT_NAMES.search(c) and (t, c) not in UNTRUSTED | NAMED_FOR_TEXT_BUT_A_HASH
     ]
     assert offenders == []
 
@@ -174,6 +182,14 @@ BASE_ROWS: dict[str, dict[str, object]] = {
         "teardown_state": "pending",
         "created_at": 0,
     },
+    "retro_attempts": {
+        "retro_id": "ra-aaaaaaaa",
+        "attempt": 1,
+        "state": "failed",
+        "reason": "session_failed",
+        "archived_at": 0,
+    },
+    "retro_resume_starts": {"day": "2026-01-01", "retro_id": "ra-aaaaaaaa", "attempt": 2},
     "retro_publications": {
         "id": "pb-aaaaaaaa",
         "retro_id": "ra-aaaaaaaa",
@@ -638,6 +654,181 @@ def test_an_old_store_migrates_to_an_empty_publications_table(tmp_path: Path) ->
     try:
         assert store.conn.execute("SELECT COUNT(*) FROM retro_publications").fetchone() == (0,)
         assert 4200 in [r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")]
+    finally:
+        store.close()
+
+
+# --- migration 4400 (retro resume, #44) ------------------------------------------------------
+
+
+def test_the_attempt_of_a_retro_is_one_to_twenty_and_defaults_to_one(
+    conn: sqlite3.Connection,
+) -> None:
+    sql = "INSERT INTO retros (id, key, state, created_at, attempt) VALUES (?, ?, 'done', 0, ?)"
+    conn.execute(
+        "INSERT INTO retros (id, key, state, created_at) VALUES ('ra-zzzzzzzz', ?, 'done', 0)",
+        ("k" * 64,),
+    )
+    assert conn.execute("SELECT attempt, context_sha256 FROM retros").fetchall() == [(1, None)]
+    for retro_id, good in (("ra-aaaaaaaa", 1), ("ra-bbbbbbbb", 20)):
+        conn.execute(sql, (retro_id, "k" * 64, good))
+    # every bad value gets its own fresh id so only the CHECK (or NOT NULL) can refuse it
+    for n, bad in enumerate((0, 21, -1, None)):
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK|NOT NULL"):
+            conn.execute(sql, (f"ra-cccccc0{n}", "k" * 64, bad))
+
+
+def test_the_context_hash_of_a_retro_is_null_or_sixty_four_characters(
+    conn: sqlite3.Connection,
+) -> None:
+    sql = (
+        "INSERT INTO retros (id, key, state, created_at, context_sha256) "
+        "VALUES (?, ?, 'done', 0, ?)"
+    )
+    conn.execute(sql, ("ra-aaaaaaaa", "k" * 64, None))
+    conn.execute(sql, ("ra-bbbbbbbb", "k" * 64, "c" * 64))
+    for bad in ("", "c" * 63, "c" * 65):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(sql, ("ra-cccccccc", "k" * 64, bad))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"retro_id": "ra-short"},
+        {"retro_id": None},
+        {"attempt": 0},
+        {"attempt": 20},
+        {"attempt": None},
+        {"state": "done"},
+        {"state": "canceled"},
+        {"state": None},
+        {"reason": "r" * 129},
+        {"reason": None},
+        {"csession_id": "c" * 129},
+        {"agent_id": "ag-short"},
+        {"agent_id": "ag-aaaaaaaaa"},
+        {"outcome": "o" * 129},
+        {"archived_at": None},
+    ],
+)
+def test_a_retro_attempts_row_refuses_what_its_checks_name(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_attempts", {**BASE_ROWS["retro_attempts"], **change})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"attempt": 1},
+        {"attempt": 19},
+        {"state": "escalated", "reason": "hook_escalated"},
+        {"csession_id": "c" * 128, "outcome": "o" * 128, "agent_id": "ag-aaaaaaaa"},
+        {"cost_usd": 0.5, "turns": 3, "sandbox": 1, "started_at": 1, "finished_at": 2},
+    ],
+)
+def test_a_retro_attempts_row_takes_its_bounds(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    _insert(conn, "retro_attempts", {**BASE_ROWS["retro_attempts"], **change})
+
+
+def test_a_retro_attempts_row_is_one_per_retro_and_attempt(conn: sqlite3.Connection) -> None:
+    _insert(conn, "retro_attempts", BASE_ROWS["retro_attempts"])
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_attempts", BASE_ROWS["retro_attempts"])
+    _insert(conn, "retro_attempts", {**BASE_ROWS["retro_attempts"], "attempt": 2})
+    _insert(conn, "retro_attempts", {**BASE_ROWS["retro_attempts"], "retro_id": "ra-bbbbbbbb"})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"day": "2026-01-1"},
+        {"day": "2026-01-011"},
+        {"day": None},
+        {"retro_id": "ra-short"},
+        {"retro_id": None},
+        {"attempt": 1},
+        {"attempt": 21},
+        {"attempt": None},
+    ],
+)
+def test_a_retro_resume_starts_row_refuses_what_its_checks_name(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_resume_starts", {**BASE_ROWS["retro_resume_starts"], **change})
+
+
+def test_a_resume_start_is_one_per_retro_attempt_and_may_share_a_day(
+    conn: sqlite3.Connection,
+) -> None:
+    row = BASE_ROWS["retro_resume_starts"]
+    _insert(conn, "retro_resume_starts", row)
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_resume_starts", {**row, "day": "2026-01-02"})
+    _insert(conn, "retro_resume_starts", {**row, "attempt": 3})  # the same day, the next attempt
+    _insert(conn, "retro_starts", {"day": "2026-01-01", "retro_id": "ra-aaaaaaaa"})  # its own table
+
+
+def test_the_resume_indexes_exist(conn: sqlite3.Connection) -> None:
+    found = {
+        (r[1], tuple(i[2] for i in conn.execute(f"PRAGMA index_info({r[1]})")))
+        for table in ("retro_attempts", "retro_resume_starts")
+        for r in conn.execute(f"PRAGMA index_list({table})")
+    }
+    assert ("retro_attempts_csession", ("csession_id",)) in found
+    assert ("retro_resume_starts_day", ("day",)) in found
+
+
+def test_an_old_store_migrates_with_attempt_one_and_a_null_context_hash(tmp_path: Path) -> None:
+    old = [m for m in MIGRATIONS if m.number < 4400]
+    directory = state_path(tmp_path)
+    store = open_store(ClockedGateway(), directory, migrations=old)
+    store.conn.execute(
+        "INSERT INTO retros (id, key, state, created_at) VALUES ('ra-aaaaaaaa', ?, 'done', 0)",
+        ("k" * 64,),
+    )
+    store.close()
+    store = open_store(ClockedGateway(), directory)
+    try:
+        assert store.conn.execute("SELECT attempt, context_sha256 FROM retros").fetchall() == [
+            (1, None)
+        ]
+        for table in ("retro_attempts", "retro_resume_starts"):
+            assert store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+        assert 4400 in [r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        pair
+        for other in (4000, 4200, 4300, 4500)
+        if other in {m.number for m in MIGRATIONS}
+        for pair in ((other, 4400), (4400, other))
+    ],
+)
+def test_migrations_4000_and_4400_apply_in_either_ledger_order(
+    tmp_path: Path, order: tuple[int, int]
+) -> None:
+    by_number = {m.number: m for m in MIGRATIONS}
+    base = [m for m in MIGRATIONS if m.number < 4000]
+    directory = state_path(tmp_path)
+    # a store that took the first of the pair alone: the second one is then applied by the ledger
+    first = open_store(ClockedGateway(), directory, migrations=[*base, by_number[order[0]]])
+    first.close()
+    store = open_store(ClockedGateway(), directory)
+    try:
+        applied = {r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")}
+        assert set(order) <= applied
+        names = {c for c, _ in column_names(store.conn)["retros"]}
+        assert {"mode", "agent_id", "attempt", "context_sha256"} <= names
     finally:
         store.close()
 

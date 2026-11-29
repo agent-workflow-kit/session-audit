@@ -21,7 +21,12 @@ from session_audit import redact, retroartifact
 from session_audit.digest import DigestResult, KeptItem, Metrics, SessionSection, Skipped
 from session_audit.fencing import FINDING_CATEGORIES, LIMITS, TARGET_CLASSES
 from session_audit.gateway import SystemGateway
-from session_audit.retroartifact import ArtifactContext, validate_and_store_artifact
+from session_audit.retroartifact import (
+    ArtifactContext,
+    digest_metrics,
+    digest_skipped,
+    validate_and_store_artifact,
+)
 from session_audit.retrooutcome import Collected, Mapped
 
 from .schemas import validate
@@ -132,7 +137,8 @@ class Harness:
             TOKEN,
             DIGEST,
             MANIFEST,
-            digest_result(),
+            digest_metrics(digest_result()),
+            digest_skipped(digest_result()),
             lambda: self.marker,
             lambda: redact.Redactor(self.masks),
         )

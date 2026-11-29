@@ -418,10 +418,65 @@ def _state(row: Mapping[str, Any] | sqlite3.Row) -> tuple[str, str | None]:
     return state, reason
 
 
+MAX_ATTEMPT = 20  # the CHECK of ``retros.attempt``; the archive holds at most 19 rows
+
+
+def _attempt_number(value: object, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= high:
+        raise _Bad
+    return value
+
+
+def _archived_attempts(
+    conn: sqlite3.Connection, retro_id: str, row_attempt: int
+) -> list[dict[str, Any]]:
+    """The ``attempts`` of the Retro object: the archived earlier attempts of a resumed retro,
+    oldest first (``retro_attempts``), each row checked like the columns of the retro row (a row
+    that does not fit makes the retro not fit). A retro with one attempt has none; the archive of
+    the row at ``row_attempt`` is exactly the attempts 1 to ``row_attempt - 1`` in order; a gap, a
+    repeat or an attempt at or above the row's makes the retro not fit."""
+    found: list[dict[str, Any]] = []
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'retro_attempts'"
+    ).fetchone():
+        return found  # a read never applies a migration: before 4400 every retro has one attempt
+    for row in conn.execute(
+        "SELECT attempt, state, reason, csession_id, outcome, cost_usd, turns, sandbox, "
+        "finished_at FROM retro_attempts WHERE retro_id = ? ORDER BY attempt LIMIT ?",
+        (retro_id, MAX_ATTEMPT),
+    ).fetchall():
+        attempt, state, reason, csession, outcome, cost, turns, sandbox, finished = tuple(row)
+        if state not in ("failed", "escalated") or reason not in _REASONS[state]:
+            raise _Bad
+        if cost is not None and (
+            isinstance(cost, bool) or not isinstance(cost, (int, float)) or not 0 <= cost < 1e12
+        ):
+            raise _Bad
+        if sandbox is not None and sandbox not in (0, 1):
+            raise _Bad
+        found.append(
+            {
+                "attempt": _attempt_number(attempt, MAX_ATTEMPT - 1),
+                "state": state,
+                "reason": reason,
+                "csession_id": _optional(_CSESSION, csession),
+                "outcome": _optional(_TOKEN, outcome),
+                "cost_usd": None if cost is None else float(cost),
+                "num_turns": None if turns is None else _count(turns),
+                "sandbox_active": None if sandbox is None else bool(sandbox),
+                "finished_at": _maybe_stamp(finished),
+            }
+        )
+    if [a["attempt"] for a in found] != list(range(1, row_attempt)):
+        raise _Bad
+    return found
+
+
 def _check_row(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
     """The checks of the columns of one ``retros`` row, shared by ``load_retro`` and ``list_row``
-    so that a row is listed exactly when it can be shown (the artifact envelope and the cleanup
-    state of the retro are checked by the caller). Returns the fields both print."""
+    so that both read the same row fields (the artifact envelope, the archive and the cleanup state
+    of the retro are checked only by ``load_retro`` and the export, so ``list`` reads the row only
+    and a row it lists can still fail to show). Returns the fields both print."""
     state, reason = _state(row)
     _text(row["scope"], 0, SCOPE_TEXT_MAX)  # descriptive only: its content is never used
     resolved = _object(_json(row["resolved_scope"]))
@@ -450,6 +505,7 @@ def _check_row(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
     if mode not in _MODES:
         raise _Bad
     agent = _optional(_AGENT, row["agent_id"]) if "agent_id" in row.keys() else None  # noqa: SIM118
+    attempt = _attempt_number(row["attempt"], MAX_ATTEMPT) if "attempt" in row.keys() else 1  # noqa: SIM118
     stamps = [_stamp(row["created_at"])]
     started, finished = _maybe_stamp(row["started_at"]), _maybe_stamp(row["finished_at"])
     model = row["model"]
@@ -479,6 +535,7 @@ def _check_row(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
         "csession_id": csession,
         "mode": mode,
         "agent_id": agent,
+        "attempt": attempt,
         "cost_usd": None if cost is None else float(cost),
         "num_turns": None if turns is None else _count(turns),
         "outcome": _optional(_TOKEN, row["outcome"]),
@@ -547,6 +604,8 @@ def _build(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "csession_id": f["csession_id"],
         "mode": f["mode"],
         "agent_id": f["agent_id"],
+        "attempt": f["attempt"],
+        "attempts": _archived_attempts(conn, row["id"], f["attempt"]),
         "cost_usd": f["cost_usd"],
         "num_turns": f["num_turns"],
         "outcome": f["outcome"],
@@ -591,6 +650,7 @@ def list_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
             "candidates": f["counts"]["candidates"],
             "key": f["key"],
             "mode": f["mode"],
+            "attempt": f["attempt"],
             "superseded": bool(row["superseded"]),
         }
     except (_Bad, ValueError):

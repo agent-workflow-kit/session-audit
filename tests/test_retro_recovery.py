@@ -93,7 +93,7 @@ def test_a_non_final_retro_without_a_session_ends_failed_runner_lost(
     assert row["finished_at"] is not None and row["lease_pid"] is None
     assert keys(cs) == []  # no recorded id: claude-session is never asked anything
     assert not files["prompt"].parent.exists() and not files["outcome"].exists()
-    assert not files["digest"].parent.exists()  # never launched: no use for the digest
+    assert files["digest"].exists()  # the retro ends failed, so it can be resumed (#44)
     [entry] = log_states(corpus.home)
     validate(entry, "session-audit/log.json")
     assert (entry["state"], entry["reason"], entry["actor"]) == (
@@ -110,6 +110,7 @@ def test_a_non_final_retro_without_a_session_ends_failed_runner_lost(
         "retro_id": RETRO,
         "failure_reason": "runner_lost",
         "csession_id": None,
+        "attempt": 1,
     }
 
 

@@ -145,6 +145,7 @@ def pre_retro_payload(
     max_turns: int,
     timeout_seconds: int,
     mode: str = "headless",
+    attempt: int = 1,
 ) -> HookPayload:
     return _base(
         gateway,
@@ -162,6 +163,7 @@ def pre_retro_payload(
             "max_turns": max_turns,
             "timeout_seconds": timeout_seconds,
             "mode": mode,
+            "attempt": attempt,
         },
     )
 
@@ -176,6 +178,7 @@ def post_retro_payload(
     candidates: int,
     cost_usd: float | None,
     mode: str = "headless",
+    attempt: int = 1,
 ) -> HookPayload:
     return _base(
         gateway,
@@ -190,12 +193,18 @@ def post_retro_payload(
             "candidates": candidates,
             "cost_usd": cost_usd,
             "mode": mode,
+            "attempt": attempt,
         },
     )
 
 
 def retro_failed_payload(
-    gateway: Gateway, *, retro_id: str, failure_reason: str, csession_id: str | None
+    gateway: Gateway,
+    *,
+    retro_id: str,
+    failure_reason: str,
+    csession_id: str | None,
+    attempt: int = 1,
 ) -> HookPayload:
     return _base(
         gateway,
@@ -208,6 +217,7 @@ def retro_failed_payload(
                 "retro_id": retro_id,
                 "failure_reason": failure_reason,
                 "csession_id": csession_id,
+                "attempt": attempt,
             },
         },
     )

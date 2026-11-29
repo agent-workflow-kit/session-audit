@@ -61,6 +61,8 @@ PRUNE_TABLES = (
     "digests",
     "log_entries",
     "retro_starts",
+    "retro_resume_starts",
+    "retro_attempts",
     "retro_sessions",
     "retro_agents",
     "pruned_sessions",
@@ -518,11 +520,24 @@ def retros(
                 tables["retros"] += 1
                 skip.add(retro_id)
                 page.append(retro_id)
-            if transaction is not None and page:
+            if page:
                 slots = ",".join("?" * len(page))
-                with transaction() as conn:
-                    conn.execute(f"DELETE FROM retro_artifacts WHERE retro_id IN ({slots})", page)
-                    conn.execute(f"DELETE FROM retros WHERE id IN ({slots})", page)
+                if transaction is None:
+                    # a read-only plan never applies migration 4400: the table may not exist yet
+                    if _has_table(store_conn, "retro_attempts"):
+                        tables["retro_attempts"] += store_conn.execute(
+                            f"SELECT COUNT(*) FROM retro_attempts WHERE retro_id IN ({slots})",
+                            page,
+                        ).fetchone()[0]
+                else:
+                    with transaction() as conn:
+                        conn.execute(
+                            f"DELETE FROM retro_artifacts WHERE retro_id IN ({slots})", page
+                        )
+                        tables["retro_attempts"] += conn.execute(
+                            f"DELETE FROM retro_attempts WHERE retro_id IN ({slots})", page
+                        ).rowcount
+                        conn.execute(f"DELETE FROM retros WHERE id IN ({slots})", page)
         if handle is None:
             return
         _expired_digests(store_conn, gateway, handle, digest_cutoff, apply, skip, report)
@@ -587,15 +602,33 @@ def retro_starts(
     conn: sqlite3.Connection, now: datetime, settings: Settings, report: Report, *, apply: bool
 ) -> None:
     """Rows of a local day before ``today - 2 days`` (the two days before today are kept)."""
+    _starts_before_cutoff(conn, "retro_starts", now, settings, report, apply)
+
+
+def retro_resume_starts(
+    conn: sqlite3.Connection, now: datetime, settings: Settings, report: Report, *, apply: bool
+) -> None:
+    """``retro_starts``' twin for the starts of a resumed attempt (#44): the same two-day rule."""
+    _starts_before_cutoff(conn, "retro_resume_starts", now, settings, report, apply)
+
+
+def _starts_before_cutoff(
+    conn: sqlite3.Connection,
+    table: str,
+    now: datetime,
+    settings: Settings,
+    report: Report,
+    apply: bool,
+) -> None:
     today: date = now.astimezone(settings.zone).date()
     cutoff = (today - timedelta(days=RETRO_START_KEEP_DAYS)).isoformat()
     if apply:
-        count = conn.execute("DELETE FROM retro_starts WHERE day < ?", (cutoff,)).rowcount
+        count = conn.execute(f"DELETE FROM {table} WHERE day < ?", (cutoff,)).rowcount
+    elif _has_table(conn, table):  # a read-only plan never applies migration 4400
+        count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE day < ?", (cutoff,)).fetchone()[0]
     else:
-        count = conn.execute(
-            "SELECT COUNT(*) FROM retro_starts WHERE day < ?", (cutoff,)
-        ).fetchone()[0]
-    report.tables["retro_starts"] += count
+        count = 0
+    report.tables[table] += count
 
 
 class TranscriptRoots:
