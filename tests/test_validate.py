@@ -57,6 +57,7 @@ ALL_CHECKS = [
     "permission_profile",
     "plugin",
     "claude_session",
+    "publish",
 ]
 
 
@@ -130,6 +131,7 @@ def test_an_invalid_config_is_exit_2_with_the_document(
         "price_table": "config_invalid",
         "permission_profile": "config_invalid",
         "plugin": "config_invalid",
+        "publish": "config_invalid",
     }
     assert run.doc["ok"] is False
     assert_golden(run.doc, "validate-config_invalid")

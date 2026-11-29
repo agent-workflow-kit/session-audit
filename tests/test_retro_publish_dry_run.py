@@ -54,7 +54,10 @@ FINDINGS = [
         "severity": "medium",
         "title": "Tests rerun after each edit",
         "detail": "The suite ran 9 times in s1.\nSee https://example.org/run (link).",
-        "evidence": [{"kind": "item", "ref": "s1.i004"}, {"kind": "metric", "ref": "s1.tool_calls"}],
+        "evidence": [
+            {"kind": "item", "ref": "s1.i004"},
+            {"kind": "metric", "ref": "s1.tool_calls"},
+        ],
     }
 ]
 CANDIDATES = [
@@ -210,7 +213,9 @@ def test_a_dry_run_prints_the_exact_payload_and_its_hash(
     assert sha(payload) == out["payload_sha256"] and len(payload.encode()) == out["payload_bytes"]
     inner = json.loads(payload)
     assert inner["retro_id"] == RETRO and inner["include"] == ["summary", "findings"]
-    assert inner["candidates"] is None and inner["summary"] == "Two sessions lost time; ask [at]ops."
+    assert (
+        inner["candidates"] is None and inner["summary"] == "Two sessions lost time; ask [at]ops."
+    )
     assert out["pipeline"]["mentions"] == 1 and out["pipeline"]["links"] == 1
     publication = out["publication"]
     assert publication["id"] is None and publication["state"] is None
@@ -505,7 +510,9 @@ def test_expect_payload_that_matches_passes_and_one_that_differs_is_payload_chan
 ) -> None:
     prepare(home)
     good = doc(run(capsys, gw, RETRO, "--dry-run"))["payload_sha256"]
-    assert doc(run(capsys, gw, RETRO, "--dry-run", "--expect-payload", good))["payload_sha256"] == good
+    assert (
+        doc(run(capsys, gw, RETRO, "--dry-run", "--expect-payload", good))["payload_sha256"] == good
+    )
     details = refused(
         run(capsys, gw, RETRO, "--dry-run", "--expect-payload", "0" * 64), "payload_changed"
     )
@@ -523,7 +530,10 @@ def test_the_payload_changes_when_a_mask_is_added_after_the_retro_was_stored(
     conn.close()
     first = doc(run(capsys, gw, RETRO, "--dry-run"))
     assert value in first["payload"]
-    write_config(home, config().replace("publish:", "redaction:\n  mask_env: [PUBLISH_TEST_SECRET]\npublish:"))
+    write_config(
+        home,
+        config().replace("publish:", "redaction:\n  mask_env: [PUBLISH_TEST_SECRET]\npublish:"),
+    )
     monkeypatch.setenv("PUBLISH_TEST_SECRET", value)
     second = doc(run(capsys, gw, RETRO, "--dry-run"))
     assert value not in second["payload"] and second["pipeline"]["redacted"] == 1
@@ -705,17 +715,32 @@ def test_the_daily_limit_counts_started_sends_over_all_targets(
     prepare(home, config() + "  per_day: 3\n")
     day = gw.now().strftime("%Y-%m-%d")
     add_publication(home, id="pb-aaaaaaa2", retro_id=OTHER, target="elsewhere", day=day)
-    add_publication(home, id="pb-aaaaaaa3", retro_id=OTHER, state="failed", reason="not_sent",
-                    day=day, send_started_at=1)
+    add_publication(
+        home,
+        id="pb-aaaaaaa3",
+        retro_id=OTHER,
+        state="failed",
+        reason="not_sent",
+        day=day,
+        send_started_at=1,
+    )
     out = doc(run(capsys, gw, RETRO, "--dry-run"))
     assert out["publish_remaining"] == 1 and out["would_refuse"] is None
     # a row canceled before the send began, and one of another day, do not count
-    add_publication(home, id="pb-aaaaaaa4", retro_id=OTHER, state="canceled",
-                    reason="hook_vetoed", day=day, send_started_at=None)
+    add_publication(
+        home,
+        id="pb-aaaaaaa4",
+        retro_id=OTHER,
+        state="canceled",
+        reason="hook_vetoed",
+        day=day,
+        send_started_at=None,
+    )
     add_publication(home, id="pb-aaaaaaa5", retro_id=OTHER, day="2020-01-01")
     assert doc(run(capsys, gw, RETRO, "--dry-run"))["publish_remaining"] == 1
-    add_publication(home, id="pb-aaaaaaa6", retro_id=OTHER, state="unknown",
-                    reason="command_failed", day=day)
+    add_publication(
+        home, id="pb-aaaaaaa6", retro_id=OTHER, state="unknown", reason="command_failed", day=day
+    )
     limited = doc(run(capsys, gw, RETRO, "--dry-run"))
     assert limited["would_refuse"] == "publish_limit" and limited["publish_remaining"] == 0
     refused(run(capsys, gw, RETRO, tty=True), "publish_limit")
@@ -763,10 +788,16 @@ def test_the_human_dry_run_prints_the_body_exactly(
     inner = json.loads(out["payload"])
     assert body_between(result.out) == inner["body"]
     assert "<U+200B>" in inner["body"] and "<U+0009>" in inner["body"]
-    for line in ("retro: " + RETRO, f"target: {TARGET} (command)", "program: /usr/bin/true",
-                 f"payload: {out['payload_bytes']} bytes, sha256 {out['payload_sha256']}",
-                 "include: summary, findings (1)", "publications left today: 10",
-                 "confirmed: prompt", "dry run: nothing was stored, sent or run"):
+    for line in (
+        "retro: " + RETRO,
+        f"target: {TARGET} (command)",
+        "program: /usr/bin/true",
+        f"payload: {out['payload_bytes']} bytes, sha256 {out['payload_sha256']}",
+        "include: summary, findings (1)",
+        "publications left today: 10",
+        "confirmed: prompt",
+        "dry run: nothing was stored, sent or run",
+    ):
         assert line in result.out.splitlines(), line
     assert result.err == ""
 
@@ -848,6 +879,4 @@ def test_a_real_run_checks_expect_payload_before_the_seam(
     capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
 ) -> None:
     prepare(home, config() + "  allow_yes: true\n")
-    refused(
-        run(capsys, gw, RETRO, "--yes", "--expect-payload", "0" * 64), "payload_changed"
-    )
+    refused(run(capsys, gw, RETRO, "--yes", "--expect-payload", "0" * 64), "payload_changed")

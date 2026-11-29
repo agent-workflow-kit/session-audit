@@ -150,3 +150,29 @@ def test_an_attribute_error_of_the_gateway_is_not_swallowed(
     monkeypatch.setattr(gw, "write_stderr", boom)
     with pytest.raises(AttributeError):
         Context(gateway=gw, out=Output()).stderr_raw("x")
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["<U+U+0041>", "<U+41>", "<U+0041", "<U+zzzz>", "x<U+", "<U+003c>", "<U+200B", "a<U+ b"],
+    ids=["double", "short", "open", "nonhex", "bare", "lower", "unclosed", "space"],
+)
+def test_a_forged_or_partial_marker_is_refused_by_both_raw_writers(line: str) -> None:
+    gw = FakeGateway()
+    stdout = io.StringIO()
+    ctx = Context(gateway=gw, out=Output(lambda: stdout))
+    with pytest.raises(ValueError):
+        ctx.stderr_raw(line)
+    with pytest.raises(ValueError):
+        ctx.say_raw(line)
+    assert gw.stderr_raw == [] and stdout.getvalue() == ""
+
+
+def test_a_whole_marker_and_a_tool_marker_are_written_as_they_are() -> None:
+    gw = FakeGateway()
+    stdout = io.StringIO()
+    ctx = Context(gateway=gw, out=Output(lambda: stdout))
+    ctx.stderr_raw("a <U+200B> b <run split>")
+    ctx.say_raw("a <U+E0041> b")
+    assert gw.stderr_raw == ["a <U+200B> b <run split>\n"]
+    assert stdout.getvalue() == "a <U+E0041> b\n"

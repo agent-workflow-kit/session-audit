@@ -29,8 +29,18 @@ from .publishdefs import (
 )
 from .store import unwritable
 
-__all__ = ["Decision", "Pair", "Publication", "decide", "pair_state", "publication_document"]
+__all__ = [
+    "DECISIONS",
+    "Decision",
+    "Pair",
+    "Publication",
+    "decide",
+    "pair_state",
+    "publication_document",
+]
 
+# The kinds a ``Decision`` can have besides "nothing in the way" (None).
+DECISIONS = ("already", "already_running", "previous_unknown", "publish_limit")
 _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _RETRO_ID = re.compile(r"ra-[a-z2-7]{8}", re.ASCII)
 _TARGET = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}", re.ASCII)
