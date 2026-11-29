@@ -9,10 +9,12 @@ on the built-in defaults.
 Nothing the checks read is printed: a check has a name, a flag and a closed reason, a warning is
 one closed token.
 
-Exec-bearing config (``harness.claude_session_cmd``, ``hooks``, ``retro.plugin_dirs``,
-``retro.permission_profile``) is applied by the loader even when the config is unsafe
-(``ctx.config_issues`` not empty). ``validate`` honors it only while the config is safe: under an
-unsafe config the ``claude_session`` check runs the default command and ``--probe`` runs nothing.
+Exec-bearing config (``harness.claude_session_cmd``, ``harness.agent_spawn_cmd``,
+``harness.review_run_cmd``, ``hooks``, ``retro.plugin_dirs``, ``retro.permission_profile``) is
+applied by the loader even when the config is unsafe (``ctx.config_issues`` not empty).
+``validate`` honors it only while the config is safe: under an unsafe config the ``claude_session``
+check runs the default command and ``--probe`` runs nothing. It never runs a record source
+(``harness.records``, 1.x Record enrichment): the probe of those arrives with the collection.
 Hooks are never run (a parsed config already holds only well-formed entries).
 """
 

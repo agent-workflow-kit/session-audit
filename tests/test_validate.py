@@ -1144,6 +1144,45 @@ def test_an_unsafe_config_never_runs_its_claude_session_command_even_without_pro
     assert gw.runs == [["claude-session", "--version"]]
 
 
+RECORD_CONFIG = (
+    "harness: {records: [agent-spawn, review-run], review_run_cmd: my-rr, agent_spawn_cmd: my-as}\n"
+)
+
+
+@pytest.mark.parametrize("flags", [(), ("--probe",)])
+def test_listed_record_sources_are_never_run_by_validate_in_this_release(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path, flags: tuple[str, ...]
+) -> None:
+    write_config(home, RECORD_CONFIG)
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, *flags)
+    assert run.code == 0
+    programs = {call[0] for call in gw.runs}
+    assert programs <= {"claude-session"}  # not my-rr, not my-as, not review-run
+    assert not [c for c in run.doc["checks"] if "record" in c["name"]]
+    assert "records_unusable" not in run.doc["warnings"]
+
+
+def test_an_unsafe_config_with_record_sources_runs_none_of_them(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, RECORD_CONFIG, mode=0o666)
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, "--probe")
+    assert run.code == 12
+    assert {call[0] for call in gw.runs} == {"claude-session"}
+
+
+def test_an_invalid_records_value_is_config_invalid(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, "harness: {records: [somebody-else]}\n")
+    run = validate(capsys, gw)
+    assert run.code == 2
+    assert reasons(run.doc)["config"] == "config_invalid"
+    assert {call[0] for call in gw.runs} <= {"claude-session"}
+
+
 def test_a_safe_config_runs_its_own_claude_session_command(
     capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
 ) -> None:
