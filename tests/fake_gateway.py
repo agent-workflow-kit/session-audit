@@ -128,9 +128,12 @@ class FakeGateway:
         self._next_ino = 100
         self.calls: list[dict[str, object]] = []
         self.prompts: list[str] = []
+        self.stderr_raw: list[str] = []  # what write_stderr was given, in order
         self.answers: list[str] = []
         self.crontab = ""
         self.pid_value = 4242
+        # errnos the next ``FakeDir.link`` calls raise, in order (a file system that refuses links).
+        self.link_errors: list[int] = []
         self.process_starts: dict[int, str] = {4242: "boot-4242"}  # pid -> start token (running)
         self._rules: list[tuple[tuple[str, ...], list[CallResult]]] = []
 
@@ -151,8 +154,19 @@ class FakeGateway:
         kill_grace: float | None = None,
         on_start: Callable[[int], None] | None = None,
         cancel: threading.Event | None = None,
+        reap_group: bool = False,
     ) -> CallResult:
-        self.calls.append({"argv": list(argv), "stdin": stdin, "timeout": timeout, "cwd": cwd})
+        self.calls.append(
+            {
+                "argv": list(argv),
+                "stdin": stdin,
+                "timeout": timeout,
+                "cwd": cwd,
+                "env": None if env is None else dict(env),
+                "cancel": cancel,
+                "reap_group": reap_group,
+            }
+        )
         for prefix, results in self._rules:
             if tuple(argv[: len(prefix)]) == prefix:
                 return results.pop(0) if len(results) > 1 else results[0]
@@ -212,6 +226,9 @@ class FakeGateway:
     def ask(self, prompt: str, *, limit: int = 64) -> str:
         self.prompts.append(prompt)
         return self.answers.pop(0) if self.answers else ""
+
+    def write_stderr(self, text: str) -> None:
+        self.stderr_raw.append(text)
 
     def token_hex(self, nbytes: int) -> str:
         if self.nonces:
@@ -338,6 +355,10 @@ class FakeGateway:
     def set_blocking(self, handle: BinaryIO) -> None:
         handle.fake_blocking = True  # type: ignore[attr-defined]
 
+    def fsync_file(self, handle: BinaryIO) -> None:
+        handle.fake_synced = True  # type: ignore[attr-defined]
+        handle.flush()
+
     def lstat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result:
         return self._result(self._entry(path))
 
@@ -419,6 +440,22 @@ class _FakeFile(io.BytesIO):
     fake_blocking = False
 
 
+class _FakeWriter(io.BytesIO):
+    """What ``FakeDir.create_exclusive`` returns: the entry's bytes are updated by every write,
+    so a test sees a partial write (and a crash that leaves it) as the real file would show it."""
+
+    fake_synced = False
+
+    def __init__(self, entry: FakeEntry) -> None:
+        super().__init__()
+        self._entry = entry
+
+    def write(self, data: object) -> int:  # type: ignore[override]
+        written = super().write(data)  # type: ignore[arg-type]
+        self._entry.data = self.getvalue()
+        return written
+
+
 class FakeDir:
     """A directory descriptor of the in-memory tree (see ``DirHandle``): names are looked up
     below ``path`` and a symlink is never followed."""
@@ -427,18 +464,34 @@ class FakeDir:
         self._gateway = gateway
         self._path = path
         self.closed = False
+        self.created: list[str] = []  # the paths create_exclusive made
+        self.synced = 0  # the number of directory fsyncs
 
     @property
     def path(self) -> bytes:
         return os.fsencode(self._path)
 
     def _child(self, name: bytes) -> str:
+        """The path of ``name`` below this directory, as the real one would judge the name: after
+        ``close`` every operation is EBADF, a NUL is ``ValueError``, a name over 255 bytes is
+        ENAMETOOLONG."""
+        if self.closed:
+            raise OSError(errno.EBADF, "bad file descriptor")
         text = os.fsdecode(name)
         if not text or "/" in text or text in (".", ".."):
             raise ValueError("a name is one path component")
+        if "\0" in text:
+            raise ValueError("embedded null byte")
+        if len(name) > 255:
+            raise OSError(errno.ENAMETOOLONG, "file name too long", text)
         return posixpath.join(self._path, text)
 
+    def _live(self) -> None:
+        if self.closed:
+            raise OSError(errno.EBADF, "bad file descriptor")
+
     def entries(self, limit: int) -> tuple[list[bytes], bool]:
+        self._live()
         names = [os.fsencode(n) for n in self._gateway.list_dir(self._path)]
         return names[:limit], len(names) > limit
 
@@ -473,13 +526,16 @@ class FakeDir:
         return handle  # type: ignore[return-value]
 
     def stat(self) -> os.stat_result:
+        self._live()
         return self._gateway.lstat(self._path)
 
     def unlink(self, name: bytes) -> None:
         path = self._child(name)
         if self._gateway._entry(path).kind == "dir":
             raise IsADirectoryError(errno.EISDIR, "is a directory", path)
-        del self._gateway.files[path]
+        entry = self._gateway.files.pop(path)
+        if entry.nlink > 1:  # another name of the same file remains
+            entry.nlink -= 1
 
     def rmdir(self, name: bytes) -> None:
         path = self._child(name)
@@ -488,6 +544,38 @@ class FakeDir:
         if any(posixpath.dirname(p) == path for p in self._gateway.files):
             raise OSError(errno.ENOTEMPTY, "directory not empty", path)
         del self._gateway.files[path]
+
+    def create_exclusive(self, name: bytes, mode: int) -> BinaryIO:
+        """An existing name (a symlink included) is ``FileExistsError``; the mode is applied as
+        given, whatever any umask."""
+        path = self._child(name)
+        if path in self._gateway.files:
+            raise FileExistsError(errno.EEXIST, "file exists", path)
+        self._gateway._new("file", path, None, mode)
+        entry = self._gateway.files[path]
+        self.created.append(path)
+        return _FakeWriter(entry)  # type: ignore[return-value]
+
+    def link(self, src: bytes, dst: bytes) -> None:
+        """A second name for the same bytes (the entry is shared, as a hard link is: two names,
+        one object, ``nlink`` raised); a directory source is EPERM; never replaces. A link error
+        scripted in ``gateway.link_errors`` (an errno)
+        is raised instead, for the refusals of a file system."""
+        source, target = self._child(src), self._child(dst)
+        scripted = self._gateway.link_errors
+        if scripted:
+            raise OSError(scripted.pop(0), "scripted link error", target)
+        entry = self._gateway._entry(source)
+        if entry.kind == "dir":
+            raise OSError(errno.EPERM, "operation not permitted", source)
+        if target in self._gateway.files:
+            raise FileExistsError(errno.EEXIST, "file exists", target)
+        entry.nlink += 1
+        self._gateway.files[target] = entry  # one object: both names see one file
+
+    def fsync(self) -> None:
+        self._live()
+        self.synced += 1
 
     def close(self) -> None:
         self.closed = True

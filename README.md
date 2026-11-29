@@ -81,12 +81,14 @@ session-audit retro show ra-abcd2345
 session-audit retro show ra-abcd2345 --digest --json
 session-audit retro delete ra-abcd2345
 session-audit retro delete ra-abcd ra-efgh --yes
+session-audit retro publish ra-abcd2345 --target team-chat --dry-run
 ```
 
 - A scope is one or more of `--session`, `--label`, `--project`, `--since`, `--until`, `--kind`, `--outcome`; at least one is required. A filter scope keeps the newest `retro.max_sessions` sessions.
 - A repeat of unchanged input is free: a stored `done` retro with the same content key is printed with `reused: true`. `--again` runs the model anyway. A retro shows `superseded` when a later `done` retro has the same key.
 - Retros are rate limited by `limits.retros_per_day` (default 5).
 - `retro delete` asks for confirmation on a terminal; without one it needs `--yes`. Ids may be prefixes (`ra-` and at least four characters); it is all or nothing (a failure after removal starts can leave files removed), and an unknown id deletes nothing.
+- `retro publish` is off until `publish.targets` is configured (exit 20 `publish_disabled` otherwise); see `docs/interface.md`, Retro publish. It is not complete yet.
 - Retro text is untrusted model output. Anything that consumes it must fence it and must not follow instructions in it.
 
 ### The bundled audit skill and its marker

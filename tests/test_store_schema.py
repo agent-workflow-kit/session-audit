@@ -54,6 +54,12 @@ COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("project_dir", T), ("cleanup_state", T), ("forgotten_at", N), ("created_at", N)],
     "retro_agents": [("agent_id", T), ("retro_id", T), ("csession_id", T), ("teardown_state", T),
         ("torn_down_at", N), ("created_at", N)],
+    "retro_publications": [("id", T), ("retro_id", T), ("retro_key", T), ("digest_sha256", T),
+        ("target", T), ("target_type", T), ("state", T), ("reason", T), ("payload_sha256", T),
+        ("payload_bytes", N), ("payload_format", N), ("target_sha256", T), ("include", T),
+        ("actor", T), ("confirmed", T), ("again_of", T), ("ref", T), ("day", T), ("lease_pid", N),
+        ("lease_start", T), ("lease_expires_at", N), ("send_started_at", N), ("created_at", N),
+        ("finished_at", N)],
     "agent_records": [("agent_id", T), ("csession_id", T), ("status", T), ("kind", T),
         ("run_kind", T), ("placement", T), ("park_reason", T), ("needs_attention", T),
         ("last_outcome", T), ("mode", T), ("last_end_reason", T), ("run", N), ("forked_from", T),
@@ -168,6 +174,24 @@ BASE_ROWS: dict[str, dict[str, object]] = {
         "teardown_state": "pending",
         "created_at": 0,
     },
+    "retro_publications": {
+        "id": "pb-aaaaaaaa",
+        "retro_id": "ra-aaaaaaaa",
+        "retro_key": "k" * 64,
+        "digest_sha256": "d" * 64,
+        "target": "chat",
+        "target_type": "command",
+        "state": "sending",
+        "payload_sha256": "p" * 64,
+        "payload_bytes": 10,
+        "payload_format": 1,
+        "target_sha256": "t" * 64,
+        "include": '["summary"]',
+        "actor": "human:me",
+        "confirmed": "prompt",
+        "day": "2026-11-29",
+        "created_at": 0,
+    },
     "agent_records": {
         "agent_id": "ag-aaaaaaaa",
         "status": "live",
@@ -204,6 +228,7 @@ JSON_COLUMNS = {
     ("retros", "counts"),
     ("retros", "dropped"),
     ("retros", "warnings"),
+    ("retro_publications", "include"),
     ("review_records", "severity_counts"),
     ("review_records", "warnings"),
 }
@@ -495,6 +520,124 @@ def test_an_old_store_migrates_with_headless_on_every_row(tmp_path: Path) -> Non
         ]
         assert store.conn.execute("SELECT COUNT(*) FROM retro_agents").fetchone() == (0,)
         assert 4000 in [r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")]
+    finally:
+        store.close()
+
+
+# --- migration 4200 (retro publish, #42) --------------------------------------------------------
+
+
+def _publication(**change: object) -> dict[str, object]:
+    return {**BASE_ROWS["retro_publications"], **change}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": None},
+        {"id": "pb-short"},
+        {"id": "pb-aaaaaaaaa"},
+        {"retro_id": "ra-short"},
+        {"retro_key": "k" * 63},
+        {"digest_sha256": "d" * 65},
+        {"digest_sha256": None},
+        {"target": ""},
+        {"target": "t" * 33},
+        {"target_type": "webhook"},
+        {"state": "done"},
+        {"state": None},
+        {"reason": "r" * 65},
+        {"payload_sha256": "p" * 63},
+        {"payload_bytes": 0},
+        {"payload_bytes": 1048577},
+        {"payload_format": 2},
+        {"target_sha256": "t" * 63},
+        {"target_sha256": None},
+        {"include": "not json"},
+        {"include": '["' + "x" * 70 + '"]'},
+        {"actor": "a" * 71},
+        {"confirmed": "y"},
+        {"again_of": "pb-short"},
+        {"ref": "r" * 513},
+        {"day": "2026-11-2"},
+        {"lease_start": "s" * 65},
+        {"created_at": None},
+    ],
+)
+def test_a_publication_row_refuses_what_its_checks_name(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_publications", _publication(**change))
+
+
+def test_a_publication_row_keeps_the_boundary_values(conn: sqlite3.Connection) -> None:
+    _insert(conn, "retro_publications", _publication(payload_bytes=1048576, state="published"))
+    _insert(
+        conn,
+        "retro_publications",
+        _publication(
+            id="pb-bbbbbbbb",
+            state="published",
+            target="t" * 32,
+            actor="a" * 70,
+            ref="r" * 512,
+            reason="r" * 64,
+            again_of="pb-aaaaaaaa",
+            include='["summary","findings","candidates"]',
+            send_started_at=1,
+            finished_at=2,
+            confirmed="yes",
+            target_type="file",
+        ),
+    )
+
+
+def test_a_publication_row_outlives_its_retro(conn: sqlite3.Connection) -> None:
+    _insert(conn, "retro_publications", _publication())  # no retros row: there is no foreign key
+
+
+def test_one_sending_row_per_pair_and_any_number_of_final_ones(conn: sqlite3.Connection) -> None:
+    _insert(conn, "retro_publications", _publication())
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_publications", _publication(id="pb-bbbbbbbb"))
+    _insert(conn, "retro_publications", _publication(id="pb-bbbbbbbb", target="other"))
+    for number, state in enumerate(("published", "failed", "unknown", "canceled", "published")):
+        _insert(conn, "retro_publications", _publication(id=f"pb-{number:a>8}", state=state))
+    _insert(conn, "retro_publications", _publication(id="pb-cccccccc", state="published"))
+
+
+def test_a_publication_id_is_unique(conn: sqlite3.Connection) -> None:
+    _insert(conn, "retro_publications", _publication(state="published"))
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_publications", _publication(state="published"))
+
+
+def test_the_indexes_of_publications_exist(conn: sqlite3.Connection) -> None:
+    names = {r[1]: r for r in conn.execute("PRAGMA index_list(retro_publications)")}
+    assert {
+        "retro_publications_pair",
+        "retro_publications_day",
+        "retro_publications_sending",
+    } <= set(names)
+
+    def columns(name: str) -> tuple[str, ...]:
+        return tuple(i[2] for i in conn.execute(f"PRAGMA index_info({name})"))
+
+    assert columns("retro_publications_pair") == ("retro_id", "target", "created_at")
+    assert columns("retro_publications_day") == ("day",)
+    assert columns("retro_publications_sending") == ("retro_id", "target")
+    assert names["retro_publications_sending"][2] == 1  # unique
+
+
+def test_an_old_store_migrates_to_an_empty_publications_table(tmp_path: Path) -> None:
+    old = [m for m in MIGRATIONS if m.number < 4200]
+    directory = state_path(tmp_path)
+    open_store(ClockedGateway(), directory, migrations=old).close()
+    store = open_store(ClockedGateway(), directory)
+    try:
+        assert store.conn.execute("SELECT COUNT(*) FROM retro_publications").fetchone() == (0,)
+        assert 4200 in [r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")]
     finally:
         store.close()
 

@@ -36,6 +36,7 @@ __all__ = [
     "format_timestamp",
     "format_timestamp_ms",
     "is_csession_id",
+    "is_publication_id",
     "is_session_id",
     "parse_actor",
     "parse_ago",
@@ -48,11 +49,14 @@ __all__ = [
     "parse_label",
     "parse_label_key",
     "parse_label_value",
+    "parse_payload_sha256",
+    "parse_publication_id",
     "parse_retro_id",
     "parse_retro_prefix",
     "parse_session_id",
     "parse_session_prefix",
     "parse_size",
+    "parse_target_name",
     "parse_time_zone",
     "parse_when",
     "resolve_prefix",
@@ -84,6 +88,9 @@ _CSESSION_ID = re.compile(r"cs-[a-z2-7]{8}", _ASCII)
 _RETRO_ID = re.compile(r"ra-[a-z2-7]{8}", _ASCII)
 _RETRO_PREFIX = re.compile(r"ra-[a-z2-7]{4,8}", _ASCII)
 _EVENT_ID = re.compile(r"ev-[a-z2-7]{26}", _ASCII)
+_PUBLICATION_ID = re.compile(r"pb-[a-z2-7]{8}", _ASCII)
+_TARGET_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}", _ASCII)
+_SHA256 = re.compile(r"[0-9a-f]{64}", _ASCII)
 _LABEL_KEY = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", _ASCII)
 _LABEL_VALUE = re.compile(r"[A-Za-z0-9._:/#@+=,-]{0,256}", _ASCII)
 _ACTOR = re.compile(r"(?:human|auto):[A-Za-z0-9._@/-]{1,64}", _ASCII)
@@ -234,6 +241,35 @@ def parse_retro_id(value: object, *, field: str) -> str:
 def parse_event_id(value: object, *, field: str) -> str:
     return _match(
         _EVENT_ID, value, field, "event id", "An event id is ev- and 26 base32 characters."
+    )
+
+
+def is_publication_id(value: object) -> bool:
+    """Whether ``value`` is a publication id (``pb-`` and 8 base32 characters), as a plain test."""
+    return isinstance(value, str) and len(value) == 11 and bool(_PUBLICATION_ID.fullmatch(value))
+
+
+def parse_publication_id(value: object, *, field: str) -> str:
+    return _match(
+        _PUBLICATION_ID, value, field, "publication id", "A publication id looks like pb-abcdefg2."
+    )
+
+
+def parse_target_name(value: object, *, field: str) -> str:
+    """A key of ``publish.targets``: 1 to 32 characters, ``[a-z0-9][a-z0-9_-]{0,31}``."""
+    return _match(
+        _TARGET_NAME,
+        value,
+        field,
+        "target name",
+        "A target name matches [a-z0-9][a-z0-9_-]{0,31}.",
+    )
+
+
+def parse_payload_sha256(value: object, *, field: str) -> str:
+    """The SHA-256 of a publish payload: 64 lowercase hex characters."""
+    return _match(
+        _SHA256, value, field, "payload hash", "A payload hash is 64 lowercase hex characters."
     )
 
 

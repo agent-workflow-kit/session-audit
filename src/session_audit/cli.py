@@ -276,6 +276,7 @@ def _dispatch(
         raise errors.usage("A command is required", hint=HELP_HINT)
     ctx = _context(namespace, command, gateway, out, tty, signals)
     ctx.stdout_is_tty = state.get("stdout_tty", False)
+    ctx.stderr_is_tty = state.get("stderr_tty", False)
     try:
         command.check(ctx, namespace)
         _check_config(ctx, command)
@@ -292,18 +293,26 @@ def main(
     stdout: Callable[[], Any] | None = None,
     stdin_is_tty: bool | None = None,
     stdout_is_tty: bool | None = None,
+    stderr_is_tty: bool | None = None,
 ) -> int:
     """Run the CLI and return the exit code, an int from 0 to 255 (never raises).
 
     ``argv`` defaults to ``sys.argv[1:]``. The keyword arguments are for tests: a fake gateway,
-    an own registry, a stream getter for standard output and the terminal state of standard input
-    and of standard output (``--mode interactive`` needs both).
+    an own registry, a stream getter for standard output and the terminal state of standard input,
+    of standard output (``--mode interactive`` needs both) and of standard error (``retro publish``
+    shows its confirmation there).
     """
     arguments = list(sys.argv[1:] if argv is None else argv)
     out = Output(stdout)
     tty = _isatty(sys.stdin) if stdin_is_tty is None else stdin_is_tty
     out_tty = _isatty(out.stream()) if stdout_is_tty is None else stdout_is_tty
-    state = {"json": _wants_json(arguments), "verbose": False, "stdout_tty": out_tty}
+    err_tty = _isatty(sys.stderr) if stderr_is_tty is None else stderr_is_tty
+    state = {
+        "json": _wants_json(arguments),
+        "verbose": False,
+        "stdout_tty": out_tty,
+        "stderr_tty": err_tty,
+    }
     signals = Signals()
     with signals.install():
         try:
