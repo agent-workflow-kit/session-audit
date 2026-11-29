@@ -253,9 +253,7 @@ SUMMARY_BAD = {
     "risk": {"risk": "x" * 65},
     "coverage": {"coverage_status": 1},
     "counts missing key": {"severity_counts": {"blocker": 0}},
-    "counts extra key": {
-        "severity_counts": {**dict.fromkeys(records.SEVERITIES, 0), "extra": 1}
-    },
+    "counts extra key": {"severity_counts": {**dict.fromkeys(records.SEVERITIES, 0), "extra": 1}},
     "counts negative": {"severity_counts": {**dict.fromkeys(records.SEVERITIES, 0), "nit": -1}},
     "counts bool": {"severity_counts": {**dict.fromkeys(records.SEVERITIES, 0), "nit": True}},
     "counts huge": {"severity_counts": {**dict.fromkeys(records.SEVERITIES, 0), "nit": 2**31 + 1}},
@@ -315,7 +313,9 @@ def test_a_run_listed_twice_identically_keeps_one() -> None:
     assert len(found) == 1 and errors == 0
 
 
-@pytest.mark.parametrize("member", ["state", "skill", "agent_id", "finished_at", "warnings", "labels"])
+@pytest.mark.parametrize(
+    "member", ["state", "skill", "agent_id", "finished_at", "warnings", "labels"]
+)
 def test_a_run_listed_twice_with_different_content_drops_both(member: str) -> None:
     other: dict[str, Any] = {
         "state": "failed",
@@ -338,7 +338,7 @@ def test_a_forged_invalid_twin_does_not_shadow_the_valid_run() -> None:
 
 
 def stored_of(record: records.ReviewRecord, **changes: Any) -> tuple[Any, ...]:
-    values = dict(zip(records.REVIEW_COLUMNS, record.values(), strict=True))
+    values: dict[str, Any] = dict(zip(records.REVIEW_COLUMNS, record.values(), strict=True))
     values.update(changes)
     return tuple(values[name] for name in records.REVIEW_COLUMNS)
 
@@ -376,7 +376,10 @@ def test_an_agent_or_session_id_may_be_set_once_but_never_changed_or_cleared() -
     assert records.classify_review(prelaunch, launched) is records.Upsert.UPDATED
     cleared = only(running(1, agent_id=None, csession_id=None))
     assert records.classify_review(stored_of(launched), cleared) is None
-    assert records.classify_review(stored_of(launched, agent_id=None), launched) is records.Upsert.UPDATED
+    assert (
+        records.classify_review(stored_of(launched, agent_id=None), launched)
+        is records.Upsert.UPDATED
+    )
 
 
 @pytest.mark.parametrize(
@@ -411,7 +414,10 @@ def test_a_finished_run_never_returns_to_unfinished() -> None:
 )
 def test_a_finished_run_still_takes_its_teardown_and_warnings(column: str, value: Any) -> None:
     record = only(doc(1))
-    assert records.classify_review(stored_of(record, **{column: value}), record) is records.Upsert.UPDATED
+    assert (
+        records.classify_review(stored_of(record, **{column: value}), record)
+        is records.Upsert.UPDATED
+    )
 
 
 def test_an_unfinished_run_may_change_every_other_column() -> None:
@@ -520,8 +526,9 @@ def test_a_collection_stores_the_runs_and_reports_ok(gw: Script, store: Store) -
     assert rows(store) == sorted(rid(n) for n in (1, 2, 3))
     assert rows(
         store,
-        "SELECT agent_id, csession_id, state, mode, skill, repo, pr, verdict, risk, coverage_status, "
-        f"teardown, exit_code, created_at, finished_at FROM review_records WHERE run_id = '{rid(1)}'",
+        "SELECT agent_id, csession_id, state, mode, skill, repo, pr, verdict, risk, "
+        "coverage_status, teardown, exit_code, created_at, finished_at "
+        f"FROM review_records WHERE run_id = '{rid(1)}'",
     ) == [
         (
             AGENT,
@@ -702,7 +709,7 @@ def test_the_row_cap_refuses_new_runs_and_still_updates_stored_ones(
     assert rows(store) == [rid(1), rid(2)]
     assert counts.review_run.state == "partial" and counts.review_run.captured == 1
     assert counts.warnings == ["records_capture_partial: review-run", "records_capped: review-run"]
-    assert rows(store, "SELECT teardown FROM review_records WHERE run_id = '%s'" % rid(1)) == ["done"]
+    assert rows(store, f"SELECT teardown FROM review_records WHERE run_id = '{rid(1)}'") == ["done"]
     assert state_meta(store)["last_ok_at"] == NOW_MS  # kept from the first, complete collection
 
 
@@ -806,7 +813,9 @@ def test_the_floor_is_the_pinned_release() -> None:
     from .schemas import REVIEW_RUN_PINNED_VERSION
 
     assert ".".join(map(str, rrversion.MIN_RR)) == REVIEW_RUN_PINNED_VERSION
-    assert (REVIEW_RUN_SCHEMA_ROOT / "README.md").read_text("utf-8").count(REVIEW_RUN_PINNED_VERSION)
+    assert (
+        (REVIEW_RUN_SCHEMA_ROOT / "README.md").read_text("utf-8").count(REVIEW_RUN_PINNED_VERSION)
+    )
 
 
 @pytest.mark.parametrize(
@@ -982,7 +991,9 @@ def test_the_fake_documents_are_the_pinned_ones() -> None:
     from .schemas import REVIEW_RUN_PINNED_VERSION
 
     validate(run_doc(), "review-run/defs.json#/$defs/run")
-    validate(list_doc([run_doc(), run_doc("rr-bbbbbbbb", state="running")]), "review-run/cli/list.json")
+    validate(
+        list_doc([run_doc(), run_doc("rr-bbbbbbbb", state="running")]), "review-run/cli/list.json"
+    )
     validate(error_doc(), "review-run/cli/error.json")
     assert REVIEW_RUN_PINNED_VERSION == "0.24.0"
 
@@ -1120,7 +1131,11 @@ def test_a_hostile_sibling_prints_nothing_on_stdout_stderr_or_the_log(
     secret = "SECRET" + "-" + "TOKEN-xyz"
     fake.script(
         "list",
-        step(list_doc([doc(1, labels=[secret], state=secret), doc(2, extra=secret)]), unvalidated=True, stderr=secret),
+        step(
+            list_doc([doc(1, labels=[secret], state=secret), doc(2, extra=secret)]),
+            unvalidated=True,
+            stderr=secret,
+        ),
     )
     run = ingest(capsys, Recording(), json_output=True)
     assert run.code == 0 and run.doc["records"]["review_run"]["errors"] == 1

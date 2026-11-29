@@ -502,7 +502,7 @@ REVIEW_COLUMNS = (
 _REVIEW_IDENTITY = ("skill", "repo", "pr", "mode", "previous_run")
 # NULL until review-run launches the agent, then fixed: a value may be set once, never changed.
 _REVIEW_SET_ONCE = ("agent_id", "csession_id")
-# Final once the run is finished (``finished_at`` is stored); ``teardown`` and ``warnings`` still change.
+# Final once the run is finished (``finished_at`` stored); ``teardown``, ``warnings`` still change.
 _REVIEW_FINAL = (
     "state",
     "exit_code",

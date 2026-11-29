@@ -36,7 +36,14 @@ CSID = "cs-aaaaaaaa"
 REPO = "git.example.com/team/app"
 SUMMARY = {
     "verdict": "comment",
-    "severity_counts": {"blocker": 0, "major": 1, "minor": 2, "nit": 0, "info": 1, "unspecified": 0},
+    "severity_counts": {
+        "blocker": 0,
+        "major": 1,
+        "minor": 2,
+        "nit": 0,
+        "info": 1,
+        "unspecified": 0,
+    },
     "risk": "low",
     "coverage_status": "full",
     "code_run_status": "not_configured",
@@ -67,7 +74,9 @@ def run_doc(
         "repo": REPO,
         "state": state,
         "phase": "session" if state == "running" else None,
-        "reason": None if state in ("done", "running") else ("blocked" if state == "escalated" else "timeout"),
+        "reason": None
+        if state in ("done", "running")
+        else ("blocked" if state == "escalated" else "timeout"),
         "exit_code": None if state == "running" else (0 if state == "done" else 16),
         "mode": "headless",
         "skill": "review-run:review-pr",
@@ -87,7 +96,12 @@ def run_doc(
         "cancel_requested_at": None,
         "finished_at": finished_at if final else None,
         "artifact": (
-            {"path": "/state/review.json", "sha256": "0" * 64, "size": 1, "original_sha256": "0" * 64}
+            {
+                "path": "/state/review.json",
+                "sha256": "0" * 64,
+                "size": 1,
+                "original_sha256": "0" * 64,
+            }
             if state == "done"
             else None
         ),
@@ -111,7 +125,9 @@ def run_doc(
     return doc
 
 
-def list_doc(runs: list[dict[str, Any]] | None = None, *, truncated: bool = False) -> dict[str, Any]:
+def list_doc(
+    runs: list[dict[str, Any]] | None = None, *, truncated: bool = False
+) -> dict[str, Any]:
     return {"schema_version": 1, "runs": runs if runs is not None else [], "truncated": truncated}
 
 
@@ -185,7 +201,10 @@ class FakeReviewRun:
 
     def _write(self) -> None:
         scenario = {
-            key: [{k: v for k, v in one.items() if k not in ("schema", "unvalidated")} for one in steps]
+            key: [
+                {k: v for k, v in one.items() if k not in ("schema", "unvalidated")}
+                for one in steps
+            ]
             for key, steps in self._steps.items()
         }
         self.scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
@@ -201,7 +220,9 @@ class FakeReviewRun:
             )
         exit_code = one.get("exit", 0)
         if exit_code not in LIST_EXITS:
-            raise AssertionError(f"step for {key!r}: exit {exit_code} is not one of {sorted(LIST_EXITS)}")
+            raise AssertionError(
+                f"step for {key!r}: exit {exit_code} is not one of {sorted(LIST_EXITS)}"
+            )
         self._validate(stdout, exit_code)
         if (exit_code != 0) != (isinstance(stdout, dict) and "error" in stdout):
             raise AssertionError(f"step for {key!r}: a non-zero exit carries an error envelope")

@@ -616,7 +616,7 @@ Optional, opt-in enrichment: `ingest` copies a few facts from agent-spawn's agen
 | Source | Program | Floor | Calls (argv is fixed tokens, the window in days and grammar-checked ids only) |
 |---|---|---|---|
 | `agent-spawn` | `harness.agent_spawn_cmd` (the existing key) | `MIN_AS_RECORDS`, agent-spawn 0.38.0: the first release with `list --no-liveness` and `show --no-liveness` | `--version`; `list --no-liveness --status launching --status live --status parked --status tearing_down --status torn_down --since <D>d --json`; `show <agent_id> --no-liveness --json` |
-| `review-run` | `harness.review_run_cmd` (new, default `review-run`) | `MIN_RR`: the review-run release whose `schemas/cli/list.json` is pinned under `tests/schemas/review-run/` (0.24.0 when this was written; the implementing PR records the exact value in design.md, Uses) | `--version`; `list --since <D>d --limit 2000 --json` |
+| `review-run` | `harness.review_run_cmd` (new, default `review-run`) | `MIN_RR`: the review-run release whose `schemas/cli/list.json` is pinned under `tests/schemas/review-run/` (0.24.0 when this was written; `MIN_RR` is 0.24.0, recorded in design.md, Uses) | `--version`; `list --since <D>d --limit 2000 --json` |
 
 `<D>` is `window_days(retention.sessions)`, the window of the claude-session capture. Neither sibling is called by any other command for enrichment: `sessions`, `show`, `usage`, `export`, `prune` and `rollup` read the store only; `validate` runs a source's `--version` only under `--probe` (see `validate` below). The `--no-liveness` reads are agent-spawn's documented side-effect-free reads (its interface, Read without liveness: no liveness check, no lower-tool call, no write to its state, no log line); review-run's `list` "does not refresh runs" (its interface, `list`) but creates and migrates review-run's own state on first use (`Store.open` creates it if needed): a known side effect, only when `review-run` is installed and listed in `harness.records`, never of the `--version` check, which creates nothing (design.md, Record enrichment, R4).
 
@@ -666,7 +666,8 @@ collect(source):                                   # once per source in harness.
     an entry whose coalesce(finished_at, escalated_at, created_at) is older than `cutoff` is dropped without an error
     a run_id listed twice: identical entries keep one; entries that differ drop both (two errors) and change no stored row
     for each remaining entry against its stored row:
-        identity columns (agent_id, csession_id, skill, repo, pr, mode, previous_run) differ: errors += 1; the stored row is unchanged
+        skill, repo, pr, mode or previous_run differ, or a stored non-null agent_id or csession_id differs or turns null: errors += 1; the stored row is unchanged
+        (review-run stores agent_id and csession_id when it launches the agent, after the run exists, so NULL to a value is a normal rewrite, once)
         stored finished_at is not null and state, exit_code, finished_at, verdict, risk, severity_counts or coverage_status differ
             (finished_at never changes or returns to null): errors += 1; the stored row is unchanged
         any other column differs (phase, reason, escalated_at, teardown, warnings, and every column of a not yet finished run):
