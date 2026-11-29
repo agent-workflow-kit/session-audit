@@ -817,10 +817,12 @@ schemas/defs.json   + $defs/record_agent: the agent record object above (additio
                     + $defs/record_review: the review record object above (run_id and previous_run inline ^rr-[a-z2-7]{8}$; skill, repo, pr with
                         x-untrusted true and the maxLength values of What is stored; severity_counts: object of the six integer keys or null;
                         warnings: array of tokens, maxItems 16; source const "review-run")
-                    + $defs/record_slot: {state: enum [matched, unmatched, not_collected], via: enum [session_id, csession_id, agent_id, both] or null,
-                        matches: integer >= 0, conflict: boolean, record: object or null}, with an allOf: state matched requires via and record non-null
-                    $defs/session: + "records": {"type": "object", "properties": {"agent_spawn": record_slot with record $defs/record_agent,
-                        "review_run": record_slot with record $defs/record_review}, "required": [both], "additionalProperties": false}
+                    + $defs/record_slot_agent and $defs/record_slot_review (one per record type): {state: enum [matched, unmatched, not_collected],
+                        via: enum [session_id, csession_id, agent_id, both] or null, matches: integer >= 0, conflict: boolean,
+                        record: the record object or null}, with an allOf: state matched requires via and record non-null, any other
+                        state requires null, 0 and false
+                    + $defs/records (both slots) and $defs/record_collection ({state, checked_at, last_ok_at}, all nullable)
+                    $defs/session: + "records": {"$ref": "defs.json#/$defs/records"}
                         (optional; always printed; the required list of $defs/session is unchanged)
                     $defs/store_fresh: + "records": {"agent_spawn": {state: collection state or null, checked_at: timestamp or null,
                         last_ok_at: timestamp or null}, "review_run": the same} (optional)
