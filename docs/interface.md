@@ -1818,19 +1818,27 @@ Every model string (`summary`, `title`, `detail`, `target_hint`, `proposal`) goe
    the redaction.mask_env values of this process and their encoded forms); each hit is [REDACTED:<kind>] and counts in redacted
 3  split on LF, CRLF, CR, VT, FF, FS, GS, RS, NEL, LS and PS; multi-line fields (summary, detail, proposal) rejoin with LF;
    one-line fields (title, target_hint) rejoin with one space
-4  neutralize, per line, on the raw text, in this order (counts in parentheses):
+4  neutralize, per line, in this order (counts in parentheses):
+     0  fold (no count of its own): every character c whose NFKC form differs from c and holds at least one ASCII
+        character is replaced by that NFKC form, one character at a time, then the line is NFC again. This catches
+        the compatibility forms of the trigger characters (fullwidth "＠", "＜", "＆＃６４；", "！［", "：", "（",
+        "ｗｗｗ．", the small and superscript forms, "㈱" -> "(株)"), so the rules below see the ASCII form a later
+        NFKC consumer would see. A character whose NFKC form has no ASCII character is left as written, and a
+        character the fold changed counts under the rule that then fires (a fullwidth "＠" counts as a mention)
      a  each character reference of "@", the whole reference with its ";" when present: decimal "&#" and digits whose
         value is 64 (zeros allowed) not followed by a further decimal digit; hex "&#x" or "&#X" and hex digits whose
         value is 0x40 (zeros allowed) not followed by a further hex digit; "&commat" (any case). The ";" is optional
         (a browser does not decode "&commat" without ";"; the over-neutralization is harmless)
-                                                             -> U+FF20 FULLWIDTH COMMERCIAL AT   (mentions)
-     b  every "@"                                             -> U+FF20                          (mentions)
-     c  every "<"                                             -> U+FF1C FULLWIDTH LESS-THAN SIGN (html)
-     d  every "!" immediately followed by "["                 -> U+FF01                          (images)
-     e  every "://"                                           -> U+FF1A followed by "//"         (links)
-     f  every "](" (a Markdown link or image destination)     -> "]" followed by U+FF08          (links)
+                                                             -> "[at]" (literal ASCII text)      (mentions)
+     b  every "@"                                             -> "[at]"                          (mentions)
+     c  every "<"                                             -> U+2039 SINGLE LEFT-POINTING ANGLE QUOTATION MARK (html)
+     d  every "!" immediately followed by "["                 -> U+01C3 LATIN LETTER RETROFLEX CLICK (looks like "!"),
+                                                                 "[" kept                          (images)
+     e  every "://"                                           -> U+2236 RATIO followed by "//"   (links)
+     f  every "](" (a Markdown link or image destination)     -> "]" followed by U+2768 MEDIUM LEFT PARENTHESIS
+                                                                 ORNAMENT                          (links)
      g  "www." (any case) at the start of a line or after a character that is not an ASCII letter or digit:
-        its "." -> U+FF0E                                                                         (links)
+        its "." -> U+00B7 MIDDLE DOT                                                              (links)
      h  a line whose first character is "/" gets one leading space                                (slash_lines)
 5  sanitize each line with textsafe.sanitize (no limit): every code point the sanitizer replaces (Cc, tab included,
    Cf, Cs, Co, Cn, Zl, Zp, the invisible set) becomes a <U+XXXX> marker                           (markers)
@@ -1839,7 +1847,9 @@ Every model string (`summary`, `title`, `detail`, `target_hint`, `proposal`) goe
 6  the result is the published string; it is never cut (the payload size is checked as a whole, below)
 ```
 
-After step 4 no ASCII `<` is left in model text, so the only ASCII `<` in published text belongs to a tool marker (`<U+XXXX>`, `<run split>`). The counts are reported as `pipeline` (Output) and shown in the confirmation. The steps insert no syntax and depend on no Markdown parse. They neutralize ASCII forms only: a consumer that applies NFKC or NFKD, or maps fullwidth forms to ASCII, turns ＠ ＜ ： （ ． ！ back into a live `@` `<` `:` `(` `.` `!`, and so does text the model itself wrote in those forms; a command must not normalize the payload. What the steps do not cover is listed in Residual risks of publishing.
+After step 4 no ASCII `<` or `@` is left in model text, so the only ASCII `<` in published text belongs to a tool marker (`<U+XXXX>`, `<run split>`). The counts are reported as `pipeline` (Output) and shown in the confirmation. The steps depend on no Markdown parse. Every replacement is a fixed point of NFC, NFKC, NFKD and casefold, and none of them contains a character the rule removes (`@`, `<`, or the `:` of `://`, the `(` of `](`, the `.` of `www.`, the `!` of `![`), so a consumer that applies NFKC, NFKD or casefolding to the published text does not get a live trigger back. Step 4.0 does the same for text the model wrote in a compatibility form. The text step 4 adds is plain: `[at]` is ASCII text, and because b runs before d and f, an `@` followed by `(` becomes `[at]` plus U+2768 (f), and `!@` becomes U+01C3 `[at]` (d), so the inserted `[at]` never starts an image or a link destination. A model string that already holds `[at]` is indistinguishable from a neutralized `@`; the confirmation counts show the difference only through `mentions`. What the steps do not cover is listed in Residual risks of publishing.
+
+Why fold only for detection: NFKC applied to the whole text would also rewrite legitimate text (`²` to `2`, `™` to `TM`, ligatures, circled numbers, half-width katakana) and change the stored meaning. The fold is limited to characters whose compatibility form contains an ASCII character, because only such a form can become one of the ASCII trigger characters of rules a to h (a form with no ASCII character cannot); it still changes a few harmless characters (`²`, `™`, `ﬁ`, `㎏`), which the confirmation shows. The fold is per character: NFKC never composes an ASCII character out of two characters, so a per-character fold finds every trigger a whole-text NFKC would. The stored text is not touched (Decided in design.md). The current `textsafe` and `redact` code does only NFC (`redact.py` normalizes to NFC before matching) and `neutralize_untrusted` for the digest; the fold and the replacements are new code in the publish module, not a change of the digest pipeline, so digest and retro keys do not change. The fold depends on the interpreter's Unicode database, like step 5 (`payload_changed` if preview and run differ).
 
 ### Payload (format 1)
 
@@ -1855,10 +1865,10 @@ The payload of a `command` target is one JSON object, serialized canonically: `j
   "finished_at": "2026-11-28T09:19:02.887Z",
   "sessions": 4,
   "include": ["summary", "findings"],
-  "summary": "Two sessions lost time to repeated test runs; contact ＠ops was suggested in a transcript.",
+  "summary": "Two sessions lost time to repeated test runs; contact [at]ops was suggested in a transcript.",
   "findings": [
     {"id": "f1", "category": "friction", "severity": "medium", "title": "Tests rerun after each edit",
-     "detail": "The suite ran 9 times in s1.\nSee https：//example.org/run (link defanged).",
+     "detail": "The suite ran 9 times in s1.\nSee https∶//example.org/run (link defanged).",
      "evidence": [{"kind": "item", "ref": "s1.i004"}, {"kind": "metric", "ref": "s1.tool_calls"}]}
   ],
   "candidates": null,
@@ -2170,7 +2180,7 @@ Human output: `published ra-… to <target> (publication pb-…, N bytes, sha256
 
 - **Irreversible.** session-audit cannot unpublish; a post's removal depends on the target, and a copy (a notification, an e-mail digest, a search index, a reply) may already exist.
 - **Redaction is best effort** (Residual risks). A secret in a shape the patterns miss, stored in a finding, is published if the human does not see it in the confirmation; the confirmation shows every published character.
-- **Neutralization is by character, not by renderer.** Bare domain names (`example.org`), e-mail-like text without `@`, a target's own syntax beyond Markdown (custom emoji, channel names, wiki links), text a target unfurls after decoding character references, and a command that strips the fences or re-renders structured fields without fencing are not covered. Also not covered, and inert only inside `body`'s fences: reference definitions with a destination that has no `://` (`[x]: //host`, `javascript:`, `mailto:`), protocol-relative `//host`, bare `mailto:`, `tel:`, `data:` and `file:` text, host cross-references (`#123`, `owner/repo#1`, commit SHAs, `!12`, issue keys, `:emoji:`, `#channel`) and legacy entities without a semicolon. The steps neutralize ASCII forms only: a consumer that applies NFKC or NFKD, or maps fullwidth forms to ASCII, revives the neutralized characters (a command must not normalize the payload). The fence holds for CommonMark and GFM only: a renderer that closes a block at the first run of three backticks (Slack mrkdwn, Teams) can be ended early by a model string with three backticks, so a command for such a target posts a structured field it fences itself, not `body`. A model that read a hostile transcript can write misleading but well-formed prose; the defenses are the fence, the warning line, the human reading it and the target's own permissions.
+- **Neutralization is by character, not by renderer.** Bare domain names (`example.org`), e-mail-like text without `@`, a target's own syntax beyond Markdown (custom emoji, channel names, wiki links), text a target unfurls after decoding character references, and a command that strips the fences or re-renders structured fields without fencing are not covered. Also not covered, and inert only inside `body`'s fences: reference definitions with a destination that has no `://` (`[x]: //host`, `javascript:`, `mailto:`), protocol-relative `//host`, bare `mailto:`, `tel:`, `data:` and `file:` text, host cross-references (`#123`, `owner/repo#1`, commit SHAs, `!12`, issue keys, `:emoji:`, `#channel`) and legacy entities without a semicolon. The replacements survive NFC, NFKC, NFKD and casefold, and compatibility forms in model text are folded before the rules run, so a consumer that normalizes the payload does not re-create a live `@`, `<`, `://`, `](`, `![` or `www.`; the inserted `[at]` can still form a reference-style link when the target also defines it (`[at]: //host` is the uncovered reference definition above). The fence holds for CommonMark and GFM only: a renderer that closes a block at the first run of three backticks (Slack mrkdwn, Teams) can be ended early by a model string with three backticks, so a command for such a target posts a structured field it fences itself, not `body`. A model that read a hostile transcript can write misleading but well-formed prose; the defenses are the fence, the warning line, the human reading it and the target's own permissions.
 - **The command is trusted configuration.** Anyone who can edit the config or a drop-in can make `retro publish` run any program (the config ownership rule of Config applies, and an unsafe config is refused); `argv[0]`, `argv[1]` and a script's `#!` interpreter are checked right before the spawn, but a same-user process can still replace the program between that check and the `exec`, or change what it does; imports, `#!/usr/bin/env` resolution, libraries and other arguments are not checked, so the checks are hygiene against other users, not a defense against a same-user process. The command sees the payload and the allowlisted variables, whose values come from the invoking process (the denied names, umask 077 and the scrubbed environment do not make an allowlisted value trustworthy); what it logs or sends is its own. Delivery must finish before the command exits; a member that left the process group with `setsid` is out of reach, and a stdout flood is `unknown/output_limit` although delivery may have happened.
 - **Actors and confirmation are not authentication.** A same-user process with a terminal can answer the prompt, and with `publish.allow_yes` it can publish unattended after a `--dry-run`; `publish.allow_yes` is the switch that keeps agents from publishing on their own, and it is off by default.
 - **An unknown outcome needs a human.** After `publish_unknown` (or a crash during a command send) the tool cannot tell whether the target received the payload; `--again` may post a duplicate.
