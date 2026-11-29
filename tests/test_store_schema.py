@@ -54,6 +54,19 @@ COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("project_dir", T), ("cleanup_state", T), ("forgotten_at", N), ("created_at", N)],
     "retro_agents": [("agent_id", T), ("retro_id", T), ("csession_id", T), ("teardown_state", T),
         ("torn_down_at", N), ("created_at", N)],
+    "agent_records": [("agent_id", T), ("csession_id", T), ("status", T), ("kind", T),
+        ("run_kind", T), ("placement", T), ("park_reason", T), ("needs_attention", T),
+        ("last_outcome", T), ("mode", T), ("last_end_reason", T), ("run", N), ("forked_from", T),
+        ("ephemeral", N), ("created_at", N), ("updated_at", N), ("torn_down_at", N)],
+    "agent_record_runs": [("agent_id", T), ("run", N), ("csession_id", T),
+        ("claude_session_id", T), ("run_kind", T), ("outcome", T), ("mode", T), ("end_reason", T),
+        ("promoted", N), ("auto_resumed", N), ("exit_code", N), ("cost_usd", R),
+        ("adopted_at", N), ("ended_at", N)],
+    "review_records": [("run_id", T), ("agent_id", T), ("csession_id", T), ("previous_run", T),
+        ("state", T), ("mode", T), ("phase", T), ("reason", T), ("verdict", T), ("risk", T),
+        ("coverage_status", T), ("teardown", T), ("exit_code", N), ("skill", T), ("repo", T),
+        ("pr", T), ("severity_counts", T), ("warnings", T), ("created_at", N),
+        ("escalated_at", N), ("finished_at", N)],
     "meta": [("key", T), ("value", V)],
     "schema_migrations": [("number", N), ("name", T), ("applied_at", N)],
 }  # fmt: skip
@@ -155,6 +168,31 @@ BASE_ROWS: dict[str, dict[str, object]] = {
         "teardown_state": "pending",
         "created_at": 0,
     },
+    "agent_records": {
+        "agent_id": "ag-aaaaaaaa",
+        "status": "live",
+        "mode": "headless",
+        "ephemeral": 0,
+        "created_at": 0,
+        "updated_at": 0,
+    },
+    "agent_record_runs": {
+        "agent_id": "ag-aaaaaaaa",
+        "run": 1,
+        "csession_id": "cs-aaaaaaaa",
+        "mode": "headless",
+        "promoted": 0,
+        "auto_resumed": 0,
+    },
+    "review_records": {
+        "run_id": "rr-aaaaaaaa",
+        "state": "done",
+        "mode": "headless",
+        "skill": "review",
+        "repo": "o/r",
+        "pr": "o/r#1",
+        "created_at": 0,
+    },
     "meta": {"key": "k", "value": "v"},
     "schema_migrations": {"number": 1, "name": "n", "applied_at": 0},
 }
@@ -166,6 +204,8 @@ JSON_COLUMNS = {
     ("retros", "counts"),
     ("retros", "dropped"),
     ("retros", "warnings"),
+    ("review_records", "severity_counts"),
+    ("review_records", "warnings"),
 }
 
 
@@ -457,3 +497,360 @@ def test_an_old_store_migrates_with_headless_on_every_row(tmp_path: Path) -> Non
         assert 4000 in [r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")]
     finally:
         store.close()
+
+
+# --- migration 4300 (record enrichment, #43) -------------------------------------------------
+
+AGENT = "ag-aaaaaaaa"  # an agent id and a csession id are 11 characters
+CSESSION = "cs-aaaaaaaa"
+UUID = "0" * 8 + "-" + "0" * 4 + "-" + "0" * 4 + "-" + "0" * 4 + "-" + "0" * 12  # 36 characters
+
+
+def _refused(conn: sqlite3.Connection, table: str, change: dict[str, object]) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, table, {**BASE_ROWS[table], **change})
+
+
+def _accepted(conn: sqlite3.Connection, table: str, change: dict[str, object]) -> None:
+    conn.execute("SAVEPOINT s")
+    _insert(conn, table, {**BASE_ROWS[table], **change})
+    conn.execute("ROLLBACK TO s")
+    conn.execute("RELEASE s")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"agent_id": "ag-short"},
+        {"agent_id": None},
+        {"csession_id": "cs-short"},
+        {"forked_from": "x" * 12},
+        {"status": None},
+        {"mode": None},
+        {"status": "x" * 65},
+        {"kind": "x" * 65},
+        {"run_kind": "x" * 65},
+        {"placement": "x" * 65},
+        {"park_reason": "x" * 65},
+        {"needs_attention": "x" * 65},
+        {"last_outcome": "x" * 65},
+        {"mode": "x" * 65},
+        {"last_end_reason": "x" * 129},
+        {"run": 0},
+        {"run": 1_000_001},
+        {"ephemeral": 2},
+        {"ephemeral": None},
+        {"created_at": None},
+        {"updated_at": None},
+    ],
+)
+def test_an_agent_records_row_refuses_what_its_checks_name(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    _refused(conn, "agent_records", change)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": "x" * 64},
+        {"last_end_reason": "x" * 128},
+        {"run": 1},
+        {"run": 1_000_000},
+        {"csession_id": None, "forked_from": None, "torn_down_at": None},
+        {"ephemeral": 1},
+    ],
+)
+def test_an_agent_records_row_takes_its_bounds(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    _accepted(conn, "agent_records", change)
+
+
+# Every bounded column of the three record tables: the accepted extreme and the first refused
+# value on each side, so a CHECK moved by one (``<= 64`` to ``< 64`` or ``<= 65``) is caught.
+TEXT_CAPS: list[tuple[str, str, int]] = [
+    ("agent_records", "status", 64),
+    ("agent_records", "kind", 64),
+    ("agent_records", "run_kind", 64),
+    ("agent_records", "placement", 64),
+    ("agent_records", "park_reason", 64),
+    ("agent_records", "needs_attention", 64),
+    ("agent_records", "last_outcome", 64),
+    ("agent_records", "mode", 64),
+    ("agent_records", "last_end_reason", 128),
+    ("agent_record_runs", "run_kind", 64),
+    ("agent_record_runs", "outcome", 64),
+    ("agent_record_runs", "mode", 64),
+    ("agent_record_runs", "end_reason", 128),
+    ("review_records", "state", 64),
+    ("review_records", "mode", 64),
+    ("review_records", "phase", 64),
+    ("review_records", "reason", 64),
+    ("review_records", "verdict", 64),
+    ("review_records", "risk", 64),
+    ("review_records", "coverage_status", 64),
+    ("review_records", "teardown", 64),
+    ("review_records", "skill", 128),
+    ("review_records", "repo", 255),
+    ("review_records", "pr", 266),
+]
+EXACT_COLUMNS: list[tuple[str, str, int]] = [
+    ("agent_records", "agent_id", 11),
+    ("agent_records", "csession_id", 11),
+    ("agent_records", "forked_from", 11),
+    ("agent_record_runs", "agent_id", 11),
+    ("agent_record_runs", "csession_id", 11),
+    ("agent_record_runs", "claude_session_id", 36),
+    ("review_records", "run_id", 11),
+    ("review_records", "agent_id", 11),
+    ("review_records", "csession_id", 11),
+    ("review_records", "previous_run", 11),
+]
+INT_RANGES: list[tuple[str, str, int, int]] = [
+    ("agent_records", "run", 1, 1_000_000),
+    ("agent_record_runs", "run", 1, 1_000_000),
+    ("agent_record_runs", "exit_code", 0, 255),
+    ("review_records", "exit_code", 0, 255),
+]
+FLAGS: list[tuple[str, str]] = [
+    ("agent_records", "ephemeral"),
+    ("agent_record_runs", "promoted"),
+    ("agent_record_runs", "auto_resumed"),
+]
+JSON_CAPS: list[tuple[str, int]] = [("severity_counts", 1024), ("warnings", 4096)]
+
+
+def _json_text(length: int) -> str:
+    return '"' + "x" * (length - 2) + '"'  # a JSON string of exactly ``length`` characters
+
+
+@pytest.mark.parametrize(("table", "column", "cap"), TEXT_CAPS)
+def test_every_record_text_column_takes_exactly_its_cap(
+    conn: sqlite3.Connection, table: str, column: str, cap: int
+) -> None:
+    _accepted(conn, table, {column: "x" * cap})
+    _refused(conn, table, {column: "x" * (cap + 1)})
+
+
+@pytest.mark.parametrize(("table", "column", "length"), EXACT_COLUMNS)
+def test_every_record_id_column_takes_exactly_its_length(
+    conn: sqlite3.Connection, table: str, column: str, length: int
+) -> None:
+    _accepted(conn, table, {column: "x" * length})
+    _refused(conn, table, {column: "x" * (length - 1)})
+    _refused(conn, table, {column: "x" * (length + 1)})
+
+
+@pytest.mark.parametrize(("table", "column", "low", "high"), INT_RANGES)
+def test_every_record_integer_column_takes_exactly_its_range(
+    conn: sqlite3.Connection, table: str, column: str, low: int, high: int
+) -> None:
+    _accepted(conn, table, {column: low})
+    _accepted(conn, table, {column: high})
+    _refused(conn, table, {column: low - 1})
+    _refused(conn, table, {column: high + 1})
+
+
+@pytest.mark.parametrize(("table", "column"), FLAGS)
+def test_every_record_flag_is_zero_or_one(
+    conn: sqlite3.Connection, table: str, column: str
+) -> None:
+    _accepted(conn, table, {column: 0})
+    _accepted(conn, table, {column: 1})
+    _refused(conn, table, {column: 2})
+    _refused(conn, table, {column: -1})
+
+
+@pytest.mark.parametrize(("column", "cap"), JSON_CAPS)
+def test_a_review_json_column_takes_exactly_its_cap(
+    conn: sqlite3.Connection, column: str, cap: int
+) -> None:
+    assert len(_json_text(cap)) == cap
+    _accepted(conn, "review_records", {column: _json_text(cap)})
+    _refused(conn, "review_records", {column: _json_text(cap + 1)})
+
+
+def test_an_agent_records_row_is_one_per_agent(conn: sqlite3.Connection) -> None:
+    _insert(conn, "agent_records", BASE_ROWS["agent_records"])
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "agent_records", BASE_ROWS["agent_records"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"agent_id": "ag-short"},
+        {"agent_id": None},
+        {"run": 0},
+        {"run": 1_000_001},
+        {"run": None},
+        {"csession_id": None},
+        {"csession_id": "cs-short"},
+        {"claude_session_id": "0" * 35},
+        {"claude_session_id": "0" * 37},
+        {"run_kind": "x" * 65},
+        {"outcome": "x" * 65},
+        {"mode": "x" * 65},
+        {"mode": None},
+        {"end_reason": "x" * 129},
+        {"promoted": 2},
+        {"promoted": None},
+        {"auto_resumed": -1},
+        {"exit_code": -1},
+        {"exit_code": 256},
+        {"cost_usd": -0.01},
+    ],
+)
+def test_an_agent_record_runs_row_refuses_what_its_checks_name(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    _refused(conn, "agent_record_runs", change)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"claude_session_id": UUID},
+        {"claude_session_id": None, "cost_usd": None, "exit_code": None},
+        {"exit_code": 0},
+        {"exit_code": 255},
+        {"cost_usd": 0},
+        {"cost_usd": 12.5},
+        {"run": 1_000_000},
+    ],
+)
+def test_an_agent_record_runs_row_takes_its_bounds(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    _accepted(conn, "agent_record_runs", change)
+
+
+def test_an_agent_run_is_one_per_agent_and_run(conn: sqlite3.Connection) -> None:
+    _insert(conn, "agent_record_runs", BASE_ROWS["agent_record_runs"])
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "agent_record_runs", BASE_ROWS["agent_record_runs"])
+    _insert(conn, "agent_record_runs", {**BASE_ROWS["agent_record_runs"], "run": 2})
+    _insert(
+        conn, "agent_record_runs", {**BASE_ROWS["agent_record_runs"], "agent_id": "ag-bbbbbbbb"}
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"run_id": "rr-short"},
+        {"run_id": None},
+        {"agent_id": "ag-short"},
+        {"csession_id": "cs-short"},
+        {"previous_run": "rr-short"},
+        {"state": None},
+        {"mode": None},
+        {"skill": None},
+        {"repo": None},
+        {"pr": None},
+        {"created_at": None},
+        {"warnings": None},
+        {"state": "x" * 65},
+        {"mode": "x" * 65},
+        {"phase": "x" * 65},
+        {"reason": "x" * 65},
+        {"verdict": "x" * 65},
+        {"risk": "x" * 65},
+        {"coverage_status": "x" * 65},
+        {"teardown": "x" * 65},
+        {"skill": "x" * 129},
+        {"repo": "x" * 256},
+        {"pr": "x" * 267},
+        {"exit_code": -1},
+        {"exit_code": 256},
+        {"severity_counts": "not json"},
+        {"severity_counts": '"' + "x" * 1024 + '"'},
+        {"warnings": "not json"},
+        {"warnings": '"' + "x" * 4096 + '"'},
+    ],
+)
+def test_a_review_records_row_refuses_what_its_checks_name(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    _refused(conn, "review_records", change)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"skill": "x" * 128},
+        {"repo": "x" * 255},
+        {"pr": "x" * 266},
+        {"severity_counts": None},
+        {"severity_counts": '"' + "x" * 1022 + '"'},
+        {"warnings": '"' + "x" * 4094 + '"'},
+        {"exit_code": 255},
+        {"agent_id": None, "csession_id": None, "previous_run": None},
+    ],
+)
+def test_a_review_records_row_takes_its_bounds(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    _accepted(conn, "review_records", change)
+
+
+def test_a_review_run_is_one_row_and_warnings_default_to_an_empty_list(
+    conn: sqlite3.Connection,
+) -> None:
+    _insert(conn, "review_records", BASE_ROWS["review_records"])
+    assert conn.execute("SELECT warnings FROM review_records").fetchone() == ("[]",)
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "review_records", BASE_ROWS["review_records"])
+
+
+def test_the_record_indexes_are_partial_and_on_the_join_columns(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' "
+        "AND name LIKE '%record%' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    found = {name: (table, re.sub(r"\s+", " ", sql)) for name, table, sql in rows}
+    expected = {
+        "agent_records_csession": ("agent_records", "csession_id"),
+        "agent_record_runs_claude": ("agent_record_runs", "claude_session_id"),
+        "review_records_agent": ("review_records", "agent_id"),
+        "review_records_csession": ("review_records", "csession_id"),
+    }
+    assert set(found) == set(expected)
+    for name, (table, column) in expected.items():
+        assert found[name][0] == table
+        assert found[name][1].endswith(f"({column}) WHERE {column} IS NOT NULL")
+
+
+def test_the_record_meta_values_fit_the_meta_bound(conn: sqlite3.Connection) -> None:
+    for key in ("records.agent-spawn", "records.agent-spawn.failed", "records.agent-spawn.cursor"):
+        _insert(conn, "meta", {"key": key, "value": "x" * 4096})
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "meta", {"key": "records.review-run", "value": "x" * 4097})
+
+
+def test_a_store_before_4300_migrates_with_empty_record_tables(tmp_path: Path) -> None:
+    old = [m for m in MIGRATIONS if m.number < 4300]
+    directory = state_path(tmp_path)
+    store = open_store(ClockedGateway(), directory, migrations=old)
+    store.conn.execute(
+        "INSERT INTO sessions (session_id, project_dir, first_ingest_at, last_ingest_at) "
+        "VALUES ('s', 'p', 0, 0)"
+    )
+    store.close()
+    store = open_store(ClockedGateway(), directory)
+    try:
+        for table in ("agent_records", "agent_record_runs", "review_records"):
+            assert store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+        assert store.conn.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
+        assert 4300 in [r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")]
+    finally:
+        store.close()
+
+
+def test_the_record_migration_adds_no_meta_row_and_changes_no_old_table() -> None:
+    migration = next(m for m in MIGRATIONS if m.number == 4300)
+    assert migration.name == "record_enrichment"
+    for statement in migration.statements:
+        assert re.match(r"\s*CREATE\s+(TABLE|INDEX)\b", statement, re.I)
+        assert not re.search(r"\bmeta\b|\bALTER\b", statement, re.I)

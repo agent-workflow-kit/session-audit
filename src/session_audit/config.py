@@ -102,6 +102,9 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", _ASCII)
 _TOOL_NAME = re.compile(r"[A-Z][A-Za-z]{1,31}", _ASCII)
 DEFAULT_CLAUDE_SESSION_CMD = "claude-session"
 DEFAULT_AGENT_SPAWN_CMD = "agent-spawn"
+DEFAULT_REVIEW_RUN_CMD = "review-run"
+# The record sources ``harness.records`` may list (interface, Record enrichment, Sources).
+RECORD_SOURCES = ("agent-spawn", "review-run")
 _CMD_NAME = re.compile(r"[A-Za-z0-9._/+-]{1,256}", _ASCII)
 # Starts with a letter or digit and holds no "..": the name is a path-like actor part.
 _ME_NAME = re.compile(r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._@/-]{0,63}", _ASCII)
@@ -320,6 +323,15 @@ def _choice(*names: str) -> BeforeValidator:
     return BeforeValidator(check)
 
 
+def _item_choice(*names: str) -> Callable[[object], str]:
+    def check(value: object) -> str:
+        if not isinstance(value, str) or value not in names:
+            _fail()
+        return value
+
+    return check
+
+
 def _duration(
     key: str,
     maximum: timedelta,
@@ -435,9 +447,19 @@ class HarnessSettings(_Model):
     claude_session_cmd: Annotated[str, _text(maximum=256, pattern=_CMD_NAME)] = (
         DEFAULT_CLAUDE_SESSION_CMD
     )
-    # Binding A command name of agent-spawn: only ``retro run --mode interactive`` and the cleanup
-    # of its agents call it. An exec-bearing key, like ``claude_session_cmd``.
+    # Binding A command name of agent-spawn: ``retro run --mode interactive``, the cleanup of its
+    # agents and the opt-in record collection (``records``) call it. An exec-bearing key, like
+    # ``claude_session_cmd``.
     agent_spawn_cmd: Annotated[str, _text(maximum=256, pattern=_CMD_NAME)] = DEFAULT_AGENT_SPAWN_CMD
+    # Binding A command name of review-run: only the opt-in record collection (``records``) and
+    # ``validate --probe`` call it (1.x, Record enrichment). An exec-bearing key.
+    review_run_cmd: Annotated[str, _text(maximum=256, pattern=_CMD_NAME)] = DEFAULT_REVIEW_RUN_CMD
+    # The record sources ``ingest`` collects; empty (the default) means no program is called for
+    # enrichment. A later drop-in's list replaces the earlier one (``_merge`` appends only under
+    # ``hooks``). Order and uniqueness are the user's; the collection runs agent-spawn first.
+    records: Annotated[
+        tuple[str, ...], _items(_item_choice(*RECORD_SOURCES), maximum=len(RECORD_SOURCES))
+    ] = ()
 
 
 class ModelPrice(_Model):
@@ -771,8 +793,8 @@ class Settings(_Model):
     placeholders until ``resolve_settings`` fills them.
 
     Under an unsafe config (``LoadedConfig.issues`` not empty) the exec-bearing keys
-    (``harness.claude_session_cmd``, ``harness.agent_spawn_cmd``, ``hooks``,
-    ``retro.plugin_dirs``, ``retro.permission_profile``) are still applied here.
+    (``harness.claude_session_cmd``, ``harness.agent_spawn_cmd``, ``harness.review_run_cmd``,
+    ``hooks``, ``retro.plugin_dirs``, ``retro.permission_profile``) are still applied here.
     """
 
     # A command that executes these keys must not honor them while ctx.config_issues is

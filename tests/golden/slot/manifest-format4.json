@@ -1,0 +1,86 @@
+{
+  "coverage": {
+    "digest_bytes": 2310,
+    "items_kept": 18,
+    "items_total": 18,
+    "sessions": [
+      {
+        "dropped": {
+          "session_cap": 0,
+          "total_cap": 0
+        },
+        "items_kept": 18,
+        "items_total": 18,
+        "ref": "s1"
+      }
+    ]
+  },
+  "digest_format": 4,
+  "digest_sha256": "da0563ef166bb0e01315b5c11f195cadd0421a889ddb2a2eb81eb1cb0070e9b7",
+  "finding_categories": [
+    "went_well",
+    "went_badly",
+    "friction",
+    "cost"
+  ],
+  "item_kinds": [
+    "prompt",
+    "assistant",
+    "tool_call",
+    "tool_error",
+    "denial",
+    "interruption",
+    "rejection",
+    "compaction",
+    "subagent",
+    "turn",
+    "outcome",
+    "agent_error"
+  ],
+  "limits": {
+    "max_candidates": 20,
+    "max_findings": 50,
+    "text_limits": {
+      "detail": 1500,
+      "proposal": 1500,
+      "summary": 2000,
+      "target_hint": 200,
+      "title": 120
+    }
+  },
+  "retro_id": "ra-abcdefgh",
+  "run_token": "tttttttttttttttt-_ZZZZZZZZZZZZZZ",
+  "sessions": [
+    {
+      "csession_id": "cs-abcdefgh",
+      "items": [
+        "s1.i001",
+        "s1.i002",
+        "s1.i003",
+        "s1.i004",
+        "s1.i005",
+        "s1.i006",
+        "s1.i007",
+        "s1.i008",
+        "s1.i009",
+        "s1.i010",
+        "s1.i011",
+        "s1.i012",
+        "s1.i013",
+        "s1.i014",
+        "s1.i015",
+        "s1.i016",
+        "s1.i017",
+        "s1.i018"
+      ],
+      "ref": "s1"
+    }
+  ],
+  "target_classes": [
+    "skill",
+    "instructions_file",
+    "config",
+    "permission_profile",
+    "workflow"
+  ]
+}

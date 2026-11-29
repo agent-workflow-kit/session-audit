@@ -1,0 +1,48 @@
+{
+  "already_running": false,
+  "complete": true,
+  "dry_run": false,
+  "files": {
+    "changed": 0,
+    "excluded": 0,
+    "new": 1,
+    "remaining": 0,
+    "rewritten": 0,
+    "seen": 1,
+    "unchanged": 0,
+    "unsafe": 0,
+    "vanished": 0
+  },
+  "files_deferred": false,
+  "harness": {
+    "captured": 0,
+    "enabled": false,
+    "errors": 0,
+    "matched": 0
+  },
+  "lines": {
+    "errors": 0,
+    "oversized": 0,
+    "parsed": 1,
+    "unknown": 0
+  },
+  "records": {
+    "agent_spawn": {
+      "captured": 2,
+      "errors": 0,
+      "listed": 2,
+      "state": "ok"
+    },
+    "review_run": {
+      "captured": 0,
+      "errors": 0,
+      "listed": 0,
+      "state": "off"
+    }
+  },
+  "sessions": {
+    "new": 1,
+    "updated": 0
+  },
+  "warnings": []
+}

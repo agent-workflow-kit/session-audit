@@ -23,7 +23,9 @@ from .fake_agent_spawn import (
     dry_run_doc,
     error_doc,
     exit_of,
+    list_doc,
     result_doc,
+    run_doc,
     show_doc,
     step,
     teardown_doc,
@@ -77,6 +79,38 @@ def test_every_builder_makes_a_valid_document() -> None:
             result_doc(outcome, phase="launch", end_reason=reason[outcome]),
             "agent-spawn/cli/launch.json",
         )
+
+
+def test_the_list_and_run_builders_make_valid_documents() -> None:
+    validate(list_doc(), "agent-spawn/cli/list.json")
+    validate(list_doc([agent_doc(status="parked")]), "agent-spawn/cli/list.json")
+    runs = [run_doc(1), run_doc(2, outcome=None), run_doc(3, claude_session_id=None, cost_usd=None)]
+    validate(show_doc(agent_doc(status="parked"), runs=runs), "agent-spawn/cli/show.json")
+    with pytest.raises(ValidationError):  # the pinned list schema has no other top-level member
+        validate({**list_doc(), "next": None}, "agent-spawn/cli/list.json")
+
+
+def test_the_fake_lists_with_the_calls_the_collection_makes(tmp_path: Path) -> None:
+    fake = FakeAgentSpawn(tmp_path)
+    fake.script("list", step(list_doc([agent_doc(status="parked")])))
+    argv = ["list", "--no-liveness"]
+    for status in ("launching", "live", "parked", "tearing_down", "torn_down"):
+        argv += ["--status", status]
+    done = call(fake, *argv, "--since", "400d", "--json")
+    assert done.ok and json.loads(done.stdout)["liveness_checked"] is False
+    assert call(fake, "list", "--status", "gone", "--json").returncode == 2  # a status that is none
+    assert call(fake, "list", "--since", "soon", "--json").returncode == 2
+    assert call(fake, "list", "--stat", "live", "--json").returncode == 2  # no abbreviations
+    assert fake.keys() == ["list", "<usage>", "<usage>", "<usage>"]
+    fake.assert_outputs_valid()
+
+
+def test_a_list_step_the_real_program_could_not_produce_is_refused(tmp_path: Path) -> None:
+    fake = FakeAgentSpawn(tmp_path)
+    with pytest.raises(AssertionError):  # list never ends with 10
+        fake.script("list", step(error_doc("not_found"), exit=10))
+    with pytest.raises(ValidationError):
+        fake.script("list", step({"agents": [{}]}))
 
 
 def test_a_dry_run_carries_claude_sessions_plan_verbatim() -> None:

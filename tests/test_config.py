@@ -16,6 +16,7 @@ import yaml
 
 from session_audit.config import (
     BUNDLED_PRICES,
+    DEFAULT_REVIEW_RUN_CMD,
     MAX_DROPINS,
     MAX_FILE_BYTES,
     LoadedConfig,
@@ -187,6 +188,31 @@ def test_drop_ins_merge_in_lexical_order_maps_merge_lists_replace_hooks_append()
     assert [h.cmd for h in s.hooks.post_retro] == ["one", "two", "three"]
 
 
+def test_records_default_to_none_and_the_review_run_command_to_review_run() -> None:
+    s = ok(tree())
+    assert s.harness.records == ()
+    assert s.harness.review_run_cmd == "review-run" == DEFAULT_REVIEW_RUN_CMD
+    assert s.harness.agent_spawn_cmd == "agent-spawn"
+
+
+def test_records_and_the_review_run_command_are_applied() -> None:
+    gw = tree()
+    write(gw, "harness: {records: [review-run, agent-spawn], review_run_cmd: /opt/rr}\n")
+    s = ok(gw)
+    assert s.harness.records == ("review-run", "agent-spawn")  # order kept; collection orders it
+    assert s.harness.review_run_cmd == "/opt/rr"
+
+
+def test_a_later_drop_in_replaces_the_records_list_and_an_empty_list_clears_it() -> None:
+    gw = tree()
+    write(gw, "harness: {records: [agent-spawn, review-run]}\n")
+    gw.add_dir(DROPINS, mode=0o700)
+    write(gw, "harness: {records: [review-run]}\n", f"{DROPINS}/10-a.yaml")
+    assert ok(gw).harness.records == ("review-run",)
+    write(gw, "harness: {records: []}\n", f"{DROPINS}/20-b.yaml")
+    assert ok(gw).harness.records == ()
+
+
 def test_a_later_drop_in_wins_a_scalar_and_can_clear_the_schedule() -> None:
     gw = tree()
     write(gw, "schedule:\n  retro:\n    scope:\n      since: 7d\n")
@@ -323,6 +349,20 @@ BAD = [
     ("harness: {enabled: off}", "harness.enabled"),
     ("harness: {enabled: maybe}", "harness.enabled"),
     ("harness: {claude_session_cmd: 'a b'}", "harness.claude_session_cmd"),
+    ("harness: {review_run_cmd: 'a b'}", "harness.review_run_cmd"),
+    ("harness: {review_run_cmd: ''}", "harness.review_run_cmd"),
+    ("harness: {review_run_cmd: 5}", "harness.review_run_cmd"),
+    ('harness: {review_run_cmd: "x\\n"}', "harness.review_run_cmd"),
+    ("harness: {records: [agent-spawn, agent-spawn]}", "harness.records"),
+    ("harness: {records: [claude-session]}", "harness.records"),
+    ("harness: {records: [Agent-Spawn]}", "harness.records"),
+    ("harness: {records: [agent-spawn, review-run, agent-spawn]}", "harness.records"),
+    ("harness: {records: agent-spawn}", "harness.records"),
+    ("harness: {records: {agent-spawn: true}}", "harness.records"),
+    ("harness: {records: [true]}", "harness.records"),
+    ("harness: {records: [null]}", "harness.records"),
+    ("harness: {records: [[agent-spawn]]}", "harness.records"),
+    ("harness: {records: null}", "harness.records"),
     ("cost: {mismatch_margin: 1.5}", "cost.mismatch_margin"),
     ("cost: {mismatch_margin: .nan}", "cost.mismatch_margin"),
     ("cost: {mismatch_margin: .inf}", "cost.mismatch_margin"),
