@@ -114,7 +114,7 @@ def resolution(store: Store, state: str, reason: str | None) -> dict[str, publis
     return {row.id: publish.Resolution(row, state, reason)}
 
 
-# --- the claim -----------------------------------------------------------------------------------------
+# --- the claim -----------------------------------------------------------------------------------
 
 
 def test_a_claim_inserts_a_sending_row_with_a_lease_and_every_hash(store: Store) -> None:
@@ -163,7 +163,13 @@ def test_two_claims_at_once_send_for_exactly_one(tmp_path: Path) -> None:
         results: list[object] = []
         barrier = threading.Barrier(4)
 
-        def work(me: int) -> None:
+        def work(
+            me: int,
+            first_gateway: ProcGateway = first_gateway,
+            directory: str = directory,
+            barrier: threading.Barrier = barrier,
+            results: list[object] = results,
+        ) -> None:
             gateway = ProcGateway(me, f"s{me}")
             gateway.clock = first_gateway.clock  # type: ignore[attr-defined]
             gateway.running = first_gateway.running  # type: ignore[attr-defined]
@@ -235,7 +241,7 @@ def test_the_claim_waits_at_most_the_busy_budget_for_the_write_lock(
     assert store.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30_000
 
 
-# --- dead rows ---------------------------------------------------------------------------------------
+# --- dead rows -----------------------------------------------------------------------------------
 
 
 def test_a_dead_row_without_a_resolution_is_already_running_and_untouched(store: Store) -> None:
@@ -312,7 +318,7 @@ def test_a_canceled_row_that_never_sent_does_not_count_against_the_limit(store: 
     assert claim(store, per_day=1).id.startswith("pb-")
 
 
-# --- start_send, renew_for_send, finish ----------------------------------------------------------------
+# --- start_send, renew_for_send, finish ----------------------------------------------------------
 
 
 def test_send_started_at_is_set_once_by_the_holder(store: Store) -> None:
@@ -343,8 +349,8 @@ def test_renew_for_send_needs_the_lease_and_enough_of_it(store: Store) -> None:
 
 @pytest.mark.parametrize(
     ("state", "reason", "ref"),
-    [("published", None, "https://x/y"), ("failed", "not_sent", None), ("unknown", "command_timeout", None),
-     ("canceled", "audit_failed", None)],
+    [("published", None, "https://x/y"), ("failed", "not_sent", None),
+     ("unknown", "command_timeout", None), ("canceled", "audit_failed", None)],
 )  # fmt: skip
 def test_finish_writes_the_final_state_once_and_clears_the_lease(
     store: Store, state: str, reason: str | None, ref: str | None
@@ -390,7 +396,7 @@ def test_the_lease_target_only_touches_a_sending_row(store: Store) -> None:
         assert target.holds(conn, claimed.lease.holder) is False
 
 
-# --- ids and target hash ---------------------------------------------------------------------------------
+# --- ids and target hash -------------------------------------------------------------------------
 
 
 def test_new_ids_follow_the_grammar() -> None:

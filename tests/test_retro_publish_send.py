@@ -32,8 +32,6 @@ from .retrohelp import add_retro  # noqa: F401 - re-exported for readers
 from .schemas import validate
 from .storehelp import ClockedGateway
 from .test_retro_publish_dry_run import (
-    DIGEST,
-    KEY,
     OTHER,
     RETRO,
     TARGET,
@@ -363,7 +361,7 @@ def test_a_broken_stderr_refuses_before_the_claim(
     assert result.code == 1 and gw.ran == [] and rows(home) == [] and gw.prompts == []
 
 
-# --- unattended -------------------------------------------------------------------------------------
+# --- unattended ----------------------------------------------------------------------------------
 
 
 def test_yes_with_the_opt_in_and_the_previewed_hash_skips_the_prompt(
@@ -404,7 +402,7 @@ def test_decision_ids_reach_both_audit_records(
     assert [r["decision_id"] for r in audit(home)] == [["gate:1", "d2"]] * 2
 
 
-# --- TOCTOU -----------------------------------------------------------------------------------------
+# --- TOCTOU --------------------------------------------------------------------------------------
 
 
 def test_an_artifact_altered_after_the_confirmation_is_payload_changed_and_nothing_is_sent(
@@ -515,7 +513,7 @@ def test_the_store_locked_for_five_seconds_is_store_unwritable_with_nothing_stor
     assert details["retryable"] is True and gw.ran == [] and rows(home) == []
 
 
-# --- outcomes -----------------------------------------------------------------------------------------
+# --- outcomes ------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -720,7 +718,7 @@ def test_a_stdout_failure_after_the_send_changes_neither_state_nor_exit_code(
     assert rows(home)[0]["state"] == "published" and len(audit(home)) == 2
 
 
-# --- cancelled before the send -----------------------------------------------------------------------
+# --- cancelled before the send -------------------------------------------------------------------
 
 
 def test_an_attempted_record_that_cannot_be_written_sends_nothing(
@@ -785,7 +783,7 @@ def test_a_program_made_unsafe_after_the_confirmation_is_canceled_target_unsafe(
     assert attempted["result"] == "attempted"
 
 
-# --- crash points ------------------------------------------------------------------------------------
+# --- crash points --------------------------------------------------------------------------------
 
 
 def crash_then_rerun(
@@ -907,7 +905,7 @@ def test_the_daily_limit_counts_started_and_live_rows_and_not_canceled_ones(
     assert details["limit"] == 2 and len(gw.ran) == 2
 
 
-# --- the file target ---------------------------------------------------------------------------------
+# --- the file target -----------------------------------------------------------------------------
 
 
 def notes_dir(home: Path) -> Path:
@@ -1100,7 +1098,7 @@ def test_a_file_row_of_a_changed_target_is_unknown_without_touching_the_director
     assert sorted(p.name for p in notes.iterdir()) == before and list(other.iterdir()) == []
 
 
-# --- what the records may hold ------------------------------------------------------------------------
+# --- what the records may hold -------------------------------------------------------------------
 
 
 def test_no_payload_text_argv_path_or_ref_reaches_the_audit_log_or_the_store(

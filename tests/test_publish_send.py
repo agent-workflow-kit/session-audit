@@ -1,5 +1,5 @@
-"""The senders of ``retro publish`` (issue #42, step 3): ``send_command`` with a fake command and the
-real gateway, the exit mapping with scripted results, ``parse_ref``, ``send_file`` and
+"""The senders of ``retro publish`` (issue #42, step 3): ``send_command`` with a fake command and
+the real gateway, the exit mapping with scripted results, ``parse_ref``, ``send_file`` and
 ``resolve_file``. Processes started here are recorded by pid and killed by exactly that pid."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import stat
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -77,7 +77,7 @@ def reap(numbers: list[int]) -> None:
             os.kill(number, signal.SIGKILL)  # an exact pid this test saw the command write
 
 
-# --- the real command ------------------------------------------------------------------------------
+# --- the real command ----------------------------------------------------------------------------
 
 
 def test_the_command_gets_the_exact_argv_stdin_cwd_umask_and_a_scrubbed_environment(
@@ -222,7 +222,7 @@ def test_a_forged_argument_in_the_payload_never_reaches_argv(tmp_path: Path) -> 
     assert recorded(tmp_path)["argv"][1:] == ["--channel", "retros"]
 
 
-# --- the mapping with scripted results (the fake gateway) ---------------------------------------------
+# --- the mapping with scripted results (the fake gateway) ----------------------------------------
 
 
 def scripted(result: CallResult) -> tuple[FakeGateway, pt.SendResult]:
@@ -263,7 +263,7 @@ def test_only_an_exit_zero_with_complete_stdin_is_published() -> None:
     assert (sent.state, sent.ref) == ("published", "r1")
 
 
-# --- the files --------------------------------------------------------------------------------------
+# --- the files -----------------------------------------------------------------------------------
 
 
 def fake_dir(path: str = "/notes") -> tuple[FakeGateway, Any]:
@@ -419,14 +419,14 @@ class Shortening:
 
 def test_partial_writes_are_looped_until_the_whole_payload_is_written() -> None:
     gateway, handle = fake_dir()
-    result = pt.send_file(gateway, Shortening(handle, None), RETRO, PUB, b"0123456789")
+    result = pt.send_file(gateway, cast(Any, Shortening(handle, None)), RETRO, PUB, b"0123456789")
     assert result.state == "published"
     assert gateway.files[f"/notes/{RETRO}-{PUB}.md"].data == b"0123456789"
 
 
 def test_a_write_failure_is_write_failed_and_the_temp_is_removed() -> None:
     gateway, handle = fake_dir()
-    result = pt.send_file(gateway, Shortening(handle, 1), RETRO, PUB, b"0123456789")
+    result = pt.send_file(gateway, cast(Any, Shortening(handle, 1)), RETRO, PUB, b"0123456789")
     assert (result.state, result.reason) == ("failed", "write_failed")
     assert not [p for p in gateway.files if p.startswith("/notes/")]
 
@@ -441,7 +441,10 @@ def test_a_writer_that_writes_nothing_is_write_failed() -> None:
             return Stuck(self._inner.create_exclusive(name, mode))
 
     gateway, handle = fake_dir()
-    assert pt.send_file(gateway, Handle(handle, None), RETRO, PUB, b"abc").reason == "write_failed"
+    assert (
+        pt.send_file(gateway, cast(Any, Handle(handle, None)), RETRO, PUB, b"abc").reason
+        == "write_failed"
+    )
     assert not [p for p in gateway.files if p.startswith("/notes/")]
 
 
@@ -453,7 +456,7 @@ def test_a_failed_create_is_write_failed_for_a_hostile_id() -> None:
         pt.send_file(gateway, handle, RETRO, "pb-../../x", b"x")
 
 
-# --- resolving a dead file row ----------------------------------------------------------------------
+# --- resolving a dead file row -------------------------------------------------------------------
 
 
 def sha(data: bytes) -> str:
