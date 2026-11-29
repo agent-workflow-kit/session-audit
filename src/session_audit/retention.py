@@ -670,6 +670,7 @@ def retro_sessions(
     cutoff = now_ms - ms(RETRO_SESSION_MAX_AGE)
     marks = ",".join("?" * len(CLEANUP_SETTLED))
     after = ""
+    has_agents = _has_table(conn, "retro_agents")  # absent before migration 4000
     while True:
         rows = conn.execute(
             "SELECT csession_id, project_dir, created_at FROM retro_sessions "
@@ -682,12 +683,12 @@ def retro_sessions(
         old = [r[0] for r in rows if r[2] < cutoff or not roots.holds(r[1])]
         if transaction is None or not old:
             report.tables["retro_sessions"] += len(
-                [c for c in old if not _held_by_pending_agent(conn, c)]
+                [c for c in old if not (has_agents and _held_by_pending_agent(conn, c))]
             )
             continue
         with transaction() as tx:
             for csession_id in old:
-                if _held_by_pending_agent(tx, csession_id):
+                if has_agents and _held_by_pending_agent(tx, csession_id):
                     continue
                 report.tables["retro_sessions"] += tx.execute(
                     f"DELETE FROM retro_sessions WHERE csession_id = ? "

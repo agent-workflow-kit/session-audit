@@ -236,6 +236,29 @@ def test_prune_dry_run_on_a_store_at_800_counts_zero_rollups(
     assert result.doc["tables"]["rollups"] == 0
 
 
+def test_prune_dry_run_on_a_store_at_800_with_an_old_settled_retro_session(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], _private_environment: Path
+) -> None:
+    """``retro_agents`` exists only from migration 4000: the held-by-pending-agent check must
+    not query it on a store that never took it (a read-only plan migrates nothing)."""
+    home = _private_environment
+    build_store(home, 23, migrations=(M800,))
+    conn = connect(home)
+    try:
+        conn.execute(
+            "INSERT INTO retro_sessions (csession_id, retro_id, csession_dir, project_dir, "
+            "cleanup_state, created_at) VALUES ('c', 'r', '/c', '/p', 'done', 0)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    result = run(capsys, gw, "prune", "--dry-run", "--json")
+    assert result.code == 0, result.err
+    assert result.doc["tables"]["retro_sessions"] == 1
+    assert result.doc["tables"].get("retro_agents", 0) == 0
+    assert ledger(str(state_dir_of(home))) == [800]
+
+
 # --- the read rules -------------------------------------------------------------------------------
 
 
