@@ -5,8 +5,10 @@ nothing, and a store that has not seen migration 4300 is never a crash."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -168,7 +170,7 @@ def test_review_records_go_by_finished_then_escalated_then_created(
     ]
 
 
-def test_a_record_outlives_its_session_and_the_retention_window_is_the_sessions_one(
+def test_the_retention_window_is_the_sessions_one(
     gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
 ) -> None:
     (home / ".config" / "session-audit").mkdir(parents=True, mode=0o700)
@@ -183,6 +185,50 @@ def test_a_record_outlives_its_session_and_the_retention_window_is_the_sessions_
     run = prune(capsys, gw)
     assert run.doc["tables"]["agent_records"] == 1
     assert state(conn, "SELECT agent_id FROM agent_records") == [A[0]]
+
+
+S_OLD = "11111111-1111-4111-8111-111111111111"
+S_NEW = "22222222-2222-4222-8222-222222222222"
+
+
+def add_session(conn: sqlite3.Connection, session: str, last_ingest_at: int) -> None:
+    conn.execute(
+        "INSERT INTO sessions (session_id, project_dir, main_file_id, first_ingest_at, "
+        "last_ingest_at) VALUES (?, 'p', NULL, 0, ?)",
+        (session, last_ingest_at),
+    )
+
+
+def join_run(conn: sqlite3.Connection, agent: str, session: str) -> None:
+    conn.execute(
+        "UPDATE agent_record_runs SET claude_session_id = ? WHERE agent_id = ? AND run = 1",
+        (session, agent),
+    )
+
+
+def test_a_record_outlives_its_session_and_a_session_outlives_its_record(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    (home / ".config" / "session-audit").mkdir(parents=True, mode=0o700)
+    path = home / ".config" / "session-audit" / "config.yaml"
+    path.write_text(
+        "harness:\n  records: [agent-spawn]\nretention:\n  sessions: 10d\n", encoding="utf-8"
+    )
+    path.chmod(0o600)
+    conn = db(home)
+    add_session(conn, S_OLD, NOW_MS - 20 * DAY_MS)  # expired session, joined to a fresh record
+    add_agent(conn, A[0], NOW_MS)
+    join_run(conn, A[0], S_OLD)
+    add_session(conn, S_NEW, NOW_MS)  # fresh session, joined to an expired record
+    add_agent(conn, A[1], NOW_MS - 11 * DAY_MS)
+    join_run(conn, A[1], S_NEW)
+    run = prune(capsys, gw)
+    assert run.code == 0, run.err
+    assert run.doc["tables"]["sessions"] == 1 and run.doc["tables"]["agent_records"] == 1
+    assert state(conn, "SELECT session_id FROM sessions") == [S_NEW]
+    assert state(conn, "SELECT session_id FROM pruned_sessions") == [S_OLD]
+    assert state(conn, "SELECT agent_id FROM agent_records") == [A[0]]
+    assert state(conn, "SELECT DISTINCT agent_id FROM agent_record_runs") == [A[0]]
 
 
 def test_the_retention_deletes_in_pages_and_counts_every_row(
@@ -334,7 +380,7 @@ def test_a_store_without_the_tables_survives_the_retention_functions(
     conn = sqlite3.connect(":memory:")
     report = retention.Report()
     day = timedelta(days=400)
-    settings = retention.Settings(day, day, day, day, (), ZoneInfo("UTC"))
+    settings = retention.Settings(day, day, day, day, (), ZoneInfo("UTC"), ())
     retention.record_rows(conn, None, NOW_MS, settings, report)
     assert report.tables["agent_records"] == 0 and report.tables["review_records"] == 0
 
@@ -345,3 +391,191 @@ def test_the_prune_report_lists_the_two_new_tables(
     code = main(["prune", "--actor", "human:t"], gateway=gw, stdin_is_tty=False)
     out = capsys.readouterr().out
     assert code == 0 and "agent_records=0" in out and "review_records=0" in out
+
+
+# --- keys that are not text, ages that are not numbers ------------------------------------------
+
+BAD_KEY = b"\xff" + b"a" * 10  # 11 bytes (passes the length CHECK), not valid UTF-8
+
+
+def add_bad_keyed(conn: sqlite3.Connection, updated: int) -> None:
+    conn.execute(
+        "INSERT INTO agent_records (agent_id, csession_id, status, mode, ephemeral, created_at, "
+        "updated_at) VALUES (CAST(? AS TEXT), ?, 'torn_down', 'headless', 0, ?, ?)",
+        (BAD_KEY, CS, updated - 1000, updated),
+    )
+    conn.execute(
+        "INSERT INTO agent_record_runs (agent_id, run, csession_id, mode, promoted, "
+        "auto_resumed) VALUES (CAST(? AS TEXT), 1, ?, 'headless', 0, 0)",
+        (BAD_KEY, CS),
+    )
+    conn.execute(
+        "INSERT INTO review_records (run_id, state, mode, skill, repo, pr, created_at, "
+        "finished_at) VALUES (CAST(? AS TEXT), 'done', 'headless', 'review-pr', "
+        "'git.example.com/team/app', 'git.example.com/team/app#1', ?, ?)",
+        (BAD_KEY, updated, updated),
+    )
+
+
+@pytest.mark.parametrize("listed", ["[agent-spawn, review-run]", "[]"])
+def test_a_key_that_is_not_utf8_is_pruned_like_any_other(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path, listed: str
+) -> None:
+    configure(home, listed)
+    conn = db(home)
+    add_bad_keyed(conn, CUTOFF_MS - 1)  # old (unlisted: goes whatever its age)
+    add_agent(conn, A[0], NOW_MS)
+    add_review(conn, R[0], NOW_MS, finished=NOW_MS)
+    dry = prune(capsys, gw, "--dry-run")
+    assert dry.code == 0, dry.err
+    real = prune(capsys, gw)
+    assert real.code == 0, real.err
+    assert real.doc["tables"] == dry.doc["tables"]
+    gone = 1 if listed != "[]" else 2
+    assert real.doc["tables"]["agent_records"] == gone
+    assert real.doc["tables"]["review_records"] == gone
+    left = state(conn, "SELECT CAST(agent_id AS BLOB) FROM agent_records ORDER BY 1")
+    assert BAD_KEY not in left
+    assert state(conn, "SELECT COUNT(*) FROM agent_record_runs") == ([2] if listed != "[]" else [0])
+    assert state(conn, "SELECT CAST(run_id AS BLOB) FROM review_records").count(BAD_KEY) == 0
+
+
+def test_a_non_integer_age_never_survives_and_is_counted_in_the_dry_run(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    configure(home, "[agent-spawn, review-run]")
+    conn = db(home)
+    add_agent(conn, A[0], NOW_MS)
+    add_agent(conn, A[1], NOW_MS)
+    conn.execute("UPDATE agent_records SET updated_at = 'abc' WHERE agent_id = ?", (A[1],))
+    add_review(conn, R[0], NOW_MS, finished=NOW_MS)
+    add_review(conn, R[1], NOW_MS, finished=NOW_MS)
+    conn.execute("UPDATE review_records SET finished_at = 'abc' WHERE run_id = ?", (R[1],))
+    dry = prune(capsys, gw, "--dry-run")
+    assert dry.code == 0, dry.err
+    assert dry.doc["tables"]["agent_records"] == 1 and dry.doc["tables"]["review_records"] == 1
+    real = prune(capsys, gw)
+    assert real.doc["tables"] == dry.doc["tables"]
+    assert state(conn, "SELECT agent_id FROM agent_records") == [A[0]]
+    assert state(conn, "SELECT run_id FROM review_records") == [R[0]]
+    assert state(conn, "SELECT DISTINCT agent_id FROM agent_record_runs") == [A[0]]
+
+
+# --- compare-and-delete, the guards and the collect boundary -------------------------------------
+
+
+def apply_with_bump(
+    conn: sqlite3.Connection,
+    listed: tuple[str, ...],
+    bump: Callable[[sqlite3.Connection], object],
+) -> tuple[Any, bool]:
+    """Run the real rule over ``conn`` (autocommit); ``bump`` runs once, inside the first
+    transaction, that is after the page was read and before its DELETE."""
+    from session_audit import retention
+
+    fired: list[bool] = []
+
+    @contextlib.contextmanager
+    def transaction() -> Iterator[sqlite3.Connection]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not fired:
+                fired.append(True)
+                bump(conn)
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    day = timedelta(days=400)
+    settings = retention.Settings(day, day, day, day, (), ZoneInfo("UTC"), listed)
+    report = retention.Report()
+    retention.record_rows(conn, transaction, NOW_MS, settings, report)
+    return report, bool(fired)
+
+
+@pytest.mark.parametrize("listed", [("agent-spawn", "review-run"), ("review-run",)])
+def test_an_agent_whose_age_moved_after_the_read_stays_with_its_runs(
+    gw: TickGateway, home: Path, listed: tuple[str, ...]
+) -> None:
+    conn = db(home)
+    add_agent(conn, A[0], CUTOFF_MS - 10)  # unlisted when listed is only review-run
+    report, fired = apply_with_bump(
+        conn,
+        listed,
+        lambda c: c.execute("UPDATE agent_records SET updated_at = ?", (NOW_MS,)),
+    )
+    assert fired and report.tables["agent_records"] == 0
+    assert state(conn, "SELECT agent_id FROM agent_records") == [A[0]]
+    assert state(conn, "SELECT COUNT(*) FROM agent_record_runs") == [2]
+
+
+@pytest.mark.parametrize("listed", [("agent-spawn", "review-run"), ("agent-spawn",)])
+def test_a_run_whose_age_moved_after_the_read_stays(
+    gw: TickGateway, home: Path, listed: tuple[str, ...]
+) -> None:
+    conn = db(home)
+    add_review(conn, R[0], CUTOFF_MS - 10, finished=CUTOFF_MS - 10)
+    report, fired = apply_with_bump(
+        conn,
+        listed,
+        lambda c: c.execute("UPDATE review_records SET finished_at = ?", (NOW_MS,)),
+    )
+    assert fired and report.tables["review_records"] == 0
+    assert state(conn, "SELECT run_id FROM review_records") == [R[0]]
+
+
+def test_a_store_without_the_run_table_keeps_its_agents(gw: TickGateway, home: Path) -> None:
+    """The child guard: with ``agent_record_runs`` missing the agents are not touched (their
+    runs could not go with them), and the other source is still pruned."""
+    from session_audit import retention
+
+    conn = db(home)
+    add_agent(conn, A[0], CUTOFF_MS - 10)
+    add_review(conn, R[0], CUTOFF_MS - 10)
+    conn.execute("DROP TABLE agent_record_runs")
+    day = timedelta(days=400)
+    settings = retention.Settings(
+        day, day, day, day, (), ZoneInfo("UTC"), ("agent-spawn", "review-run")
+    )
+    report = retention.Report()
+    retention.record_rows(conn, conn_transaction(conn), NOW_MS, settings, report)
+    assert state(conn, "SELECT agent_id FROM agent_records") == [A[0]]
+    assert report.tables["agent_records"] == 0 and report.tables["review_records"] == 1
+
+
+def conn_transaction(
+    conn: sqlite3.Connection,
+) -> Callable[[], contextlib.AbstractContextManager[sqlite3.Connection]]:
+    @contextlib.contextmanager
+    def transaction() -> Iterator[sqlite3.Connection]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    return transaction
+
+
+def test_a_store_without_the_meta_table_prunes_an_unlisted_source_without_crashing(
+    gw: TickGateway,
+) -> None:
+    """The meta guard: a real transaction on a store that has the record table but no ``meta``."""
+    from session_audit import retention
+
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.execute(
+        "CREATE TABLE review_records (run_id TEXT, created_at INTEGER, "
+        "escalated_at INTEGER, finished_at INTEGER)"
+    )
+    conn.execute("INSERT INTO review_records VALUES ('rr-aaaaaaaa', ?, NULL, NULL)", (NOW_MS,))
+    day = timedelta(days=400)
+    settings = retention.Settings(day, day, day, day, (), ZoneInfo("UTC"), ())
+    report = retention.Report()
+    retention.record_rows(conn, conn_transaction(conn), NOW_MS, settings, report)
+    assert report.tables["review_records"] == 1
+    assert state(conn, "SELECT COUNT(*) FROM review_records") == [0]

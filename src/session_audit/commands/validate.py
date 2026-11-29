@@ -568,7 +568,7 @@ def _probe_records(ctx: Context, report: Report) -> None:
     reach its floor, else ``records_unusable``. Always ``ok``: no record state changes ``ok`` or
     the exit code. Under an unsafe config (exec-bearing commands are not honored) nothing is run."""
     listed = ctx.settings.harness.records
-    if ctx.config_error is not None or not listed:
+    if not listed:  # a config that does not parse leaves the default settings: nothing listed
         return
     report.add("probe_records")
     if ctx.config_issues:

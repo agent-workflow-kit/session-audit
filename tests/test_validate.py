@@ -1186,6 +1186,7 @@ def test_probe_runs_only_the_version_of_each_listed_source(
     assert run.code == 0
     record_calls = [c for c in gw.runs if c[0] in {"my-as", "my-rr", "agent-spawn", "review-run"}]
     assert sorted(record_calls) == [["my-as", "--version"], ["my-rr", "--version"]]
+    assert [t for p, t in gw.run_timeouts if p in {"my-as", "my-rr"}] == [10.0, 10.0]
     assert check_of(run.doc, "probe_records") == {
         "name": "probe_records",
         "ok": True,
@@ -1322,6 +1323,18 @@ def test_an_invalid_records_value_is_config_invalid(
     assert run.code == 2
     assert reasons(run.doc)["config"] == "config_invalid"
     assert not {call[0] for call in gw.runs} & {"review-run", "agent-spawn", "my-rr", "my-as"}
+
+
+def test_an_invalid_config_under_probe_prints_no_probe_records_and_runs_no_record_program(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, "harness: {records: [agent-spawn], agent_spawn_cmd: my-as, bogus: 1}\n")
+    good_sources(gw)
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, "--probe")
+    assert run.code == 2
+    assert "probe_records" not in [c["name"] for c in run.doc["checks"]]
+    assert not {call[0] for call in gw.runs} & {"agent-spawn", "my-as", "review-run", "my-rr"}
 
 
 def test_a_safe_config_runs_its_own_claude_session_command(

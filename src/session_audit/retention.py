@@ -129,7 +129,8 @@ class Settings:
     log: timedelta
     roots: tuple[str, ...]
     zone: ZoneInfo
-    records: tuple[str, ...] = ()  # ``harness.records``: the record sources that count
+    records: tuple[str, ...]  # ``harness.records``: the record sources that count (no default:
+    # forgetting it would delete every record row)
 
 
 # --- sessions ---------------------------------------------------------------------------------
@@ -497,13 +498,17 @@ def _record_table(
     cutoff: int,
     listed: bool,
 ) -> None:
-    condition = f"{age} < ?" if listed else "1"
+    # Keys travel as bytes (``CAST(key AS BLOB)`` out, ``CAST(? AS TEXT)`` back in): a key that
+    # is not valid UTF-8 is read and deleted like any other. A listed source's rows go when
+    # their age is before the cutoff or is not an integer (a TEXT age would sort above any number
+    # and never expire).
+    condition = f"({age} < ? OR typeof({age}) <> 'integer')" if listed else "1"
     params: tuple[int, ...] = (cutoff,) if listed else ()
-    after = ""
+    after = b""
     while True:
         rows = conn.execute(
-            f"SELECT {key}, {age} FROM {table} WHERE {key} > ? AND {condition} "
-            f"ORDER BY {key} LIMIT ?",
+            f"SELECT CAST({key} AS BLOB), {age} FROM {table} "
+            f"WHERE {key} > CAST(? AS TEXT) AND {condition} ORDER BY {key} LIMIT ?",
             (after, *params, _PAGE),
         ).fetchall()
         if not rows:
@@ -516,12 +521,13 @@ def _record_table(
             for row_key, stamp in rows:
                 # A row the collection changed since the read (its age moved) stays.
                 gone = tx.execute(
-                    f"DELETE FROM {table} WHERE {key} = ? AND {age} IS ? AND ({condition})",
+                    f"DELETE FROM {table} WHERE {key} = CAST(? AS TEXT) AND {age} IS ? "
+                    f"AND ({condition})",
                     (row_key, stamp, *params),
                 ).rowcount
                 report.tables[table] += gone
                 if gone and child is not None:
-                    tx.execute(f"DELETE FROM {child} WHERE {key} = ?", (row_key,))
+                    tx.execute(f"DELETE FROM {child} WHERE {key} = CAST(? AS TEXT)", (row_key,))
 
 
 # --- retros and digests -----------------------------------------------------------------------

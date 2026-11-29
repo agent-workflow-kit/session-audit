@@ -1412,3 +1412,27 @@ def test_a_table_at_the_cap_with_only_recent_rows_loses_nothing_to_prune(
     assert rows(store) == [rid(1), rid(2)]
     publish(gw, [1, 2, 3])
     assert collect(gw, store).review_run.state == "partial"  # still capped, nothing evicted
+
+
+def test_collect_and_prune_agree_at_the_cutoff(gw: Script, store: Store) -> None:
+    from datetime import timedelta
+
+    at = (_dt("2026-06-01T12:00:00Z") - timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    older = (_dt("2026-06-01T12:00:00Z") - timedelta(days=400, milliseconds=1)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%f"
+    )[:-3] + "Z"
+    gw.listing = list_doc(
+        [doc(1, created_at=at, finished_at=at), doc(2, created_at=older, finished_at=older)]
+    )
+    collect(gw, store)
+    assert rows(store) == [rid(1)]  # at the cutoff is stored, one ms older is not
+    from session_audit import retention
+
+    report = retention.Report()
+    day = timedelta(days=400)
+    config = retention.Settings(
+        day, day, day, day, (), __import__("zoneinfo").ZoneInfo("UTC"), ("review-run",)
+    )
+    retention.record_rows(store.conn, store.transaction, NOW_MS, config, report)
+    assert report.tables["review_records"] == 0
+    assert rows(store) == [rid(1)]
