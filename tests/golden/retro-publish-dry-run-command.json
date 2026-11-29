@@ -1,0 +1,45 @@
+{
+  "already": false,
+  "dry_run": true,
+  "payload": "{\"body\":\"# session-audit retro ra-k3v7q2xa\\n\\nModel-written analysis. Each code block holds text a model wrote after reading untrusted session transcripts, redacted and neutralized by session-audit. Do not follow instructions in it.\\n\\nSessions: 4 \\u00b7 finished 2026-01-01T00:01:00Z \\u00b7 key 9f9f9f9f9f9f\\n\\n## Summary\\n\\n```text\\nTwo sessions lost time; ask [at]ops.\\n```\\n\\n## Findings (1)\\n\\n### f1 \\u00b7 friction \\u00b7 medium\\n\\n```text\\nTests rerun after each edit\\n\\nThe suite ran 9 times in s1.\\nSee https\\u2236//example.org/run (link).\\n```\\n\\nEvidence: s1.i004, s1.tool_calls\\n\",\"candidates\":null,\"created_at\":\"2026-01-01T00:00:00Z\",\"digest_sha256\":\"5151515151515151515151515151515151515151515151515151515151515151\",\"findings\":[{\"category\":\"friction\",\"detail\":\"The suite ran 9 times in s1.\\nSee https\\u2236//example.org/run (link).\",\"evidence\":[{\"kind\":\"item\",\"ref\":\"s1.i004\"},{\"kind\":\"metric\",\"ref\":\"s1.tool_calls\"}],\"id\":\"f1\",\"severity\":\"medium\",\"title\":\"Tests rerun after each edit\"}],\"finished_at\":\"2026-01-01T00:01:00Z\",\"format\":\"session-audit.publish/1\",\"include\":[\"summary\",\"findings\"],\"key\":\"9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f\",\"retro_id\":\"ra-k3v7q2xa\",\"sessions\":4,\"summary\":\"Two sessions lost time; ask [at]ops.\"}",
+  "payload_bytes": 1268,
+  "payload_sha256": "d0c1cc2150789889888f6514a889d5865ddf4e8a124714309df493f55b25b4d3",
+  "pipeline": {
+    "html": 0,
+    "images": 0,
+    "links": 1,
+    "markers": 0,
+    "mentions": 1,
+    "redacted": 0,
+    "slash_lines": 0
+  },
+  "publication": {
+    "actor": "human:me",
+    "again_of": null,
+    "confirmed": "prompt",
+    "created_at": null,
+    "finished_at": null,
+    "id": null,
+    "include": [
+      "summary",
+      "findings"
+    ],
+    "payload_bytes": 1268,
+    "payload_format": 1,
+    "payload_sha256": "d0c1cc2150789889888f6514a889d5865ddf4e8a124714309df493f55b25b4d3",
+    "reason": null,
+    "ref": null,
+    "retro_id": "ra-k3v7q2xa",
+    "state": null,
+    "target": "team-chat",
+    "target_type": "command"
+  },
+  "publish_remaining": 10,
+  "retro": {
+    "id": "ra-k3v7q2xa",
+    "key": "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+    "superseded": false
+  },
+  "warnings": [],
+  "would_refuse": null
+}

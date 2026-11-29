@@ -55,7 +55,9 @@ RUN_SPLIT = "<run split>"
 _SPLIT = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 # a: references of "@" (decimal 64, hex 0x40, &commat), the whole reference with its ";" when
 # present; zeros allowed; not followed by a further digit of the same base.
-_AT_REFERENCE = re.compile(r"&#0*64(?![0-9]);?|&#[xX]0*40(?![0-9A-Fa-f]);?|&[cC][oO][mM][mM][aA][tT];?")
+_AT_REFERENCE = re.compile(
+    r"&#0*64(?![0-9]);?|&#[xX]0*40(?![0-9A-Fa-f]);?|&[cC][oO][mM][mM][aA][tT];?"
+)
 _WWW = re.compile(r"(?<![A-Za-z0-9])([Ww]{3})\.")
 _SLASH_LINE = re.compile(r"(?m)^(?=/)")
 _MARKER = re.compile(r"<U\+[0-9A-F]{4,6}>")

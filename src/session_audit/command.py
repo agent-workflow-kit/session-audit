@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .gateway import Gateway, discard_stream
-from .textsafe import dumps_json, sanitize, show, write_stderr
+from .publishtext import display_safe
+from .textsafe import dumps_json, show, write_stderr
 
 if TYPE_CHECKING:
     from .config import ConfigIssue, Settings
@@ -156,16 +157,22 @@ class Context:
     def stderr_raw(self, line: str) -> None:
         """One line on stderr exactly as given, with no sanitizer: the sanitizer would rewrite the
         tool's own ``<U+XXXX>`` markers and so hide the bytes of a publish body. It is not a way
-        around the sanitizer: a line is refused with ``ValueError``, nothing written, when the
-        sanitizer would change anything in it other than a literal ``<U+`` (so a control, format,
-        surrogate, private-use or unassigned character, a bidi override or a line break never
-        reaches the terminal). ``OSError`` and ``ValueError`` of a broken stderr propagate (the
-        caller decides: before the claim it refuses, after it the outcome stands)."""
-        # A tool marker holds the ASCII ``<U+``, the one thing the sanitizer rewrites in kept text.
-        plain = line.replace("<U+", "<")
-        if sanitize(plain) != plain:
-            raise ValueError("a line of raw stderr holds a character the sanitizer would replace")
+        around the sanitizer: a line is refused with ``ValueError``, nothing written, unless
+        ``publishtext.display_safe`` accepts it (every character is one the sanitizer keeps and
+        every ``<U+`` is a whole marker), so a control, format, surrogate, private-use or
+        unassigned character, a bidi override, a line break or a forged marker never reaches the
+        terminal. ``OSError`` and ``ValueError`` of a broken stderr propagate (the caller decides:
+        before the claim it refuses, after it the outcome stands)."""
+        if not display_safe(line):
+            raise ValueError("a line of raw stderr is not safe to display as it is")
         self.gateway.write_stderr(line + "\n")
+
+    def say_raw(self, line: str) -> None:
+        """One line on stdout exactly as given (the dry run of ``retro publish`` shows the body
+        as it is sent); refused like ``stderr_raw`` with ``ValueError``, nothing written."""
+        if not display_safe(line):
+            raise ValueError("a line of raw output is not safe to display as it is")
+        self.out.write(line + "\n")
 
 
 @dataclass(frozen=True)

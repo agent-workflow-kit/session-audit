@@ -233,9 +233,7 @@ def _ancestor(info: os.stat_result, uid: int) -> None:
         raise _Unsafe
 
 
-def check_directory(
-    gateway: Gateway, path: str, refused: Sequence[str], home: str
-) -> str | None:
+def check_directory(gateway: Gateway, path: str, refused: Sequence[str], home: str) -> str | None:
     """The directory checks (``open_directory`` and close). None when the directory passes."""
     handle, reason = open_directory(gateway, path, refused, home)
     if handle is not None:
@@ -243,9 +241,7 @@ def check_directory(
     return reason
 
 
-def probe_directory(
-    gateway: Gateway, path: str, refused: Sequence[str], home: str
-) -> str | None:
+def probe_directory(gateway: Gateway, path: str, refused: Sequence[str], home: str) -> str | None:
     """``check_directory``, then the one write ``validate`` makes: a temporary file is created, a
     second name is linked to it, and both names are removed. ``link_unsupported`` when the link is
     refused (EPERM, ENOTSUP, ENOSYS, EXDEV), ``target_unsafe`` for any other failure."""

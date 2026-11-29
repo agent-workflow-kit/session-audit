@@ -384,7 +384,17 @@ def test_property_publishing_is_deterministic() -> None:
 
 @pytest.mark.parametrize(
     "line",
-    ["", "plain text", "a <U+200B> b", "<U+0009>", "<U+E0041>", "<U+003C>", f"{LT}b>", "<run split>", "caf\u00e9"],
+    [
+        "",
+        "plain text",
+        "a <U+200B> b",
+        "<U+0009>",
+        "<U+E0041>",
+        "<U+003C>",
+        f"{LT}b>",
+        "<run split>",
+        "caf\u00e9",
+    ],
 )
 def test_display_safe_accepts_what_the_pipeline_can_write(line: str) -> None:
     assert display_safe(line)
@@ -418,8 +428,10 @@ def test_display_safe_rejects_what_the_sanitizer_would_replace_or_forge(line: st
 def test_display_safe_matches_the_sanitizer_on_text_without_markers() -> None:
     rng = random.Random(4206)
     for _ in range(2000):
-        text = "".join(chr(rng.choice([0x41, 0x20, 0x7F, 0x200B, 0x202E, 0xE9, 0x301, 0x9, 0xA]))
-                       for _ in range(rng.randint(0, 8)))
+        text = "".join(
+            chr(rng.choice([0x41, 0x20, 0x7F, 0x200B, 0x202E, 0xE9, 0x301, 0x9, 0xA]))
+            for _ in range(rng.randint(0, 8))
+        )
         assert display_safe(text) == (sanitize(text) == text)
 
 
@@ -468,8 +480,10 @@ def test_split_runs_in_the_boundary_case() -> None:
 def test_property_no_content_line_can_close_its_fence() -> None:
     rng = random.Random(4207)
     for _ in range(1500):
-        parts = [rng.choice(["`", "~", "``", "```", "a", "\n", " ", "~~~"]) * rng.randint(0, 40)
-                 for _ in range(rng.randint(0, 6))]
+        parts = [
+            rng.choice(["`", "~", "``", "```", "a", "\n", " ", "~~~"]) * rng.randint(0, 40)
+            for _ in range(rng.randint(0, 6))
+        ]
         text = "".join(parts)
         marks, content = fence(text)
         char = marks[0]

@@ -1904,6 +1904,393 @@
       ],
       "description": "Why a publication is failed, unknown or canceled (interface, Retro publish, Idempotency); a published row has none."
     },
+    "publish_pipeline": {
+      "type": "object",
+      "properties": {
+        "redacted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mentions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "html": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "images": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "links": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "slash_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "markers": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "redacted",
+        "mentions",
+        "html",
+        "images",
+        "links",
+        "slash_lines",
+        "markers"
+      ],
+      "additionalProperties": false,
+      "description": "How many times each step of the publish text pipeline changed model text (interface, Retro publish, Text pipeline): redacted (markers written), mentions (@ and its references), html (<), images (![), links (://, ]( and www.), slash_lines (a leading space added) and markers (<U+XXXX> written by the sanitizer)."
+    },
+    "publication": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retro_id": {
+          "$ref": "defs.json#/$defs/retro_id"
+        },
+        "target": {
+          "$ref": "defs.json#/$defs/publish_target_name"
+        },
+        "target_type": {
+          "enum": [
+            "command",
+            "file"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_state"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload_sha256": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "payload_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "payload_format": {
+          "const": 1
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "summary",
+              "findings",
+              "candidates"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "again_of": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/actor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confirmed": {
+          "enum": [
+            "prompt",
+            "yes"
+          ]
+        },
+        "ref": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9._~:/?#@!$&'()*+,;=%\\[\\]-]{1,512}(?![\\s\\S])",
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "retro_id",
+        "target",
+        "target_type",
+        "state",
+        "reason",
+        "payload_sha256",
+        "payload_bytes",
+        "payload_format",
+        "include",
+        "again_of",
+        "actor",
+        "confirmed",
+        "ref",
+        "created_at",
+        "finished_at"
+      ],
+      "additionalProperties": false,
+      "description": "A publication (the retro_publications row without its lease and hashes of the target). For a dry run id, state, created_at and finished_at are null and actor and confirmed are what a run would record; ref is the command's own text (grammar-checked, untrusted)."
+    },
+    "publish_payload": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": "session-audit.publish/1"
+        },
+        "retro_id": {
+          "$ref": "defs.json#/$defs/retro_id"
+        },
+        "key": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "digest_sha256": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "created_at": {
+          "$ref": "defs.json#/$defs/timestamp"
+        },
+        "finished_at": {
+          "$ref": "defs.json#/$defs/timestamp"
+        },
+        "sessions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "summary",
+              "findings",
+              "candidates"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 1048576,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "findings": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "defs.json#/$defs/finding_id"
+                  },
+                  "category": {
+                    "$ref": "defs.json#/$defs/category"
+                  },
+                  "severity": {
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high"
+                    ]
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "detail": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "defs.json#/$defs/evidence"
+                    },
+                    "minItems": 1,
+                    "maxItems": 8
+                  }
+                },
+                "required": [
+                  "id",
+                  "category",
+                  "severity",
+                  "title",
+                  "detail",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 50
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidates": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "defs.json#/$defs/candidate_id"
+                  },
+                  "target_class": {
+                    "$ref": "defs.json#/$defs/target_class"
+                  },
+                  "risk": {
+                    "enum": [
+                      "high",
+                      "medium"
+                    ]
+                  },
+                  "target_hint": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "proposal": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "findings": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "defs.json#/$defs/finding_id"
+                    },
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "id",
+                  "target_class",
+                  "risk",
+                  "target_hint",
+                  "proposal",
+                  "findings"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 20
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1048576,
+          "x-untrusted": true
+        }
+      },
+      "required": [
+        "format",
+        "retro_id",
+        "key",
+        "digest_sha256",
+        "created_at",
+        "finished_at",
+        "sessions",
+        "include",
+        "summary",
+        "findings",
+        "candidates",
+        "body"
+      ],
+      "additionalProperties": false,
+      "description": "The payload of a command target, format 1 (interface, Retro publish, Payload): what the command reads on stdin. summary, title, detail, target_hint, proposal and body are untrusted model text, already redacted and neutralized; body is also fenced, the other fields are not."
+    },
     "ingest_files": {
       "type": "object",
       "properties": {

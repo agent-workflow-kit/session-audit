@@ -1,5 +1,6 @@
 """The target checks of ``retro publish`` (interface, Retro publish, Targets), over the in-memory
-file tree: each rule of the command checks and of the directory checks, and the ``validate`` probe."""
+file tree: each rule of the command checks and of the directory checks, and the ``validate``
+probe."""
 
 from __future__ import annotations
 
@@ -155,7 +156,9 @@ def test_a_home_relative_path_argument_is_expanded_and_checked() -> None:
     assert cmd(gw, "/usr/bin/post", "~/s.py") == "target_unsafe"
 
 
-def test_a_path_argument_that_does_not_exist_is_unsafe_and_other_arguments_are_not_checked() -> None:
+def test_a_path_argument_that_does_not_exist_is_unsafe_and_other_arguments_are_not_checked() -> (
+    None
+):
     gw = tree()
     assert cmd(gw, "/usr/bin/post", "/nope") == "target_unsafe"
     assert cmd(gw, "/usr/bin/post", "--channel", "/nope", "relative", "~user/x") is None
@@ -251,7 +254,9 @@ def test_a_directory_of_another_user_or_of_root_is_unsafe() -> None:
     gw.files["/home/me/notes/retros"].uid = 2000
     assert directory(gw, "/home/me/notes/retros") == "target_unsafe"
     gw.files["/home/me/notes/retros"].uid = ROOT
-    assert directory(gw, "/home/me/notes/retros") == "target_unsafe"  # the target must be the user's
+    assert (
+        directory(gw, "/home/me/notes/retros") == "target_unsafe"
+    )  # the target must be the user's
 
 
 def test_an_ancestor_owned_by_root_is_allowed_and_by_another_user_is_not() -> None:
@@ -362,7 +367,10 @@ def test_the_refused_list_names_every_location_of_the_interface() -> None:
         "/cfg",
     ]
     unset = refused_directories(
-        {"CLAUDE_CONFIG_DIR": "relative"}, HOME, state_directory="/st", config_directory="/co",
+        {"CLAUDE_CONFIG_DIR": "relative"},
+        HOME,
+        state_directory="/st",
+        config_directory="/co",
         transcript_roots=(),
     )
     assert "relative" not in unset and "/cfg" not in unset
