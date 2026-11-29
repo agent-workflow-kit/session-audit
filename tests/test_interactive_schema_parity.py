@@ -41,7 +41,9 @@ def copies(marker: str) -> list[tuple[str, list[str]]]:
 
 
 def test_the_stored_reasons_of_every_schema_copy_include_agent_spawn_error() -> None:
-    found = copies("runner_lost")  # the reasons a stored retro can carry
+    # The reasons a stored retro can carry; the publication reasons (retro publish, #42) also hold
+    # runner_lost but are another enum.
+    found = [(n, v) for n, v in copies("runner_lost") if "stdin_incomplete" not in v]
     assert len(found) >= 5
     for name, values in found:
         assert "agent_spawn_error" in values, name
