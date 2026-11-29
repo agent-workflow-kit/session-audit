@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "session-audit/log.json",
   "title": "session-audit log.jsonl record",
-  "description": "One record per completed ingest, per retro state change, per retro deleted and per prune. Hash-only: never transcript text, model text or a path from a transcript. Refusals, dry runs and failed commands write nothing.",
+  "description": "One record per completed ingest, per retro state change, per retro deleted, per prune and per rollup pass that rolled something. Hash-only: never transcript text, model text or a path from a transcript. Refusals, dry runs and failed commands write nothing.",
   "oneOf": [
     {
       "type": "object",
@@ -230,6 +230,49 @@
         "action",
         "tables",
         "recovered"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "$ref": "defs.json#/$defs/timestamp_ms"
+        },
+        "actor": {
+          "$ref": "defs.json#/$defs/actor"
+        },
+        "action": {
+          "const": "rollup"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vacuumed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ts",
+        "actor",
+        "action",
+        "complete",
+        "sessions",
+        "events",
+        "rows",
+        "vacuumed"
       ],
       "additionalProperties": false
     }

@@ -3,7 +3,7 @@
 # order (maps merge, hook lists append). Every key is optional; the values below
 # are the defaults. Keys with no fixed default are shown commented out.
 # Durations: a number of seconds or a string such as 300s, 20m (no unit = seconds,
-# zero is refused); keys that name days (retention.*, and since/until of
+# zero is refused); keys that name days (retention.*, rollup.after, and since/until of
 # schedule.retro.scope) also accept d, e.g. 400d. There is no h unit: write 60m.
 # Sizes: whole bytes, or a whole number with B, KB or MB (1 KB = 1024 bytes); no fraction, no zero.
 # Unknown keys are refused. Schema: schemas/config.json.
@@ -61,6 +61,17 @@ retention:
   digests: 7d
   # log.jsonl entries.
   log: 90d
+
+# Rollup of old events into 15-minute totals (interface.md, Counting rules 9). Off by default:
+# it replaces per-event rows for good. Every output stays exact; only a usage --since/--until
+# bound inside a rolled-up 15-minute bucket is rounded to the bucket's slot (and reported).
+# A session rolls up only when it is older than after and its transcripts are gone from disk.
+# With after at or above retention.sessions a session is pruned before it can be rolled.
+# The rollup command runs a pass whatever enabled says; enabled makes the daily prune run one.
+# rollup:
+#   enabled: false
+#   after: 30d
+#   budget: 120s
 
 limits:
   # Retro runs started per day. A retro waiting on its pre-retro hook holds a place; vetoed,

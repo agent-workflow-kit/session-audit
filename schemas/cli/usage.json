@@ -209,6 +209,10 @@
     "truncated": {
       "type": "boolean"
     },
+    "window_rounded": {
+      "type": "boolean",
+      "description": "True when a --since or --until bound fell between the first and last event of a rolled-up bucket, which was then windowed by its 15-minute slot start. Printed from the release that adds rollup; a reader treats a missing key as false."
+    },
     "store": {
       "$ref": "../defs.json#/$defs/store_fresh"
     }
