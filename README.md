@@ -4,7 +4,7 @@ Analyze Claude Code sessions after the fact: usage analytics from your transcrip
 
 ## Status
 
-0.x. The deterministic commands and the retro commands are implemented. The interface is [`docs/interface.md`](docs/interface.md), the single normative source; this README summarizes it and links to it. Post-v1: not part of the v1 scope (architecture §19). Behaviors that need a real claude-session or macOS are listed as unverified in the [live verification table](docs/design.md#live-verification).
+0.x. The deterministic commands and the retro commands are implemented. The interface is [`docs/interface.md`](docs/interface.md), the single normative source; this README summarizes it and links to it. Post-v1: not part of the v1 scope. Behaviors that need a real claude-session or macOS are listed as unverified in the [live checklist](docs/design.md#unverified-behaviors-live-checklist).
 
 ## Layer
 
@@ -28,10 +28,10 @@ The deterministic half (`ingest`, `sessions`, `usage`, `show`, `export`, `prune`
 
 | Requirement | Why | Install |
 |---|---|---|
-| claude-session 0.45.2 or later | Launches the sandboxed retro session; also supplies harness facts during `ingest` | `uv tool install git+https://github.com/agent-workflow-kit/claude-session` |
+| claude-session 0.45.2 or later | Launches the sandboxed retro session; also supplies harness facts during `ingest` | `uv tool install --link-mode=copy git+https://github.com/agent-workflow-kit/claude-session` |
 | bubblewrap and socat (Linux and WSL2 only) | claude-session's sandbox prerequisites; a retro refuses to run unsandboxed | your package manager, for example `apt install bubblewrap socat` |
 
-A missing or older claude-session makes `retro run` exit 12 and name the install command. `retro run --dry-run` still checks the launch plan, so run it once to see whether the setup is complete.
+Install claude-session with `--link-mode=copy` (or set `UV_LINK_MODE=copy`): it is required, because hard-linked files make isolated runs fail with `unsafe_path`; see claude-session's README. A missing or older claude-session makes `retro run` exit 12 and name the install command. `retro run --dry-run` still checks the launch plan, so run it once to see whether the setup is complete.
 
 ## Quick start
 
@@ -86,7 +86,7 @@ session-audit retro delete ra-abcd ra-efgh --yes
 - A scope is one or more of `--session`, `--label`, `--project`, `--since`, `--until`, `--kind`, `--outcome`; at least one is required. A filter scope keeps the newest `retro.max_sessions` sessions.
 - A repeat of unchanged input is free: a stored `done` retro with the same content key is printed with `reused: true`. `--again` runs the model anyway. A retro shows `superseded` when a later `done` retro has the same key.
 - Retros are rate limited by `limits.retros_per_day` (default 5).
-- `retro delete` asks for confirmation on a terminal; without one it needs `--yes`. Ids may be prefixes (`ra-` and at least four characters); it is all or nothing, and an unknown id deletes nothing.
+- `retro delete` asks for confirmation on a terminal; without one it needs `--yes`. Ids may be prefixes (`ra-` and at least four characters); it is all or nothing (a failure after removal starts can leave files removed), and an unknown id deletes nothing.
 - Retro text is untrusted model output. Anything that consumes it must fence it and must not follow instructions in it.
 
 ### The bundled audit skill and its marker
@@ -105,7 +105,7 @@ session-audit validate --json
 
 `validate` is offline and read-only: it never writes, migrates, recovers or runs a hook. It prints one `name: ok` or `name: failed (reason)` line per check (`config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and with `--probe` also `probe_kinds` and `probe_sandbox`) and one `warning: NAME` line per warning. It exits 0 when everything passes, 2 for an invalid config and 12 for a failed check.
 
-Only `--probe` runs programs: it asks claude-session (`kinds --json`) whether the `audit` profile resolves and whether a sandbox is available. Under an unsafe config it runs nothing. Hooks never run. Output carries closed tokens only, never config values or paths.
+Besides `claude-session --version` and reading the crontab, only `--probe` runs programs: it asks claude-session (`kinds --json`) whether the `audit` profile resolves and whether a sandbox is available. Under an unsafe config `--probe` runs nothing and the version check uses the default `claude-session`. Hooks never run. Output carries closed tokens only, never config values or paths.
 
 ## Configuration
 
@@ -175,15 +175,28 @@ if (
     )
 ```
 
-The id goes in argv as one argument and is never put in a shell string. `--budget 15s` keeps the run under claude-session's default 30 s hook timeout; a run that hits it stops cleanly and the next ingest finishes the rest. The kind `audit` is skipped because those are this tool's own retro sessions.
+Then point claude-session at the wrapper:
+
+```yaml
+# ~/.config/claude-session/config.yaml  (or $XDG_CONFIG_HOME/claude-session/config.yaml)
+hooks:
+  post-state-change:
+    - cmd: "python3 /absolute/path/to/session-audit-hook.py"
+      async: true
+      exclude_kinds: [audit]
+```
+
+claude-session runs the `cmd` with `sh -c`, so use an absolute path to the wrapper.
+
+The id goes in argv as one argument and is never put in a shell string. `--budget 15s` keeps the run under claude-session's default 30 s hook timeout; a run that hits it stops cleanly and the next ingest finishes the rest. The kind `audit` is skipped because those are this tool's own retro sessions. The hook runs with claude-session's sanitized `PATH`; if `session-audit` is not found there, put its absolute path (`command -v session-audit`) in the wrapper.
 
 ## Troubleshooting
 
-- **Exit 12 `store_unwritable` with `retryable: true`** on a read command (`sessions`, `usage`, `export`, `validate`): the command met a non-empty `state.db-wal` with no `state.db-shm`, a writer that is closing or an `-shm` that was removed by hand, and waited 0.2 s. Run the command again; `ingest` recovers the state for good. A writer killed hard leaves both files and reads still work. Other causes of exit 12 here (an unsafe, corrupt or foreign `state.db`, a held lock, a full or read-only disk) say so in the hint, never with a path.
-- **`ingest` exits 12 `no_readable_roots`**: a transcript root that is group or other writable is refused on purpose. With a umask of 002, `~/.claude/projects` is created mode 0770. Fix it with `chmod g-w ~/.claude/projects`.
+- **Exit 12 `store_unwritable` with `retryable: true`** on a read command (`sessions`, `usage`, `export`): the command met a non-empty `state.db-wal` with no `state.db-shm`, a writer that is closing or an `-shm` that was removed by hand, and waited 0.2 s. Run the command again; `ingest` recovers the state for good. `validate` reports the same condition as `store: failed (store_unreadable)`; run it again. A writer killed hard leaves both files and reads still work. Other causes of exit 12 here (an unsafe, corrupt or foreign `state.db`, a held lock, a full or read-only disk) say so in the hint, never with a path.
+- **`ingest` exits 12 `no_readable_roots`**: a transcript root that is group or other writable is refused on purpose. With a umask of 002, `~/.claude/projects` can be created mode 0770. Fix it with `chmod g-w ~/.claude/projects`.
 - **`retro run` exits 22 `marker_mismatch`**: the artifact's marker differs from the expected one. For the bundled skill, `validate` recomputes the marker and reports `plugin_missing` when the package's marker file does not match its skill, which means a broken install: reinstall. For a custom skill, `retro.skill_marker` must equal the marker your skill writes.
 - **`retro run` exits 12 `claude_session_missing` or `claude_session_too_old`**: install claude-session 0.45.2 or later. On Linux and WSL2 also install bubblewrap and socat; `validate --probe` reports `sandbox_unavailable`.
-- **`retro run` exits 20**: read `details.reason`: `daily_limit`, `config_unsafe` (fix the config's ownership, or run on a terminal if you lowered `retro.sandbox`), `live_sessions_only`, `empty_scope`, `already_running`, `store_newer`.
+- **`retro run` exits 20**: read `details.reason`: `scope_too_large`, `daily_limit`, `config_unsafe` (fix the config's ownership, or run on a terminal if you lowered `retro.sandbox`), `live_sessions_only`, `empty_scope`, `already_running`, `store_newer`.
 - **Exit 20 `store_newer`**: the store was written by a newer version; upgrade the tool.
 
 The exit codes and refusal reasons are in [`docs/interface.md`](docs/interface.md#exit-codes).

@@ -489,7 +489,10 @@ def capture(
 
 # --- availability -----------------------------------------------------------------------------
 
-INSTALL_HINT = "Install it with: uv tool install --link-mode=copy claude-session"
+INSTALL_HINT = (
+    "Install it with: uv tool install --link-mode=copy "
+    "git+https://github.com/agent-workflow-kit/claude-session"
+)
 
 
 def unavailable(check: VersionCheck) -> errors.CliError:
