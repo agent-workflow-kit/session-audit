@@ -11,7 +11,7 @@
         "type": "string",
         "minLength": 3,
         "maxLength": 80,
-        "pattern": "^(day|week|month|project|model|kind|entrypoint|tool|session|label=[a-z0-9][a-z0-9_.-]{0,63})(?![\\s\\S])"
+        "pattern": "^(day|week|month|project|model|kind|entrypoint|tool|session|review_repo|review_state|label=[a-z0-9][a-z0-9_.-]{0,63})(?![\\s\\S])"
       },
       "minItems": 1,
       "maxItems": 2

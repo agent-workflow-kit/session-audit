@@ -31,17 +31,23 @@ columns. A violation is one error and leaves the stored row as it was.
 from __future__ import annotations
 
 import collections
+import contextlib
 import enum
+import functools
+import itertools
 import json
 import math
 import re
 import sqlite3
+import sys
+from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from . import asversion, rrversion
 from .csversion import Presence, VersionCheck
+from .derive import format_ms
 from .gateway import CallResult, CallStatus, Gateway
 from .harness import (
     FUTURE_SLACK,
@@ -775,8 +781,13 @@ def _loads(text: str | None) -> Any:
         return None
 
 
+MS_MAX = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z, the last instant ``format_ms`` renders
+
+
 def _is_ms(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1 << 50
+    """A stored instant: an exact int from 1970 to the last renderable millisecond (so a value
+    that passes here always formats; ``_ts`` and every "was it ever set" test share this bound)."""
+    return type(value) is int and 0 <= value <= MS_MAX
 
 
 # --- the failure cache and the rotation cursor ------------------------------------------------
@@ -1179,6 +1190,551 @@ def collect(gateway: Gateway, store: Store, settings: Settings, deadline: float)
     return counts
 
 
+# --- the query-time join (interface, Record enrichment, The join; design E2, E9, E17, E19) ------
+
+SESSION_ID = "session_id"
+CSESSION_ID = "csession_id"
+AGENT_ID = "agent_id"
+BOTH = "both"
+MATCHED = "matched"
+UNMATCHED = "unmatched"
+NOT_COLLECTED = "not_collected"
+SLOT_NAMES = {AGENT_SPAWN: "agent_spawn", REVIEW_RUN: "review_run"}
+COLLECTION_STATES = (SKIPPED, ABSENT, TOO_OLD, FAILED, PARTIAL, OK)
+_STRENGTH = {BOTH: 3, SESSION_ID: 2, AGENT_ID: 2, CSESSION_ID: 1}
+_RECORD_TABLES = {
+    AGENT_SPAWN: ("agent_records", "agent_record_runs"),
+    REVIEW_RUN: ("review_records",),
+}
+
+
+@contextlib.contextmanager
+def _lenient_text(conn: sqlite3.Connection | None) -> Iterator[None]:
+    """Read stored TEXT that is not UTF-8 as replacement characters (which fail every grammar)
+    instead of raising ``OperationalError`` out of the read."""
+    if conn is None:
+        yield
+        return
+    before = conn.text_factory
+    conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
+    try:
+        yield
+    finally:
+        conn.text_factory = before
+
+
+def _decoding[F: Callable[..., Any]](function: F) -> F:
+    """Run a function of ``(conn, ...)`` under ``_lenient_text``."""
+
+    @functools.wraps(function)
+    def wrapper(conn: sqlite3.Connection | None, *args: Any, **kwargs: Any) -> Any:
+        with _lenient_text(conn):
+            return function(conn, *args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
+Links = dict[str, "str | set[str]"]  # a key to its one id (the common case) or its ids
+
+
+def _link(links: Links, key: str, value: str) -> None:
+    """Add ``value`` to ``key``; one id costs a pointer, not a set."""
+    found = links.get(key)
+    if found is None:
+        links[key] = value
+    elif isinstance(found, str):
+        if found != value:
+            links[key] = {found, value}
+    else:
+        found.add(value)
+
+
+def _linked(links: Links, key: str) -> frozenset[str]:
+    found = links.get(key)
+    if found is None:
+        return frozenset()
+    return frozenset((found,)) if isinstance(found, str) else frozenset(found)
+
+
+@dataclass
+class RecordIndex:
+    """The ids and times of the stored rows of the listed sources that carry a link, built once per
+    read transaction. It holds no text (the chosen rows' columns are read, validated, by
+    ``records_for``) and nothing of an unlisted source. Every id passed its grammar and every time
+    its bound, or the row is not here. ``base`` is ``unmatched`` for a listed source with a
+    successful collection and ``not_collected`` otherwise."""
+
+    base: dict[str, str] = field(default_factory=dict)
+    agent_by_claude: Links = field(default_factory=dict)
+    agent_by_csession: Links = field(default_factory=dict)
+    agent_updated: dict[str, int] = field(default_factory=dict)
+    review_by_agent: Links = field(default_factory=dict)
+    review_by_csession: Links = field(default_factory=dict)
+    review_created: dict[str, int] = field(default_factory=dict)
+    review_agent: dict[str, str] = field(default_factory=dict)  # only of csession-linked reviews
+
+    def base_state(self, source: str) -> str:
+        return self.base.get(source, NOT_COLLECTED)
+
+
+@dataclass(frozen=True)
+class Match:
+    """The chosen candidate of a slot: its id, how it matched, how many matched and whether the
+    best two candidates tie."""
+
+    record_id: str
+    via: str
+    matches: int
+    conflict: bool
+
+
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    return {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'") if r[0]
+    }
+
+
+def _collected(conn: sqlite3.Connection, source: str) -> dict[str, Any]:
+    """The stored ``meta records.<source>`` object, or {} (absent, not JSON or not an object)."""
+    found = _loads(_meta_text(conn, f"records.{source}"))
+    return found if isinstance(found, dict) else {}
+
+
+_AGENT_SELECT = "SELECT agent_id, csession_id, updated_at FROM agent_records"
+_RUN_SELECT = "SELECT claude_session_id, agent_id FROM agent_record_runs"
+_REVIEW_SELECT = "SELECT run_id, agent_id, csession_id, created_at FROM review_records"
+_AGENT_OF_SESSION = (
+    "agent_id IN (SELECT agent_id FROM agent_record_runs WHERE claude_session_id = ?)"
+)
+_AGENT_OF_CSESSION = "agent_id IN (SELECT agent_id FROM agent_records WHERE csession_id = ?)"
+
+
+def _queries(
+    full: str, only: tuple[str, str | None] | None, narrow: list[tuple[str, tuple[str, ...]]]
+) -> list[tuple[str, tuple[str, ...]]]:
+    return [(full, ())] if only is None else narrow
+
+
+@_decoding
+def record_index(
+    conn: sqlite3.Connection,
+    listed: Iterable[str],
+    *,
+    only: tuple[str, str | None] | None = None,
+) -> RecordIndex:
+    """Read the join keys of the sources in ``listed`` (``harness.records``). A source that is not
+    listed is never read (its rows join nothing, whether it was never listed or was removed from
+    the list), and a table that does not exist (a store no ``ingest`` has migrated since the
+    upgrade) reads as empty.
+
+    ``only=(session_id, csession_id)`` (``show``) reads just the rows that can join that session:
+    the runs naming it, the agents of those runs or of the csession, and the reviews naming those
+    agents or the csession. Without it (``sessions``, ``export``, ``usage``) every row that
+    carries a link is read: one id string per run naming a session (the runs partial index), one
+    int per agent and review, so the memory is linear in the stored links (about 0.3 KB per
+    run; see design, Implemented in PR 4). A stored value that fails its grammar or bound drops
+    its row (an unusable id) or reads as the lowest time, never as an error."""
+    index = RecordIndex()
+    wanted = [source for source in SOURCES if source in set(listed)]
+    if not wanted:
+        return index
+    present = _tables(conn)
+    for source in wanted:
+        if _is_ms(_collected(conn, source).get("last_ok_at")):
+            index.base[source] = UNMATCHED
+    session, csession = (None, None) if only is None else only
+    own = (session or "",)
+    by_cs: tuple[str, ...] = () if csession is None else (csession,)
+    if AGENT_SPAWN in wanted and set(_RECORD_TABLES[AGENT_SPAWN]) <= present:
+        for sql_text, params in _queries(
+            _AGENT_SELECT,
+            only,
+            [(f"{_AGENT_SELECT} WHERE {_AGENT_OF_SESSION}", own)]
+            + ([(f"{_AGENT_SELECT} WHERE csession_id = ?", by_cs)] if by_cs else []),
+        ):
+            for agent_id, csession_id, updated in conn.execute(sql_text, params):
+                agent = _read_text(agent_id, _AGENT_ID, _MAX_ID)
+                if agent is None:
+                    continue
+                agent = sys.intern(agent)
+                index.agent_updated[agent] = updated if _is_ms(updated) else 0
+                cs = _read_text(csession_id, _CSESSION_ID, _MAX_ID)
+                if cs is not None:
+                    _link(index.agent_by_csession, cs, agent)
+        run_sql = (
+            f"{_RUN_SELECT} WHERE claude_session_id IS NOT NULL"
+            if only is None
+            else f"{_RUN_SELECT} WHERE claude_session_id = ?"
+        )
+        for claude_id, agent_id in conn.execute(run_sql, () if only is None else own):
+            claude = _read_text(claude_id, _UUID, 36)
+            agent = _read_text(agent_id, _AGENT_ID, _MAX_ID)
+            if claude is not None and agent is not None and agent in index.agent_updated:
+                _link(index.agent_by_claude, claude, sys.intern(agent))
+    if REVIEW_RUN in wanted and "review_records" in present:
+        for sql_text, params in _queries(
+            f"{_REVIEW_SELECT} WHERE agent_id IS NOT NULL OR csession_id IS NOT NULL",
+            only,
+            [(f"{_REVIEW_SELECT} WHERE {_AGENT_OF_SESSION}", own)]
+            + (
+                [
+                    (f"{_REVIEW_SELECT} WHERE {_AGENT_OF_CSESSION}", by_cs),
+                    (f"{_REVIEW_SELECT} WHERE csession_id = ?", by_cs),
+                ]
+                if by_cs
+                else []
+            ),
+        ):
+            for run_id, agent_id, csession_id, created in conn.execute(sql_text, params):
+                run = _read_text(run_id, _REVIEW_ID, _MAX_ID)
+                agent = _read_text(agent_id, _AGENT_ID, _MAX_ID)
+                cs = _read_text(csession_id, _CSESSION_ID, _MAX_ID)
+                if run is None or (agent is None and cs is None):
+                    continue
+                index.review_created[run] = created if _is_ms(created) else 0
+                if agent is not None:
+                    _link(index.review_by_agent, sys.intern(agent), run)
+                if cs is not None:
+                    _link(index.review_by_csession, cs, run)
+                    if agent is not None:
+                        index.review_agent[run] = agent
+    return index
+
+
+def _rank(candidates: dict[str, str], recency: dict[str, int]) -> Match | None:
+    """The best candidate by via strength, then the newest time, then the smallest id; ``conflict``
+    when the best two differ only in id and time (the same via strength). Never raises: a missing
+    time ranks as 0."""
+    if not candidates:
+        return None
+    ordered = sorted(candidates, key=lambda i: (-_STRENGTH[candidates[i]], -recency.get(i, 0), i))
+    best = ordered[0]
+    tie = len(ordered) > 1 and _STRENGTH[candidates[ordered[1]]] == _STRENGTH[candidates[best]]
+    return Match(best, candidates[best], len(ordered), tie)
+
+
+def _joined(
+    claude: frozenset[str],
+    by_csession: frozenset[str],
+    first: str,
+    second: str,
+    both: str = BOTH,
+) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for key in claude | by_csession:
+        if key in claude and key in by_csession:
+            found[key] = both
+        else:
+            found[key] = first if key in claude else second
+    return found
+
+
+def agent_candidates(
+    index: RecordIndex, session_id: str, csession_id: str | None
+) -> dict[str, str]:
+    """Every agent that matches a session, with its ``via``: its runs name the transcript, or its
+    ``csession_id`` is the harness snapshot's (never a label, a name or a path)."""
+    direct = _linked(index.agent_by_claude, session_id)
+    linked = _linked(index.agent_by_csession, csession_id) if csession_id else frozenset()
+    return _joined(direct, linked, SESSION_ID, CSESSION_ID)
+
+
+def match_agent(index: RecordIndex, session_id: str, csession_id: str | None) -> Match | None:
+    return _rank(agent_candidates(index, session_id, csession_id), index.agent_updated)
+
+
+def match_review(
+    index: RecordIndex,
+    agent: Match | None,
+    csession_id: str | None,
+    candidates: Container[str] | None = None,
+) -> Match | None:
+    """The review of a session: by the matched agent's id, or by the snapshot's ``csession_id``
+    (never the matched agent's). A review that names an agent joins by ``csession_id`` only when
+    that agent is one of the session's candidates (``candidates``: every agent that matched, not
+    just the winner, so a forged agent that ties and wins cannot push out the real review); with
+    no agent matched there is no exclusion."""
+    owners: Container[str] = (
+        candidates if candidates is not None else (() if agent is None else (agent.record_id,))
+    )
+    direct = _linked(index.review_by_agent, agent.record_id) if agent is not None else frozenset()
+    linked: set[str] = set()
+    if csession_id:
+        for run_id in _linked(index.review_by_csession, csession_id):
+            owner = index.review_agent.get(run_id)
+            if owner is not None and agent is not None and owner not in owners:
+                continue
+            linked.add(run_id)
+    return _rank(_joined(direct, frozenset(linked), AGENT_ID, CSESSION_ID), index.review_created)
+
+
+def _match_pair(
+    index: RecordIndex, session_id: str, snapshot: Any
+) -> tuple[Match | None, Match | None]:
+    cs = _snapshot_csession(snapshot)
+    candidates = agent_candidates(index, session_id, cs)
+    agent = _rank(candidates, index.agent_updated)
+    return agent, match_review(index, agent, cs, candidates)
+
+
+# --- reading stored values back (a row may hold anything; CHECKs are length-only) --------------
+
+
+class _Unusable(Exception):
+    """A required value of a stored row is not what its column's grammar says."""
+
+
+def _read_text(
+    value: object, pattern: re.Pattern[str], maximum: int, *, required: bool = False
+) -> str | None:
+    """``value`` when it is a ``str`` of the grammar and length of its schema, else None (or
+    ``_Unusable`` when the value is required)."""
+    if isinstance(value, str) and len(value) <= maximum and pattern.fullmatch(value):
+        return value
+    if required:
+        raise _Unusable
+    return None
+
+
+def _read_int(value: object, low: int, high: int, *, required: bool = False) -> int | None:
+    if type(value) is int and low <= value <= high:
+        return value
+    if required:
+        raise _Unusable
+    return None
+
+
+def _read_ts(value: object, *, required: bool = False) -> str | None:
+    """A stored instant as a ``timestamp``, or None for anything unusable."""
+    found = format_ms(value) if _is_ms(value) else None  # type: ignore[arg-type]
+    if found is None and required:
+        raise _Unusable
+    return found
+
+
+def _read_flag(value: object) -> bool:
+    if type(value) is int and value in (0, 1):
+        return value == 1
+    raise _Unusable
+
+
+def _read_cost(value: object) -> float | None:
+    return _cost(value)
+
+
+def _snapshot_csession(snapshot: Any) -> str | None:
+    return None if snapshot is None else snapshot.csession_id
+
+
+def _agent_run(r: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "run": _read_int(r[0], 1, _RUN_MAX, required=True),
+        "csession_id": _read_text(r[1], _CSESSION_ID, _MAX_ID, required=True),
+        "claude_session_id": _read_text(r[2], _UUID, 36),
+        "run_kind": _read_text(r[3], _KIND, 64),
+        "mode": _read_text(r[4], _TOKEN, 64, required=True),
+        "promoted": _read_flag(r[5]),
+        "auto_resumed": _read_flag(r[6]),
+        "adopted_at": _read_ts(r[7]),
+        "ended_at": _read_ts(r[8]),
+        "outcome": _read_text(r[9], _TOKEN, 64),
+        "end_reason": _read_text(r[10], _REASON, 128),
+        "exit_code": _read_int(r[11], 0, 255),
+        "cost_usd": _read_cost(r[12]),
+    }
+
+
+@_decoding
+def _agent_doc(conn: sqlite3.Connection, agent_id: str, session_id: str) -> dict[str, Any] | None:
+    """The agent record of a session, every value read through its schema's grammar (a value that
+    does not fit reads as null; a row whose required value does not fit is no record)."""
+    row = conn.execute(
+        "SELECT agent_id, csession_id, status, kind, run_kind, mode, placement, park_reason, "
+        "needs_attention, last_outcome, last_end_reason, run, forked_from, ephemeral, created_at, "
+        "updated_at, torn_down_at FROM agent_records WHERE agent_id = ?",
+        (agent_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    runs: list[dict[str, Any]] = []
+    for r in conn.execute(
+        "SELECT run, csession_id, claude_session_id, run_kind, mode, promoted, auto_resumed, "
+        "adopted_at, ended_at, outcome, end_reason, exit_code, cost_usd "
+        "FROM agent_record_runs WHERE agent_id = ? AND claude_session_id = ? "
+        "ORDER BY run LIMIT ?",
+        (agent_id, session_id, MAX_RUNS),
+    ):
+        try:
+            runs.append(_agent_run(r))
+        except _Unusable:
+            continue
+    count = conn.execute(
+        "SELECT COUNT(*) FROM agent_record_runs WHERE agent_id = ?", (agent_id,)
+    ).fetchone()[0]
+    try:
+        return {
+            "agent_id": agent_id,
+            "csession_id": _read_text(row[1], _CSESSION_ID, _MAX_ID),
+            "status": _read_text(row[2], _TOKEN, 64, required=True),
+            "kind": _read_text(row[3], _KIND, 64),
+            "run_kind": _read_text(row[4], _KIND, 64),
+            "mode": _read_text(row[5], _TOKEN, 64, required=True),
+            "placement": _read_text(row[6], _TOKEN, 64),
+            "park_reason": _read_text(row[7], _TOKEN, 64),
+            "needs_attention": _read_text(row[8], _TOKEN, 64),
+            "last_outcome": _read_text(row[9], _TOKEN, 64),
+            "last_end_reason": _read_text(row[10], _REASON, 128),
+            "run": _read_int(row[11], 1, _RUN_MAX),
+            "forked_from": _read_text(row[12], _AGENT_ID, _MAX_ID),
+            "ephemeral": _read_flag(row[13]),
+            "created_at": _read_ts(row[14], required=True),
+            "updated_at": _read_ts(row[15], required=True),
+            "torn_down_at": _read_ts(row[16]),
+            "runs": runs,
+            "run_count": min(_read_int(count, 0, 2**63 - 1) or 0, MAX_RUNS),
+            "source": AGENT_SPAWN,
+        }
+    except _Unusable:
+        return None
+
+
+def _stored_json(text: object, kind: type) -> Any:
+    found = _loads(text if isinstance(text, str) else None)
+    return found if isinstance(found, kind) else None
+
+
+def _read_counts(text: object) -> dict[str, int] | None:
+    """The six severity counts, or None unless the stored JSON is exactly them as ints."""
+    found = _stored_json(text, dict)
+    if found is None or set(found) != set(SEVERITIES):
+        return None
+    counts = {key: _read_int(found[key], 0, COUNT_MAX) for key in SEVERITIES}
+    return None if any(v is None for v in counts.values()) else counts  # type: ignore[return-value]
+
+
+def _read_warnings(text: object) -> list[str]:
+    """The closed warning codes of the stored array (anything else dropped), at most 16."""
+    found = _stored_json(text, list) or []
+    kept = (w for w in found if _read_text(w, _TOKEN, 64) is not None)
+    return list(itertools.islice(kept, MAX_WARNINGS))
+
+
+@_decoding
+def _review_doc(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    """The review record of a session, every value read through its schema's grammar (see
+    ``_agent_doc``)."""
+    row = conn.execute(
+        "SELECT run_id, agent_id, csession_id, state, phase, reason, exit_code, mode, skill, repo, "
+        "pr, previous_run, verdict, risk, severity_counts, coverage_status, teardown, warnings, "
+        "created_at, escalated_at, finished_at FROM review_records WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        return {
+            "run_id": run_id,
+            "agent_id": _read_text(row[1], _AGENT_ID, _MAX_ID),
+            "csession_id": _read_text(row[2], _CSESSION_ID, _MAX_ID),
+            "state": _read_text(row[3], _TOKEN, 64, required=True),
+            "phase": _read_text(row[4], _TOKEN, 64),
+            "reason": _read_text(row[5], _TOKEN, 64),
+            "exit_code": _read_int(row[6], 0, 255),
+            "mode": _read_text(row[7], _TOKEN, 64, required=True),
+            "skill": _read_text(row[8], _SKILL, 128, required=True),
+            "repo": _read_text(row[9], _REPO, 255, required=True),
+            "pr": _read_text(row[10], _PR, 266, required=True),
+            "previous_run": _read_text(row[11], _REVIEW_ID, _MAX_ID),
+            "verdict": _read_text(row[12], _TOKEN, 64),
+            "risk": _read_text(row[13], _TOKEN, 64),
+            "severity_counts": _read_counts(row[14]),
+            "coverage_status": _read_text(row[15], _TOKEN, 64),
+            "teardown": _read_text(row[16], _TOKEN, 64),
+            "warnings": _read_warnings(row[17]),
+            "created_at": _read_ts(row[18], required=True),
+            "escalated_at": _read_ts(row[19]),
+            "finished_at": _read_ts(row[20]),
+            "source": REVIEW_RUN,
+        }
+    except _Unusable:
+        return None
+
+
+def _slot(
+    index: RecordIndex, source: str, match: Match | None, record: dict[str, Any] | None
+) -> dict[str, Any]:
+    if match is None or record is None:
+        return {
+            "state": index.base_state(source),
+            "via": None,
+            "matches": 0,
+            "conflict": False,
+            "record": None,
+        }
+    return {
+        "state": MATCHED,
+        "via": match.via,
+        "matches": match.matches,
+        "conflict": match.conflict,
+        "record": record,
+    }
+
+
+def empty_records() -> dict[str, Any]:
+    """The ``records`` object while no source is listed."""
+    return {name: _slot(RecordIndex(), source, None, None) for source, name in SLOT_NAMES.items()}
+
+
+def records_for(
+    conn: sqlite3.Connection, index: RecordIndex, session_id: str, snapshot: Any
+) -> dict[str, Any]:
+    """The ``records`` object of a session: two slots, each ``matched``, ``unmatched`` or
+    ``not_collected``. ``snapshot`` is the session's harness snapshot (or None); only its
+    ``csession_id`` and ``session_id`` are ever compared. A chosen row that does not read back
+    as a record (see ``_agent_doc``) leaves its slot ``unmatched``."""
+    agent, review = _match_pair(index, session_id, snapshot)
+    agent_doc = None if agent is None else _agent_doc(conn, agent.record_id, session_id)
+    review_doc = None if review is None else _review_doc(conn, review.record_id)
+    return {
+        "agent_spawn": _slot(index, AGENT_SPAWN, agent if agent_doc else None, agent_doc),
+        "review_run": _slot(index, REVIEW_RUN, review if review_doc else None, review_doc),
+    }
+
+
+@_decoding
+def review_key(
+    conn: sqlite3.Connection, index: RecordIndex, session_id: str, snapshot: Any
+) -> tuple[str | None, str | None] | None:
+    """``(repo, state)`` of the matched review record, for ``usage --by review_repo|review_state``
+    (None without a match or while ``review-run`` is not listed). The winner is read as the slot
+    reads it (``_review_doc``): a winner whose required fields are unusable leaves the slot
+    ``unmatched`` and the key None (fail-closed, no fallback to the next candidate); an optional
+    value that does not fit is null, never a label of its own."""
+    review = _match_pair(index, session_id, snapshot)[1]
+    if review is None:
+        return None
+    doc = _review_doc(conn, review.record_id)  # the slot's own validation: fail-closed together
+    if doc is None:
+        return None
+    return doc["repo"], doc["state"]
+
+
+@_decoding
+def store_records(conn: sqlite3.Connection | None, listed: Iterable[str]) -> dict[str, Any]:
+    """``store.records``: the last stored collection of each source, null for a source that is not
+    listed or never ran."""
+    out: dict[str, Any] = {}
+    for source, name in SLOT_NAMES.items():
+        found = _collected(conn, source) if conn is not None and source in set(listed) else {}
+        state = found.get("state")
+        out[name] = {
+            "state": state if state in COLLECTION_STATES else None,
+            "checked_at": _read_ts(found.get("checked_at")),
+            "last_ok_at": _read_ts(found.get("last_ok_at")),
+        }
+    return out
+
+
 __all__ = [
     "AGENT_SPAWN",
     "CAP_PER_RUN",
@@ -1194,6 +1750,14 @@ __all__ = [
     "SourceCounts",
     "classify_review",
     "collect",
+    "empty_records",
+    "agent_candidates",
+    "match_agent",
+    "match_review",
+    "record_index",
+    "records_for",
+    "review_key",
+    "store_records",
     "parse_list",
     "parse_review_list",
     "parse_show",

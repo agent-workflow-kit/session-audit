@@ -2,7 +2,19 @@
   "sessions": [],
   "store": {
     "last_complete_ingest_at": null,
-    "last_ingest_at": null
+    "last_ingest_at": null,
+    "records": {
+      "agent_spawn": {
+        "checked_at": null,
+        "last_ok_at": null,
+        "state": null
+      },
+      "review_run": {
+        "checked_at": null,
+        "last_ok_at": null,
+        "state": null
+      }
+    }
   },
   "truncated": false
 }
