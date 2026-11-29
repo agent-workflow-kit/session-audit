@@ -583,13 +583,32 @@ def adversarial_families() -> dict[str, str]:
     }
 
 
-def _best(fn, arg, repeats=3) -> float:
+def _best(fn, arg, repeats=5) -> float:
+    # CPU time of this process, not wall clock: a loaded or shared host steals wall time from
+    # the test (descheduling, other processes) but not process CPU time, so the 4x-vs-16x
+    # ratio below stays meaningful. Best-of-N further discards cache and GC noise.
     best = float("inf")
     for _ in range(repeats):
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         fn(arg)
-        best = min(best, time.perf_counter() - t0)
+        best = min(best, time.process_time() - t0)
     return best
+
+
+def _assert_linear(fn, small: str, big: str, label: object) -> None:
+    # Input grows 4x: linear is ~4x CPU time, quadratic ~16x. Generous bound: 12x.
+    t_small = max(_best(fn, small), 0.004)
+    t_big = _best(fn, big)
+    assert t_big < max(12 * t_small, 0.05), (label, t_small, t_big)
+    assert t_big < 3.0, (label, t_big)
+
+
+def test_linear_check_catches_a_quadratic_scan() -> None:
+    # Proves the ratio check can fail: a/a+b/ rescans the whole run from every start (O(n^2)).
+    quad = re.compile(r"a+b")
+    small, big = "a" * 4096, "a" * 16384
+    with pytest.raises(AssertionError):
+        _assert_linear(quad.search, small, big, "quadratic")
 
 
 @pytest.mark.parametrize("family", sorted(adversarial_families()))
@@ -597,11 +616,7 @@ def test_redaction_is_linear_on_adversarial_input(family: str) -> None:
     big = adversarial_families()[family]
     big = (big * 2)[: 64 * KB]
     small = big[: 16 * KB]
-    t_small = max(_best(R.redact, small), 0.004)
-    t_big = _best(R.redact, big)
-    # linear is 4x; quadratic would be 16x or more. Generous: 12x, and an absolute ceiling.
-    assert t_big < max(12 * t_small, 0.05), (family, t_small, t_big)
-    assert t_big < 3.0, (family, t_big)
+    _assert_linear(R.redact, small, big, family)
 
 
 @pytest.mark.parametrize("pat", redact.builtin_patterns(), ids=lambda p: p.name)
@@ -626,9 +641,7 @@ def test_masks_are_linear() -> None:
     rd = Redactor(masks)
     big = "a" * (64 * KB)
     small = big[: 16 * KB]
-    t_small = max(_best(rd.redact, small), 0.004)
-    t_big = _best(rd.redact, big)
-    assert t_big < max(12 * t_small, 0.05)
+    _assert_linear(rd.redact, small, big, "masks")
 
 
 def test_digest_text_is_linear_for_a_full_part() -> None:
