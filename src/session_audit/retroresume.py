@@ -247,11 +247,12 @@ def _io_error() -> FilesError:
 
 
 def _classify(exc: OSError) -> RunFilesError:
-    """An ``OSError`` of an open: a path that is gone is ``digest_missing``, a symlink or a
-    non-directory in the way is ``digest_mismatch``; every other error is an I/O error."""
+    """An ``OSError`` of an open: a path that is gone is ``digest_missing``, a symlink, a
+    non-directory or a directory where a file belongs is ``digest_mismatch``; every other error
+    is an I/O error."""
     if exc.errno == errno.ENOENT:
         return RunFilesError("digest_missing")
-    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
         return RunFilesError("digest_mismatch")
     raise _io_error() from exc
 
