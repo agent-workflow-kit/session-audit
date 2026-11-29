@@ -75,6 +75,7 @@ def test_no_config_gives_the_documented_defaults() -> None:
         seconds=60
     )
     assert s.retro.timeout == timedelta(minutes=20) and s.retro.max_turns == 12
+    assert s.retro.max_attempts == 3
     assert s.retention.sessions == timedelta(days=400) and s.limits.retros_per_day == 5
     assert s.digest.max_bytes == 200 * 1024 and s.digest.session_max_bytes == 20 * 1024
     assert s.retro.env_allowlist == ("PATH", "HOME", "USER", "LANG", "TERM")
@@ -377,6 +378,10 @@ BAD = [
     ("retro: {quiet_after: 8d}", "retro.quiet_after"),
     ("retro: {max_turns: 1001}", "retro.max_turns"),
     ("retro: {max_sessions: 501}", "retro.max_sessions"),
+    ("retro: {max_attempts: 0}", "retro.max_attempts"),
+    ("retro: {max_attempts: 21}", "retro.max_attempts"),
+    ("retro: {max_attempts: true}", "retro.max_attempts"),
+    ("retro: {max_attempts: '3'}", "retro.max_attempts"),
     ("retro: {skill: bare}", "retro.skill"),
     ("retro: {sandbox: none}", "retro.sandbox"),
     ("retro: {sandbox: false}", "retro.sandbox"),
