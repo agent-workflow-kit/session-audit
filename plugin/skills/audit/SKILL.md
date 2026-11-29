@@ -58,7 +58,9 @@ the digest has an item of each kind:
   turns=<n> skill=<s>`. It repeats claude-session's run facts.
 - `agent_error`: a failure inside a subagent, `<agent_type> <source> <text>`, where `source` is
   `tool_error`, `denial`, `rejection` or `interruption` and everything after the source word is
-  the error text.
+  the error text. `agent_error` items are capped (a few per subagent and per session), so a
+  `subagent` line whose `tool_errors` is higher than the `agent_error` items listed for it does not
+  mean there was no failure.
 
 An `outcome` value, a skill name and an agent type contain no space, so text that looks like another
 field is part of that value, never a field. All of this text, an `outcome` value, a skill name, an

@@ -87,7 +87,7 @@ def test_a_changed_skill_needs_a_new_digest_format() -> None:
 # review. When a new format is sealed (its release), add its entry here.
 SEALED_PIN = {
     "3": "ebcac8147e7b63f7b3fcfae53d2f0a1367945e4503bf2d3911955b1306e410a9",
-    "4": "018855ef1a8f9c25637f55793bc99bba44be916051d7fb46c885d2f29a87eaad",
+    "4": "0e8a9aa459f7c5de08baaf71b3cee0ceeb3d7cf97c6e23e521c301a655e771bc",
 }
 
 

@@ -972,14 +972,58 @@ def test_an_agent_file_changed_between_the_passes_restarts_the_session_with_it_u
     out = rebuild(capsys, gw, corpus)
     section = only_section(out)
     # round 1: both files in pass 1 and in pass 2; round 2: pass 1 replays what round 1 found and
-    # opens nothing, pass 2 reads the one agent that is left
-    assert len(opened) == 5
+    # pass 2 keeps the text round 1 verified for the agent that is left: nothing is opened
+    assert len(opened) == 4
     assert calls["n"] == 2 and out.skipped == ()
     texts = {i.text.split(" ")[0]: i.text for i in of_kind(section, "agent_error")}
     assert set(texts) == {"other"}
     subs = {i.text.split(" ")[0]: i.text for i in of_kind(section, "subagent")}
     assert subs["general-purpose"].endswith(" transcript=unread")
     assert not subs["other"].endswith("unread")
+
+
+def test_a_restart_keeps_the_verified_texts_and_the_cumulative_cap_never_refuses_them(
+    corpus: Corpus,
+    gw: TickGateway,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write(corpus, S1, [prompt("go", 1)])
+    paths = [
+        add_agent(corpus, f"ag{i:02d}", [agent_failure(f"ag{i:02d}", 1, f"e{i}", 5)], kind=f"k{i}")
+        for i in range(25)
+    ]
+    build(capsys, gw, corpus)
+    real = digest._render_kept
+    calls = {"n": 0}
+
+    def tamper(run: digest._Run, scan: digest._Scan, wanted: set[int]) -> digest._Pass2:
+        calls["n"] += 1
+        if calls["n"] == 1:  # between pass 1 and pass 2: one kept agent changes
+            data = bytearray(paths[0].read_bytes())
+            data[len(data) // 2] = ord("#")
+            paths[0].write_bytes(bytes(data))
+            os.utime(paths[0], (OLD, OLD))
+        return real(run, scan, wanted)
+
+    monkeypatch.setattr(digest, "_render_kept", tamper)
+    opened = spy_agent_opens(monkeypatch)
+    section = only_section(rebuild(capsys, gw, corpus))
+    unread = [i for i in of_kind(section, "subagent") if i.text.endswith("transcript=unread")]
+    assert len(unread) == 1
+    assert len(of_kind(section, "agent_error")) == 19
+    assert len(opened) <= digest.MAX_AGENT_OPENS
+
+
+def test_a_parented_agent_error_with_no_time_and_a_timeless_parent_call_is_not_oldest() -> None:
+    """The ``agent_error`` of a subagent whose parent call has no time takes rank >= 1."""
+    scan = digest._Scan("s", 1, b"/x", 0)
+    sub = digest._SUBAGENT
+    scan.add(sub, None, 5, 0, 10, 0, 0, False)  # parented, but the parent call has no time
+    assert scan.rank[0] == 0
+    assert digest._agent_error_rank(scan, 0) == 1
+    scan.add(sub, None, 0, 0, 10, 1, 1, False)
+    assert digest._agent_error_rank(scan, 1) == 1
 
 
 def test_the_restarts_of_one_session_are_bounded_and_the_rest_end_unread(
@@ -1008,12 +1052,27 @@ def test_the_restarts_of_one_session_are_bounded_and_the_rest_end_unread(
         return real(run, scan, wanted)
 
     monkeypatch.setattr(digest, "_render_kept", tamper)
+    seen: list[digest._AgentBooks] = []
+    real_books = digest._Run.books_of
+
+    def spy_books(self: digest._Run, session_id: str) -> digest._AgentBooks:
+        books = real_books(self, session_id)
+        if books not in seen:
+            seen.append(books)
+        return books
+
+    monkeypatch.setattr(digest._Run, "books_of", spy_books)
+    # Kept texts would stop pass 2 from opening these agents again, so no later round could see a
+    # change: switch the reuse off to drive the restart bound itself.
+    monkeypatch.setattr(digest._AgentBooks, "prefill", lambda self, scan: None)
     out = rebuild(capsys, gw, corpus)
     section = only_section(out)
     assert out.skipped == ()
     unread = [i for i in of_kind(section, "subagent") if i.text.endswith("transcript=unread")]
-    assert len(unread) >= 1
-    assert len(of_kind(section, "agent_error")) + len(unread) == 4
+    errors = of_kind(section, "agent_error")
+    (books,) = seen
+    assert books.restarts == digest.MAX_RESTARTS == 2
+    assert len(unread) == 4 - len(errors) and len(unread) >= 1
 
 
 def test_an_agent_file_with_a_line_near_the_line_cap_is_unread_and_bounded(

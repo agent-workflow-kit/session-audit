@@ -299,6 +299,24 @@ def test_a_dry_run_reports_what_a_real_run_would_reuse_or_refuse(
     assert plan["running_retro"] == "ra-aaaaaaac" and plan["reused_retro"] == "ra-aaaaaaab"
 
 
+def test_a_retro_stored_under_digest_format_3_is_not_reused_under_format_4(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit import retrokey
+
+    two(gw, corpus, capsys)
+    with monkeypatch.context() as old:
+        old.setattr(retrokey, "DIGEST_FORMAT", 3)
+        format_3_key = dry(capsys, gw).doc["key"]
+    add_retro(corpus.home, format_3_key, retro_id="ra-aaaaaaab", created=5)
+    plan = dry(capsys, gw).doc
+    assert plan["key"] != format_3_key and plan["reused_retro"] is None
+
+
 def test_daily_remaining_counts_the_starts_of_today_and_the_live_digesting_retros(
     corpus: Corpus, gw: RetroGateway, cs: FakeClaudeSession, capsys: pytest.CaptureFixture[str]
 ) -> None:

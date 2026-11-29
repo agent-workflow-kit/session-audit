@@ -629,7 +629,8 @@ MAX_AGENT_OPENS = 50  # agent files opened per session, across both passes and e
 MAX_RESTARTS = 2  # builds of one session started again because an agent file changed
 # Opens that pass 1 may not use, so pass 2 can still re-open the agents it keeps items of: the
 # per-session cap of ``agent_error`` items (format 4). A rescan after a restart opens no agent in
-# pass 1 (it replays ``_AgentBooks.reads``), so the cumulative cap never refuses an unchanged agent.
+# pass 1 (it replays ``_AgentBooks.reads``) and pass 2 keeps the texts it verified
+# (``_AgentBooks.verified``), so the cumulative cap never refuses an unchanged agent.
 PASS2_OPEN_RESERVE = 20
 
 
@@ -649,6 +650,10 @@ class _AgentBooks:
         # What pass 1 found in each tried agent file: ``(limit asked, rows)``; a rescan replays it
         # instead of opening the file again. ``unread`` agents have no entry.
         self.reads: dict[int, tuple[int, tuple[_Row, ...]]] = {}
+        # The text pass 2 verified for each ``agent_error`` item, keyed by ``(agent index, line
+        # offset, block)``: a rescan after a restart pre-fills ``_Scan.rendered`` from it, so pass 2
+        # opens no agent whose items it already verified.
+        self.verified: dict[tuple[int, int, int], str] = {}
 
     def take(self, index: int, *, pass_two: bool = False) -> bool:
         """Spend one open on agent ``index``; False (no open) when it is unread, was not tried
@@ -662,6 +667,20 @@ class _AgentBooks:
         self.opens += 1
         self.tried.add(index)
         return True
+
+    def keep(self, scan: _Scan, texts: dict[int, str]) -> None:
+        """Remember the verified texts of the ``agent_error`` items among ``texts``."""
+        for seq, text in texts.items():
+            if seq in scan.agent_at:
+                self.verified[(scan.source[seq], *scan.agent_at[seq])] = text
+
+    def prefill(self, scan: _Scan) -> None:
+        """Give ``scan.rendered`` the texts verified before a restart, for the agents not unread."""
+        for seq, at in scan.agent_at.items():
+            index = scan.source[seq]
+            text = self.verified.get((index, *at))
+            if text is not None and index not in self.unread:
+                scan.rendered.setdefault(seq, text)
 
     def fail(self, indexes: Iterable[int]) -> bool:
         """Agents whose file no longer gives what pass 1 saw (or could not be opened): mark them
@@ -1098,6 +1117,12 @@ def _agent_reads(
     return found
 
 
+def _agent_error_rank(scan: _Scan, sub: int) -> int:
+    """The rank of a time-less ``agent_error``: its subagent item's, but at least 1 (a time-less
+    format 4 item never sorts as the oldest, even when the parent call has no time)."""
+    return max(int(scan.rank[sub]), 1)
+
+
 def _add_agents(
     run: _Run,
     scan: _Scan,
@@ -1136,7 +1161,8 @@ def _add_agents(
             if ts is not None:  # after every main item of an equal time, then by agent
                 place, rank = (_AFTER_MAIN, 0), 0
             else:  # no time at all: directly after its own subagent item
-                place, rank = (max(scan.offset[sub], 0), scan.block[sub]), int(scan.rank[sub])
+                place = (max(scan.offset[sub], 0), scan.block[sub])
+                rank = _agent_error_rank(scan, sub)
             seq = len(scan)
             scan.add(
                 _AGENT_ERROR,
@@ -1577,8 +1603,10 @@ def _attempt(
     changed: dict[str, str | None] = {}
     for each in kept:
         scan = each.scan
+        scan.books.prefill(scan)
         wanted = {seq for seq in each.final if scan.read[seq]} - scan.rendered.keys()
         rendered = _render_kept(run, scan, wanted) if wanted else _Pass2()
+        scan.books.keep(scan, rendered.texts)
         if rendered.main_changed:
             changed[each.values.session_id] = "transcript_changed"
         elif rendered.bad_agents:
