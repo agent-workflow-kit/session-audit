@@ -115,7 +115,9 @@ def test_an_attempted_and_an_ok_record_pair_by_attempt_id(state: str) -> None:
         ("unknown", "interrupted", None),
     ],
 )
-def test_every_outcome_validates(state: str, result: str, reason: str, changed: bool | None) -> None:
+def test_every_outcome_validates(
+    state: str, result: str, reason: str, changed: bool | None
+) -> None:
     AuditWriter(ClockedGateway(), state).outcome(fields(), result, reason)
     (record,) = records(state)
     validate(record, "session-audit/audit.json")

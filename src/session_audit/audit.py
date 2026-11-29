@@ -11,7 +11,8 @@ validate is a bug in the caller (``ValueError``).
 The files are opened through ``Gateway.open_private`` (never following a final symlink, mode 0600
 on creation, ``O_APPEND``) and checked with ``fstat``: a regular file of this user with
 ``st_nlink == 1``, else ``AuditFailed``. (``open_private`` opens read-write, which the writer needs
-to read the last record's ``seq``; the design text says ``O_WRONLY``.) An append takes ``audit.lock``
+to read the last record's ``seq``; the design text says ``O_WRONLY``.) An append takes
+``audit.lock``
 (an exclusive ``flock``, at most ``LOCK_TIMEOUT`` seconds), ends a torn last line, writes the whole
 line, and the first creation of ``audit.jsonl`` also syncs the state directory. ``seq`` is one more
 than the last record's, read under the lock from the last 64 KiB; when no valid record is there, the
@@ -207,9 +208,7 @@ class AuditWriter:
             handle.close()
 
     def _open(self, name: str, *, append: bool) -> Any:
-        handle = self._gateway.open_private(
-            f"{self._directory}/{name}", create=True, append=append
-        )
+        handle = self._gateway.open_private(f"{self._directory}/{name}", create=True, append=append)
         try:
             info = os.fstat(handle.fileno())
             if (
