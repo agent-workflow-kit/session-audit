@@ -584,31 +584,36 @@ def adversarial_families() -> dict[str, str]:
 
 
 def _best(fn, arg, repeats=5) -> float:
-    # CPU time of this process, not wall clock: a loaded or shared host steals wall time from
-    # the test (descheduling, other processes) but not process CPU time, so the 4x-vs-16x
-    # ratio below stays meaningful. Best-of-N further discards cache and GC noise.
+    # CPU time of the calling thread, not wall clock: a loaded or shared host steals wall time
+    # from the test (descheduling, other processes), and thread time also excludes other threads
+    # of this process, so the size ratio below stays meaningful. Best-of-N further discards cache
+    # and GC noise.
     best = float("inf")
     for _ in range(repeats):
-        t0 = time.process_time()
+        t0 = time.thread_time()
         fn(arg)
-        best = min(best, time.process_time() - t0)
+        best = min(best, time.thread_time() - t0)
     return best
 
 
-def _assert_linear(fn, small: str, big: str, label: object) -> None:
-    # Input grows 4x: linear is ~4x CPU time, quadratic ~16x. Generous bound: 12x.
+def _assert_linear(fn, small: str, big: str, label: object, growth: int = 4) -> None:
+    # Input grows `growth`x: linear is ~growth x CPU time, quadratic ~growth^2 x. Generous
+    # bound: 3 * growth (12x for the default growth of 4).
     t_small = max(_best(fn, small), 0.004)
     t_big = _best(fn, big)
-    assert t_big < max(12 * t_small, 0.05), (label, t_small, t_big)
+    assert t_big < max(3 * growth * t_small, 0.05), (label, t_small, t_big)
     assert t_big < 3.0, (label, t_big)
 
 
 def test_linear_check_catches_a_quadratic_scan() -> None:
-    # Proves the ratio check can fail: a/a+b/ rescans the whole run from every start (O(n^2)).
+    # Proves the ratio check can fail: searching `a+b` over a run of "a" rescans the run from
+    # every start (O(n^2)). 8x growth: bound 24x versus ~64x quadratic. The small input is
+    # well above the 0.004 floor and the big one far above the 0.05 absolute escape, so the
+    # outcome does not hinge on absolute speed (measured: ~13 ms and ~0.8 s).
     quad = re.compile(r"a+b")
-    small, big = "a" * 4096, "a" * 16384
+    small, big = "a" * 4096, "a" * 32768
     with pytest.raises(AssertionError):
-        _assert_linear(quad.search, small, big, "quadratic")
+        _assert_linear(quad.search, small, big, "quadratic", growth=8)
 
 
 @pytest.mark.parametrize("family", sorted(adversarial_families()))
