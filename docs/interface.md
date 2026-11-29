@@ -562,7 +562,7 @@ turns: items before the first prompt form turn 0; each prompt item starts a turn
 
 Item details (conservative readings the implementation fixes): a `tool_error` item exists for every error `tool_result` block and takes that block's text; a `denial` or `rejection` item takes the text of the first error `tool_result` block (`is_error` JSON true), empty when there is none (a successful result's output is never used); a denial line with `toolDenialKind: user-rejected` gives a `rejection` item instead of a `denial` item; an `interruption` item takes the line's text; a denial, rejection or interruption line is never also a prompt; a `compaction` item has no text. A `tool_call` item reads as the tool name, then its summary (every summary is cut to `digest.arg_chars`). The assistant text blocks of one message id are joined while no item of another message intervenes between them. An agent whose parent call is not in the main file, or that has none, has a `subagent` item with time `-` placed after every other item; several agents of one parent call all sit at that call's time. Sessions with more than 1,000 agents get `subagent` items only for the first 1,000 (by tokens descending, then agent id, as in `sessions show`); the `agents` metric still counts all. A turn is the prompts before an item by line offset; a turn costs the tokens of its counted messages and a turn of cost 0 is never one of the three most expensive. The `tokens` metrics are the main agent's (Counting rules 8), the other counters include agents.
 
-**Format 4 items.** `turn`, `outcome` and `agent_error` are built from data the tool already holds: `turn` and `outcome` from the same read snapshot of the store as the metrics (no transcript byte is read for them), `agent_error` from a bounded read of subagent transcripts through the same safe reader and freshness checks as the main file. The store gains no column and no text. Their sources and text are (copy):
+**Format 4 items.** `turn`, `outcome` and `agent_error` are built from data the tool already holds: `turn` and `outcome` from the same read snapshot of the store as the metrics (no transcript byte is read for them), `agent_error` from a bounded read of subagent transcripts through the same safe reader and freshness checks as the main file. The store gains no column and no text. A control character becomes an 8-byte `<U+XXXX>` marker, so an item can be up to about 8 times its character cap in bytes (a NUL-filled 128-character skill is about 1 KB); the budget counts rendered bytes. Their sources and text are (copy):
 
 ```text
 turn: one item per turn that starts with a prompt item (turn 0 has none), unless all six values below are 0 or null
@@ -578,36 +578,55 @@ turn: one item per turn that starts with a prompt item (turn 0 has none), unless
   turn  = the turn it summarizes (so a turn item of a hot turn has priority 1, Budget)
 outcome: one item per session that has a harness snapshot (session.harness of Harness enrichment), none otherwise
   text  = "kind=<k> outcome=<o> end_reason=<r> turns=<n> skill=<s>"
-          k, o, r, s: the snapshot's kind, outcome, end_reason and skill, each through digest_text with cap 128;
-          "-" when null or empty after the pipeline; n: the snapshot's num_turns, "-" when null
+          k, o, r, s: the snapshot's kind, outcome, end_reason and skill, each through digest_text with cap 128,
+          then every run of spaces replaced by one "_"; k is "unknown" when null or empty after that, o, r and s
+          are "-" (as Snapshot.shown_kind gives "unknown" for a null kind); n: the snapshot's num_turns, "-" when null
   time  = "-"; order: after every other item of the session (also after subagent items with no parent call time)
   turn  = none; labels, repo, cost_usd, run and updated_at of the snapshot are never shown
 agent_error: from the subagent transcripts, only of agents that have a subagent item (the first 1,000, Item details)
-          and whose stored counters have tool_errors + denials + interruptions > 0 (no other agent file is opened)
-  read    = the agent's stored file row, opened with Discovery.open and checked like the main file (Freshness:
+          and whose stored counters have tool_errors + denials + interruptions > 0 (a rejection is counted as a
+          denial in the stored counters); no other agent file is opened. An agent whose errors are all uncounted
+          copies gets no agent_error item
+  read    = the agent's stored file row (agents.file_id joined to files, as _Run.live does; AgentValues has no
+            file id; a null file_id or a missing row is unread), opened with Discovery.open and checked like the main file (Freshness:
             identity, head and tail hashes, read only up to the stored offset, no line straddling it), parsed with
             the same digest parser as the main file (agent mode: no cost-state line counts)
-  sources = the tool_error, denial, rejection and interruption items of that file, with the text rules of Item
-            details (a successful result's output is never used); prompts, assistant text, tool calls and
-            compactions of agent files are never items
+  sources = the denial, rejection and interruption items of that file, and every tool_error item that is not the
+            companion of a denial or rejection (a denial or rejection line also produces a tool_error item with
+            the same text; the companion is not taken, the denial or rejection item carries the same text), with
+            the text rules of Item details (a successful result's output is never used); prompts, assistant text,
+            tool calls and compactions of agent files are never items. The caps below then count failures
   caps    = per agent the first 5 in file order (line offset, then block); per session at most 20, taking agents in
             the subagent item order (tokens descending, then agent id); applied before numbering, never by the budget
-  text  = "<agent_type> <source> <text>": agent_type through digest_text with cap 128 ("unknown" when null or empty);
-          source is the fixed word tool_error, denial, rejection or interruption; text through digest_text with cap
-          digest.error_chars (empty text: the line ends after <source>)
+  reads   = bounded cost: agents are tried in subagent item order and at most 50 agent files are opened per session
+            per pass (an unreadable file counts); an agent not tried gets neither items nor a marker, because the
+            cap is a source cap; an agent file's read stops after its 5th agent_error item, and no more files are
+            tried once 20 items are collected for the session; pass 2 stops at the same point
+  text  = "<agent_type> <source> <text>": agent_type through digest_text with cap 128, every run of spaces replaced
+          by one "_" ("unknown" when null or empty after that); source is the fixed word tool_error, denial,
+          rejection or interruption, so it follows the agent_type token and cannot be forged; text through
+          digest_text with cap digest.error_chars, keeping its spaces (it is the last field, so it cannot forge
+          a field; empty text: the line ends after <source>)
   time  = the line's ts, else the agent file's last usable timestamp so far (Counting rules 3), else the time of
           its subagent item
   order: merged with the other items by time; at an equal time after every main-file item of that time; among
           agent_error items of an equal time by subagent item order, then line offset, then block; an item whose
           time is "-" sits directly after its subagent item, in file order
-  unread: an agent file that is selected but has no file row, cannot be opened, changed or straddles its offset
-          gives no agent_error item, and its subagent item text ends with " transcript=unread"; the session is
-          not skipped for it (only the main file decides transcript_missing and transcript_changed)
-  pass 2: a selected agent file that no longer gives exactly the items of pass 1 restarts the build without the
-          session (transcript_changed), as for the main file
-names and numbers: every value that comes from a transcript or a snapshot goes through digest_text (Text pipeline);
-  the field names, the "=" signs, the source words, " transcript=unread" and every number are the tool's own text,
-  joined after the pipeline (as the subagent item's counts are), so a redaction pattern never rewrites a count
+  unread: an agent file that is selected but has no file row (or a null file_id), cannot be opened, changed,
+          has files.rereading set on its row, or straddles its offset gives no agent_error item, and its subagent
+          item text ends with " transcript=unread"; the session is not skipped for it (only the main file decides
+          transcript_missing and transcript_changed; a main file with files.rereading set keeps transcript_changed)
+  pass 2: a selected agent file that no longer gives exactly the items of pass 1 restarts the build of that session
+          with that agent marked unread (no agent_error items, transcript=unread), at most once per agent; only a
+          main-file change restarts the build without the session (transcript_changed)
+names and numbers: every value that comes from a transcript, a meta file or a snapshot goes through digest_text
+  (Text pipeline) and then every run of spaces in it is replaced by one "_"; a value that is empty or only spaces
+  after that renders as "-" ("unknown" for an agent_type, and for a kind as above), so a value never contains a
+  space and text that looks like another field ("x outcome=ok") is part of the value. This also applies to the
+  existing subagent item's agent_type (a format 4 rendering change). The agent_error text is the one exception
+  (last field, above). The field names, the "=" signs, the source words, " transcript=unread" and every number
+  are the tool's own text, joined after the pipeline (as the subagent item's counts are), so a redaction pattern
+  never rewrites a count
 ```
 
 A `turn`, `outcome` or `agent_error` item is an item like any other: it has an `s<N>.i<NNN>` id numbered in time order before any drop, it is listed in the manifest `items` when kept, it may be cited as evidence, and it lies inside the session's fence and section hash. The `empty` skip is decided without `outcome` items: a session whose only item would be its `outcome` item is skipped `empty`. A session's item counts in `coverage` include the format 4 items. The metric names do not change (a format 4 digest has the same 12 metrics).
@@ -624,8 +643,9 @@ per session: sort items by (priority, newest first); an agent with no parent cal
     agent_error item placed after such an agent count as newest; keep while session bytes + rendered size <= digest.session_max_bytes
 total: sort every kept item of every session by (priority, newest first, ref); the same items count as newest;
     keep while total + size <= digest.max_bytes
-"newest first" compares the item's time as ordered under Items (an agent_error item without a time of its own
-    takes its subagent item's)
+per session, "newest first" is the reverse of the time order under Items; in the total cap, "newest first"
+    compares the item's time only (an item with no time of its own counts as newest) and equal times keep ref order
+    (an agent_error item without a time of its own takes its subagent item's)
 render each session's kept items in time order; coverage counts the drops per cap
 ```
 
@@ -1370,7 +1390,7 @@ Linux and WSL (Ubuntu) are tested. macOS is expected to work: the roots, `flock`
 - Findings are model opinions about untrusted text. Evidence references prove only that the cited item exists in the digest, not that the finding is right. Runs of the same digest vary. Identity echoes, the marker and evidence references are integrity checks against mistakes; an injected session can satisfy all of them.
 - Claude Code's own bundled skills remain loadable through `Skill` (claude-session: `Skill(...)` rules do not restrict skills); `--tools Read Write Bash Skill` removes the tools a skill would need to act, and the live test lists the offered tools and skills of a retro session.
 - A forged transcript (a same-user process can write into `~/.claude/projects`) can add sessions with chosen counts and chosen text. The store treats every transcript as untrusted data; nothing it holds is an authorization. Every numeric field is validated (finite, non-negative, capped) before it is stored, so a forged line cannot overflow a sum, store infinity or NaN, print invalid JSON, wedge ingest or make a session unprunable; it can still add counts and costs within the caps. The owner order cannot authenticate a copy: a forged copy of an event key with a larger `output_tokens` becomes its owner and moves that event to the forger's session, and one duplicated event in a victim's main file makes that session's `reported_usd` null and hides `cost_mismatch`.
-- An `outcome` digest item repeats the stored snapshot's kind, outcome, end reason, turns and skill (see the next two risks): a hostile claude-session that wins the join chooses that text, within the text pipeline and its caps, and an `agent_error` item carries a subagent's error text, which can hold third-party content like any main-file error; both are inside the fence and are data to the retro session.
+- An `outcome` digest item repeats the stored snapshot's kind, outcome, end reason, turns and skill (see the next two risks): a hostile claude-session that wins the join chooses that text, within the text pipeline and its caps, and an `agent_error` item carries a subagent's error text, which can hold third-party content like any main-file error; both are inside the fence and are data to the retro session. An agent type and the text of an agent file are attacker-chosen like any transcript text; values are space-free (Format 4 items), so one cannot imitate another field.
 - Harness labels are unauthenticated, and a snapshot is a copy at one moment. Strings copied from claude-session (`skill`, `repo`, labels, kinds) are stored as received, capped, with lone surrogates replaced and nothing else removed (an ESC or NUL character stays in the stored text); they are made safe where they are printed, not where they are stored.
 - A hostile or buggy claude-session, or any same-user process that can run a command named by `claude_session_cmd` or forge its output, can list another run's Claude session id in `claude_session_ids` and pick its own `updated_at`, so it can win the join for that session (the newest `updated_at`) and replace its `kind`, `outcome`, cost and labels, hide it from the default view with the label `owner=self-improve` (labels are only a convenience, never a boundary), pin its own row (a row is replaced only by a newer value, within the 1-day future bound), or push other labels out of the 64 kept. The joined ids are always stored UUIDs, so no hostile id reaches output. The join is a convenience, not a boundary.
 - `remove_run_transcripts` deletes files in Claude Code's store; it removes only the transcript project directory of the tool's own retro session, matched by its exact name, with fd-based checks.
