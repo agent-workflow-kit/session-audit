@@ -392,6 +392,11 @@ class Gateway(Protocol):
         an append handle): the bytes written so far survive a crash. ``OSError`` on failure."""
         ...
 
+    def realpath(self, path: str | os.PathLike[str]) -> str:
+        """``os.path.realpath`` (every symlink resolved, a missing tail kept as written): what a
+        path really names, to compare with the path as written (``retro publish`` target checks)."""
+        ...
+
     def uid(self) -> int:
         """The effective user id: whose files count as "owned by the user"."""
         ...
@@ -1065,6 +1070,9 @@ class SystemGateway:
     def fsync_file(self, handle: BinaryIO) -> None:
         handle.flush()
         os.fsync(handle.fileno())
+
+    def realpath(self, path: str | os.PathLike[str]) -> str:
+        return os.path.realpath(path)
 
     def uid(self) -> int:
         return os.geteuid()

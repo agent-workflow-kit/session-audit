@@ -389,6 +389,30 @@ class FakeGateway:
         }
         return sorted(names)
 
+    def realpath(self, path: str | os.PathLike[str]) -> str:
+        """Every symlink of the in-memory tree resolved, like ``os.path.realpath`` (a missing
+        component is kept as written)."""
+        pending = posixpath.normpath(os.fsdecode(path)).split("/")[1:]
+        resolved = "/"
+        for _ in range(64):
+            if not pending:
+                return resolved
+            name = pending.pop(0)
+            if name in ("", "."):
+                continue
+            if name == "..":
+                resolved = posixpath.dirname(resolved)
+                continue
+            candidate = posixpath.join(resolved, name)
+            entry = self.files.get(candidate)
+            if entry is not None and entry.kind == "symlink":
+                target = posixpath.normpath(posixpath.join(resolved, entry.target))
+                resolved = "/"
+                pending = [*target.split("/")[1:], *pending]
+                continue
+            resolved = candidate
+        raise OSError(errno.ELOOP, "too many levels of symbolic links")
+
     def uid(self) -> int:
         return self.user_id
 
