@@ -723,6 +723,8 @@ def _stored_items(run: _Run, opened: Opened, previous: Progress) -> Iterator[_Ra
 
 def _scan_session(run: _Run, session_id: str) -> _Scan | str:
     """Pass 1 for one session: the compact scan, or the skip reason."""
+    if derive.is_rolled_up(run.conn, session_id):  # #45: no per-event detail is left
+        return "transcript_missing"
     row = run.conn.execute(
         "SELECT s.main_file_id, f.path, f.rereading FROM sessions s "
         "LEFT JOIN files f ON f.id = s.main_file_id WHERE s.session_id = ?",

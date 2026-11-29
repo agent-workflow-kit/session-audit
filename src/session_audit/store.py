@@ -311,6 +311,18 @@ def _tables(conn: sqlite3.Connection) -> set[str]:
     return {r[0] for r in rows if not r[0].startswith("sqlite_")}
 
 
+def has_rollups(conn: sqlite3.Connection) -> bool:
+    """Whether the store has migration 4500's ``rollups`` table. A read-only command never applies
+    a pending migration, so every query that has a rollup twin asks this first and uses the
+    events-only SQL when it is false (a store read before its migration has no rolled-up data)."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rollups'"
+        ).fetchone()
+        is not None
+    )
+
+
 def _read_ledger(conn: sqlite3.Connection) -> set[int] | None:
     """The applied numbers; None for a database with no ledger yet. A database that holds tables
     but no ledger is not a session-audit store."""
