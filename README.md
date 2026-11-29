@@ -164,8 +164,15 @@ import json, re, subprocess, sys
 
 event = json.load(sys.stdin)
 session_id = event.get("object_id", "")
-if event.get("final") and event.get("launch_kind") != "audit" and re.fullmatch(r"cs-[a-z2-7]{8}", session_id):
-    subprocess.run(["session-audit", "ingest", "--session", session_id, "--budget", "15s", "--quiet"], check=False)
+if (
+    event.get("final")
+    and event.get("launch_kind") != "audit"
+    and re.fullmatch(r"cs-[a-z2-7]{8}", session_id)
+):
+    subprocess.run(
+        ["session-audit", "ingest", "--session", session_id, "--budget", "15s", "--quiet"],
+        check=False,
+    )
 ```
 
 The id goes in argv as one argument and is never put in a shell string. `--budget 15s` keeps the run under claude-session's default 30 s hook timeout; a run that hits it stops cleanly and the next ingest finishes the rest. The kind `audit` is skipped because those are this tool's own retro sessions.
