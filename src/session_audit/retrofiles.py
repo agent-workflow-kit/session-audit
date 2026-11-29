@@ -109,13 +109,16 @@ def _check_private(gateway: Gateway, path: str) -> None:
         raise FilesError("a directory of the state directory is not a private directory")
 
 
-def _ensure_parent(gateway: Gateway, path: str) -> None:
-    """``path`` exists as a private directory: created 0700 when absent, checked when present."""
+def _ensure_parent(gateway: Gateway, path: str) -> bool:
+    """``path`` exists as a private directory: created 0700 when absent, checked when present.
+    True when this call created it."""
+    created = False
     try:
         gateway.lstat(path)
     except FileNotFoundError:
         try:
             gateway.mkdir(path, DIR_MODE)
+            created = True
         except FileExistsError:
             pass  # a concurrent run made it: checked below like any existing one
         except OSError as exc:
@@ -123,6 +126,7 @@ def _ensure_parent(gateway: Gateway, path: str) -> None:
     except OSError as exc:
         raise FilesError("a directory of the state directory cannot be read") from exc
     _check_private(gateway, path)
+    return created
 
 
 def _disk(exc: OSError) -> FilesError:
@@ -237,7 +241,7 @@ def write_digest_files(
     check_digest_hash(fenced)
     made: list[str] = []
     try:
-        _ensure_parent(gateway, os.path.join(state, DIGESTS))
+        created_digests = _ensure_parent(gateway, os.path.join(state, DIGESTS))
         digest_dir = _make_directory(gateway, os.path.join(state, DIGESTS), retro_id, made)
         _write_file(gateway, digest_dir, "digest.md", fenced.digest_bytes)
         _write_file(gateway, digest_dir, "manifest.json", fenced.manifest_bytes)
@@ -245,6 +249,8 @@ def write_digest_files(
         # the names themselves must survive a crash before the row anchors the directory
         _sync_directory(gateway, digest_dir)
         _sync_directory(gateway, os.path.dirname(digest_dir))
+        if created_digests:  # the new ``digests`` entry itself must be durable too
+            _sync_directory(gateway, state)
     except BaseException:
         _remove_made(gateway, made)
         raise

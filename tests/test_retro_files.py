@@ -229,7 +229,65 @@ def test_the_directories_are_fsynced_after_the_three_files_exist(
     assert events == [
         (str(state / "digests" / RETRO), files),
         (str(state / "digests"), files),
+        (str(state), files),  # the first retro made ``digests``: its entry in the state dir too
     ]
+
+
+def test_the_state_directory_is_fsynced_only_when_the_digests_directory_was_just_made(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = SystemGateway()
+    real_open_root = gateway.open_root
+    synced: list[str] = []
+
+    class Spy:
+        def __init__(self, inner: Any, path: str) -> None:
+            self._inner, self._path = inner, path
+
+        def fsync(self) -> None:
+            synced.append(self._path)
+            self._inner.fsync()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    def open_root(path: Any) -> Any:
+        return Spy(real_open_root(path), os.fspath(path))
+
+    monkeypatch.setattr(gateway, "open_root", open_root)
+    write_digest_files(gateway, str(state), RETRO, fenced(), CONTEXT)
+    assert synced.count(str(state)) == 1
+    assert synced[-1] == str(state)  # after the digests directory's own sync
+    synced.clear()
+    write_digest_files(gateway, str(state), "ra-zyxwvuts", fenced(), CONTEXT)
+    assert str(state) not in synced
+
+
+def test_a_failed_state_directory_fsync_removes_only_the_retro_directory(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = SystemGateway()
+    real_open_root = gateway.open_root
+
+    class Failing:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def fsync(self) -> None:
+            raise OSError(errno.EIO, "I/O error")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    def open_root(path: Any) -> Any:
+        handle = real_open_root(path)
+        return Failing(handle) if os.fspath(path) == str(state) else handle
+
+    monkeypatch.setattr(gateway, "open_root", open_root)
+    with pytest.raises(FilesError):
+        write_digest_files(gateway, str(state), RETRO, fenced(), CONTEXT)
+    assert not (state / "digests" / RETRO).exists()
+    assert (state / "digests").is_dir()  # not made by the retro: left alone
 
 
 def test_a_failed_directory_fsync_removes_what_was_made(

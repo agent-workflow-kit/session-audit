@@ -964,6 +964,34 @@ def test_a_step_that_fails_still_attempts_the_checkpoint_and_wins_the_exit_code(
     assert calls == ["checkpoint"]
 
 
+def test_a_failing_resume_starts_delete_keeps_the_committed_retro_starts_delete(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``retro_starts`` and ``retro_resume_starts`` are pruned in separate transactions: a failure
+    of the second leaves the first one's deletion committed."""
+    from session_audit.commands import prune as prune_module
+
+    conn = open_db(home)
+    conn.execute("INSERT INTO retro_starts (day, retro_id) VALUES ('2025-12-01', 'ra-aaaaaaaa')")
+    conn.execute(
+        "INSERT INTO retro_resume_starts (day, retro_id, attempt) "
+        "VALUES ('2025-12-01', 'ra-aaaaaaaa', 2)"
+    )
+    real = prune_module.retro_resume_starts
+
+    def failing(conn: sqlite3.Connection, now: Any, settings: Any, report: Any, **kw: Any) -> None:
+        if kw.get("apply"):
+            conn.execute("DELETE FROM retro_resume_starts")
+            raise CliError("failed", "the resume starts cannot be deleted")
+        real(conn, now, settings, report, **kw)
+
+    monkeypatch.setattr(prune_module, "retro_resume_starts", failing)
+    run = prune(capsys, gw)
+    assert run.code != 0
+    assert conn.execute("SELECT COUNT(*) FROM retro_starts").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM retro_resume_starts").fetchone()[0] == 1
+
+
 def test_an_unsafe_config_refuses_with_exit_20(
     gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
 ) -> None:
