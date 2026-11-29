@@ -21,11 +21,12 @@ from typing import Any
 
 import pytest
 
-from session_audit import publishtext
+from session_audit import publish, publishtext
 from session_audit.cli import main
 from session_audit.commands import retro_publish
 from session_audit.gateway import CallResult, CallStatus, SystemGateway
 from session_audit.interrupt import Interrupted
+from session_audit.store import STAMP_MARGIN_SECONDS
 
 from .ingesthelp import connect, state_dir_of
 from .retrohelp import add_retro  # noqa: F401 - re-exported for readers
@@ -73,6 +74,12 @@ class SendGateway(ClockedGateway):
         self.before_run: Callable[[], None] | None = None
         self.after_run: Callable[[], None] | None = None
         self.poison_script = False
+
+    def sleep(self, seconds: float) -> None:
+        # The store's racy-stamp wait compares a real ctime with the fake clock, so it always runs
+        # its four looks; skipping the real wait changes nothing in what a run does.
+        if seconds != STAMP_MARGIN_SECONDS:
+            super().sleep(seconds)
 
     def ask(self, prompt: str, *, limit: int = 64) -> str:
         self.prompts.append(prompt)
@@ -499,8 +506,12 @@ def test_a_live_publication_started_meanwhile_is_already_running(
 
 
 def test_the_store_locked_for_five_seconds_is_store_unwritable_with_nothing_stored(
-    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(publish, "CLAIM_BUSY_MS", 200)  # the 5 s wait, scaled down
     prepare(home)
     holder = connect(home)
     holder.isolation_level = None
@@ -1286,10 +1297,14 @@ def test_a_final_write_that_keeps_failing_is_publish_unknown_not_a_retryable_sto
 
 
 def test_a_final_write_on_a_locked_store_gives_up_within_seconds_not_minutes(
-    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import time
 
+    monkeypatch.setattr(retro_publish, "FINISH_BUSY_MS", 100)  # 1 s per try, scaled down
     prepare(home)
     holder = connect(home)
     holder.isolation_level = None
@@ -1306,7 +1321,7 @@ def test_a_final_write_on_a_locked_store_gives_up_within_seconds_not_minutes(
         holder.close()
     elapsed = time.monotonic() - started
     error(result, 12, "publish_unknown")
-    assert elapsed < 15, elapsed  # three tries at the default 30 s busy timeout took about 91 s
+    assert elapsed < 5, elapsed  # three tries at the default 30 s busy timeout took about 91 s
 
 
 def test_a_final_write_that_keeps_failing_names_the_note_of_a_file_target(
