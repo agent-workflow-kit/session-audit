@@ -585,6 +585,9 @@ MAX_AGENT_OPENS = 50  # agent files opened per session, across both passes and e
 MAX_RESTARTS = 2  # builds of one session started again because an agent file changed
 # Opens that pass 1 may not use, so pass 2 can still re-open the agents it keeps items of: the
 # per-session cap of ``agent_error`` items (format 4).
+# todo(#47): the open cap is cumulative, so after round 1 a restart rescan's pass 1 sees opens >= 30
+# and refuses every agent, including unchanged tried ones (they end up transcript=unread); issue 2
+# must budget opens per round or count pass-1 opens separately.
 PASS2_OPEN_RESERVE = 20
 
 
@@ -608,6 +611,7 @@ class _AgentBooks:
         ``MAX_AGENT_OPENS - PASS2_OPEN_RESERVE`` of them, pass 2 (``pass_two``) all of them."""
         if index in self.unread or (self.frozen and index not in self.tried):
             return False
+        # todo(#47): cumulative cap, see PASS2_OPEN_RESERVE: a restart rescan's pass 1 is refused.
         limit = MAX_AGENT_OPENS if pass_two else MAX_AGENT_OPENS - PASS2_OPEN_RESERVE
         if self.opens >= limit:
             return False

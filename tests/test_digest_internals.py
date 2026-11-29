@@ -273,6 +273,7 @@ def test_at_most_two_restarts_and_one_per_agent() -> None:
 
 
 def test_cap_counts_opens_across_restarts() -> None:
+    # Pins the current cumulative behavior of the open cap (see todo(#47) in digest.py).
     books = _AgentBooks()
     for i in range(30):
         assert books.take(i)
@@ -501,7 +502,7 @@ def test_an_agent_path_that_is_not_the_stored_file_is_bad_with_no_agent_text(
             os.mkfifo(agent)
         out = digest._render_kept(run, scan, set(range(len(scan))))
         assert out.bad_agents == (0,) and not out.ok
-        assert "agent says hi" not in out.texts.values() and "boom" not in out.texts.values()
+        assert not any("agent says hi" in text or "boom" in text for text in out.texts.values())
 
     with_run(corpus, gw, body)
 
@@ -557,12 +558,17 @@ def test_a_rescan_after_a_restart_keeps_the_books_of_the_session(
         assert all(isinstance(s, _Scan) for s in scans)
         books = scans[0].books  # type: ignore[union-attr]
         assert all(s.books is books for s in scans)  # type: ignore[union-attr]
-        assert books.take(0) and books.fail([0]) is True  # restart 1, then a rescan
+        before = books.opens
+        for i in range(30 - before):  # pass 1 spends its share of the opens before any restart
+            assert books.take(i)
+        assert books.opens == 30
+        assert books.fail([0]) is True  # restart 1, then a rescan
         assert digest._scan_session(run, S1).books.unread == {0}  # type: ignore[union-attr]
         assert books.fail([1]) is True  # restart 2
         assert digest._scan_session(run, S1).books.restarts == 2  # type: ignore[union-attr]
         assert books.fail([2]) is False  # the third failure does not restart
         spent = sum(books.take(i, pass_two=True) for i in range(1, 100))
-        assert books.opens <= digest.MAX_AGENT_OPENS and spent < 99
+        assert spent == digest.MAX_AGENT_OPENS - 30  # the opens of every rescan share one budget
+        assert books.opens == digest.MAX_AGENT_OPENS
 
     with_run(corpus, gw, body)
