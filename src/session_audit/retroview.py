@@ -432,6 +432,10 @@ def _archived_attempts(conn: sqlite3.Connection, retro_id: str) -> list[dict[str
     oldest first (``retro_attempts``), each row checked like the columns of the retro row (a row
     that does not fit makes the retro not fit). A retro with one attempt has none."""
     found: list[dict[str, Any]] = []
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'retro_attempts'"
+    ).fetchone():
+        return found  # a read never applies a migration: before 4400 every retro has one attempt
     for row in conn.execute(
         "SELECT attempt, state, reason, csession_id, outcome, cost_usd, turns, sandbox, "
         "finished_at FROM retro_attempts WHERE retro_id = ? ORDER BY attempt LIMIT ?",

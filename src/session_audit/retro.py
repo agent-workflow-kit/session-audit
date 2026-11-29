@@ -275,9 +275,12 @@ def reserved(ctx: Context, conn: sqlite3.Connection, day: str) -> int:
     (a run waiting on its ``pre-retro`` hook holds a place; a run whose process died does not).
     Read only."""
     count = conn.execute("SELECT COUNT(*) FROM retro_starts WHERE day = ?", (day,)).fetchone()[0]
-    count += conn.execute(
-        "SELECT COUNT(*) FROM retro_resume_starts WHERE day = ?", (day,)
-    ).fetchone()[0]
+    if conn.execute(  # a read-only plan applies no migration: the table may not exist yet (4400)
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'retro_resume_starts'"
+    ).fetchone():
+        count += conn.execute(
+            "SELECT COUNT(*) FROM retro_resume_starts WHERE day = ?", (day,)
+        ).fetchone()[0]
     stamp = int(ctx.gateway.now().timestamp() * 1000)
     for retro_id, *lease in conn.execute(
         "SELECT id, lease_pid, lease_start, lease_expires_at FROM retros "

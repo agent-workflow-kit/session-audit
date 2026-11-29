@@ -523,9 +523,12 @@ def retros(
             if page:
                 slots = ",".join("?" * len(page))
                 if transaction is None:
-                    tables["retro_attempts"] += store_conn.execute(
-                        f"SELECT COUNT(*) FROM retro_attempts WHERE retro_id IN ({slots})", page
-                    ).fetchone()[0]
+                    # a read-only plan never applies migration 4400: the table may not exist yet
+                    if _has_table(store_conn, "retro_attempts"):
+                        tables["retro_attempts"] += store_conn.execute(
+                            f"SELECT COUNT(*) FROM retro_attempts WHERE retro_id IN ({slots})",
+                            page,
+                        ).fetchone()[0]
                 else:
                     with transaction() as conn:
                         conn.execute(
@@ -621,8 +624,10 @@ def _starts_before_cutoff(
     cutoff = (today - timedelta(days=RETRO_START_KEEP_DAYS)).isoformat()
     if apply:
         count = conn.execute(f"DELETE FROM {table} WHERE day < ?", (cutoff,)).rowcount
-    else:
+    elif _has_table(conn, table):  # a read-only plan never applies migration 4400
         count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE day < ?", (cutoff,)).fetchone()[0]
+    else:
+        count = 0
     report.tables[table] += count
 
 

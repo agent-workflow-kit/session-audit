@@ -120,13 +120,20 @@ _LIST_COLUMNS = (
     "SELECT r.id, r.key, r.state, r.reason, r.created_at, r.started_at, r.finished_at, "
     "r.scope, r.resolved_scope, r.counts, r.skill, r.model, r.session_map, r.warnings, "
     "r.dropped, r.cost_usd, r.turns, r.sandbox, r.outcome, r.csession_id, r.redacted, "
-    "r.again_of, r.mode, r.attempt, "
+    "r.again_of, r.mode, {attempt} AS attempt, "
     f"{SUPERSEDED_SQL} AS superseded, "
     "EXISTS (SELECT 1 FROM retro_artifacts a WHERE a.retro_id = r.id) AS has_artifact, "
     "(SELECT a.summary FROM retro_artifacts a WHERE a.retro_id = r.id) AS summary, "
     "(SELECT s.cleanup_state FROM retro_sessions s WHERE s.csession_id = r.csession_id) "
     "AS cleanup_state FROM retros r"
 )
+
+
+def _list_columns(conn: sqlite3.Connection) -> str:
+    """``_LIST_COLUMNS`` for this store: a read never applies a migration, so a store that has not
+    taken 4400 yet has no ``retros.attempt`` and every retro is attempt 1."""
+    has_attempt = any(r[1] == "attempt" for r in conn.execute("PRAGMA table_info(retros)"))
+    return _LIST_COLUMNS.format(attempt="r.attempt" if has_attempt else "1")
 
 
 def _where(filters: ListFilters) -> tuple[str, list[Any]]:
@@ -161,7 +168,7 @@ def list_rows(
     body aside) is skipped and counted in ``unfit[0]``, not toward ``limit``."""
     where, params = _where(filters)
     cursor = conn.execute(
-        f"{_LIST_COLUMNS} WHERE {where} ORDER BY r.created_at DESC, r.id DESC", params
+        f"{_list_columns(conn)} WHERE {where} ORDER BY r.created_at DESC, r.id DESC", params
     )
     names = [column[0] for column in cursor.description]
     rows: list[dict[str, Any]] = []

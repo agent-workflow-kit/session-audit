@@ -872,3 +872,69 @@ def test_the_largest_context_stays_far_below_the_resume_reader_cap() -> None:
         "ra-abcdefgh", fenced, marker="m" * 64, metrics=metrics, skipped=skipped
     )
     assert len(context.data) < 1024 * 1024 and context.data.endswith(b"\n")
+
+
+def test_a_prune_plan_on_a_store_before_migration_4400_counts_zero_for_the_new_tables(
+    corpus: Corpus, gw: RetroGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A read-only plan applies no migration: it must not query a table the store never took."""
+    from session_audit.migrations import MIGRATIONS
+    from session_audit.store import open_store
+
+    old = [m for m in MIGRATIONS if m.number < 4400]
+    open_store(gw, str(state_dir_of(corpus.home)), migrations=old).close()
+    conn = connect(corpus.home)
+    conn.execute(
+        "INSERT INTO retros (id, key, state, created_at) VALUES (?, ?, 'failed', 0)",
+        ("ra-aaaaaaaa", "k" * 64),
+    )
+    conn.commit()
+    conn.close()
+    capsys.readouterr()
+    assert cli.main(["prune", "--dry-run", "--json"], gateway=gw) == 0
+    tables = json.loads(capsys.readouterr().out)["tables"]
+    assert (tables["retros"], tables["retro_attempts"], tables["retro_resume_starts"]) == (1, 0, 0)
+    after = connect(corpus.home)
+    try:
+        names = {r[0] for r in after.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        after.close()
+    assert "retro_attempts" not in names  # the plan migrated nothing
+
+
+def test_a_store_before_migration_4400_is_read_as_attempt_one_with_no_archive(
+    corpus: Corpus, gw: RetroGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A read applies no migration (``store.open_read_only``): after an upgrade ``retro list``,
+    ``retro show`` and ``export retros`` work before the first writer migrates the store."""
+    from session_audit.migrations import MIGRATIONS
+    from session_audit.store import open_store
+
+    old = [m for m in MIGRATIONS if m.number < 4400]
+    open_store(gw, str(state_dir_of(corpus.home)), migrations=old).close()
+    add_retro(corpus.home, "a" * 64, retro_id="ra-aaaaaaaa", state="done")
+    for argv, member in (
+        (["retro", "list", "--json"], lambda d: d["retros"][0]),
+        (["retro", "show", "ra-aaaaaaaa", "--json"], lambda d: d),
+    ):
+        capsys.readouterr()
+        assert cli.main(argv, gateway=gw) == 0
+        found = member(json.loads(capsys.readouterr().out))
+        assert found["attempt"] == 1 and found.get("attempts", []) == []
+    capsys.readouterr()
+    assert cli.main(["export", "retros", "--json"], gateway=gw) == 0
+    assert '"attempt": 1' in capsys.readouterr().out.replace('"attempt":1', '"attempt": 1')
+    conn = connect(corpus.home)  # the daily limit counts only the tables the store has
+    try:
+        ctx_conn = conn
+        ctx = retro_ctx(gw, corpus)
+        assert retro.reserved(ctx, ctx_conn, retro.local_day(ctx)) == 0
+        ctx.close()
+    finally:
+        conn.close()
+    after = connect(corpus.home)
+    try:
+        names = {r[0] for r in after.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        after.close()
+    assert "retro_attempts" not in names  # nothing was migrated
