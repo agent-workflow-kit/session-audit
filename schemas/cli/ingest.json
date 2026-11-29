@@ -53,6 +53,89 @@
       ],
       "additionalProperties": false
     },
+    "records": {
+      "type": "object",
+      "description": "The opt-in record collection (harness.records): per source its state (off: not listed; not_run: this ingest has no harness step), the valid list entries, the rows written and the dropped entries, failed show calls and nulled values.",
+      "properties": {
+        "agent_spawn": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": [
+                "off",
+                "not_run",
+                "skipped",
+                "absent",
+                "too_old",
+                "failed",
+                "partial",
+                "ok"
+              ]
+            },
+            "listed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "captured": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "errors": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "state",
+            "listed",
+            "captured",
+            "errors"
+          ],
+          "additionalProperties": false
+        },
+        "review_run": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": [
+                "off",
+                "not_run",
+                "skipped",
+                "absent",
+                "too_old",
+                "failed",
+                "partial",
+                "ok"
+              ]
+            },
+            "listed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "captured": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "errors": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "state",
+            "listed",
+            "captured",
+            "errors"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "agent_spawn",
+        "review_run"
+      ],
+      "additionalProperties": false
+    },
     "warnings": {
       "type": "array",
       "items": {

@@ -9,11 +9,11 @@ Key words: **must**, **should**, **may** as in the design guide.
 session-audit analyzes Claude Code sessions after the fact. It has two halves that never mix.
 
 - **Deterministic half** (`ingest`, `sessions`, `usage`, `show`, `export`, `prune`, `rollup`): reads Claude Code's transcript files with a hardened incremental reader, stores counts (never conversation text) in its own store, and answers usage questions from the store. No model is called.
-- **Model half** (`retro run`, `retro resume`, `retro list|show|delete`): builds a bounded, redacted, fenced digest of a chosen set of sessions, runs one headless, sandboxed model session over it through claude-session, validates the artifact strictly and stores the retro. The retro contains findings ("what went well and badly") and improvement candidates. It never changes anything outside the tool's own store.
+- **Model half** (`retro run`, `retro resume`, `retro list|show|delete`): builds a bounded, redacted, fenced digest of a chosen set of sessions, runs one headless, sandboxed model session over it through claude-session, validates the artifact strictly and stores the retro. The retro contains findings ("what went well and badly") and improvement candidates. It never changes anything outside the tool's own store; the one later action that does is `retro publish` (1.x, #42, next paragraph).
 
-The tool takes no external action: it does not post, push, merge, create tickets or write notes. Another tool (self-improve, later) may read a stored retro through `retro show --json`; session-audit does not know that tool exists.
+The tool takes one external action, `retro publish` (1.x, #42; see Retro publish): on a human's confirmation it hands the summary and findings of a stored `done` retro, re-sanitized and fenced, to a command or a note directory the user configured, and records an `audit.jsonl` entry. Nothing else posts, pushes, merges, creates tickets or writes notes, and nothing is published unless `publish.targets` is configured (it is empty by default). Another tool (self-improve, later) may read a stored retro through `retro show --json`; session-audit does not know that tool exists.
 
-Dependencies: claude-session (binding A; optional for the deterministic half, required for `retro run`) and agent-spawn (binding A; only for `retro run --mode interactive`, see Interactive retro; a missing agent-spawn is a reported state). Only a pending `retro_agents` row, which exists only after an interactive run, makes housekeeping (`retro run` step 5 and `prune`) call agent-spawn, and `validate` reads `agent-spawn --version` for its `agent_spawn_too_old` warning; with no such row a headless run and `prune` make no agent-spawn call. Nothing else. Third-party Python packages: `pyyaml` and `pydantic` only.
+Dependencies: claude-session (binding A; optional for the deterministic half, required for `retro run`) and agent-spawn (binding A; only for `retro run --mode interactive`, see Interactive retro, and for the opt-in record enrichment below; a missing agent-spawn is a reported state). Only a pending `retro_agents` row, which exists only after an interactive run, makes housekeeping (`retro run` step 5 and `prune`) call agent-spawn, and `validate` reads `agent-spawn --version` for its `agent_spawn_too_old` warning; with no such row a headless run and `prune` make no agent-spawn call. From the 1.x release of [Record enrichment](#record-enrichment), and only when the user lists a source in `harness.records` (default empty), `ingest` also reads agent-spawn (`--version`, `list --no-liveness`, `show --no-liveness`) and review-run (binding A, optional: `--version`, `list`; review-run's `list` creates and migrates its own state on first use, a known side effect of installing and listing it); a missing one is a reported state. Nothing else. Third-party Python packages: `pyyaml` and `pydantic` only.
 
 ## Concepts
 
@@ -22,6 +22,7 @@ Dependencies: claude-session (binding A; optional for the deterministic half, re
 - **Agent**: a subagent transcript linked to its parent session by the path of its directory; its parent tool call is the `toolUseId` of its `agent-<id>.meta.json`. An agent file read before its parent's main file creates the session row from the path.
 - **Event**: one counted fact (a message's tokens, a tool call, a tool error, a denial, an interruption, a turn duration, a compaction) with its 15-minute UTC slot, session, agent (or main), model and tool. Everything `usage`, `sessions` and `show` print is aggregated from counted events at query time (see Counting rules). The counted events of an old session whose transcripts are gone may be stored as rolled-up 15-minute totals instead, which give the same output (Counting rules 9, `rollup`).
 - **Harness snapshot**: facts copied from claude-session for a run whose Claude Code session ids include the session, joined to the session at query time (see Harness enrichment). Tagged `source: harness`.
+- **Record snapshot** (1.x, opt-in): facts copied from an agent-spawn agent record or a review-run run record, joined to a session at query time only through ids those tools recorded (see Record enrichment). Tagged `source: agent-spawn` or `source: review-run`.
 - **Retro**: a stored result of `retro run`, identified by `ra-` followed by 8 lowercase base32 characters (`^ra-[a-z2-7]{8}$`).
 - **Digest**: the bounded, redacted, fenced text built from the store and transcripts for one retro. Items have ids `s<N>.i<NNN>` (session number within the retro, item number); metrics have ids `s<N>.<metric>` and `total.<metric>` (see Digest, Numbering).
 - **Id and label grammars**: what users type is a session id prefix, a retro id prefix and a label. Label keys are `^[a-z0-9][a-z0-9_.-]{0,63}$` and label values 0 to 256 characters from `A-Za-z0-9._:/#@+=,-` (claude-session's grammar). Actors are `human:<name>` or `auto:<name>`. A claude-session session id is `^cs-[a-z2-7]{8}$`. Every other id grammar is exact in [`schemas/defs.json`](../schemas/defs.json); the event id (`^ev-[a-z2-7]{26}$`) is exact in the hook schemas (`schemas/hooks/*.json`).
@@ -31,7 +32,7 @@ Dependencies: claude-session (binding A; optional for the deterministic half, re
 
 Where meaningful on every command: `--json`, `--config PATH`, `--verbose`, `--quiet`, `--dry-run`, `--yes`, `--version`. `--version` prints the version from package metadata and never `0.0.0`; it works with a broken config or a newer store.
 
-Global flags are accepted before or after the command name; `--verbose` and `--quiet` cannot be combined (exit 2 naming `--quiet`). `--dry-run` and `--yes` exist only on the commands whose synopsis lists them. Commands that change the store (`ingest`, `retro run`, `retro resume`, `retro delete`, `prune`, `rollup`) accept `--actor ACTOR` (default `human:<user>` from a terminal, otherwise `auto:unknown`; `<user>` is `me.name`, by default the OS user name with every character outside `[A-Za-z0-9._@/-]` replaced by `_`, cut to 64). The actor is written to `log.jsonl`. No command takes an external action, so `--decision-id` is accepted only on `retro run` and `retro resume` and records the ids that hook output returned.
+Global flags are accepted before or after the command name; `--verbose` and `--quiet` cannot be combined (exit 2 naming `--quiet`). `--dry-run` and `--yes` exist only on the commands whose synopsis lists them. Commands that change the store (`ingest`, `retro run`, `retro resume`, `retro delete`, `prune`, `rollup`) accept `--actor ACTOR` (default `human:<user>` from a terminal, otherwise `auto:unknown`; `<user>` is `me.name`, by default the OS user name with every character outside `[A-Za-z0-9._@/-]` replaced by `_`, cut to 64). The actor is written to `log.jsonl`. `retro publish`, the one external action, also accepts `--actor`; its actor is written to `audit.jsonl` (see Audit). `--decision-id` is accepted on `retro run` and `retro resume`, where it records the ids that hook output returned, and on `retro publish`, where the ids are recorded in its audit records.
 
 Errors go to stderr. With `--json` they are also printed on stdout as `{"error": {"code": "...", "message": "...", "details": {...}}}` (`schemas/cli/error.json`). A refusal (exit 20) carries `details.reason`. A usage error from the command line (an unknown flag, a missing value, an invalid choice) is exit 2 with a fixed message; `details.field` names the long option when the error is about one, and the text of the argument is never echoed. A failed write to standard output (a closed pipe or descriptor) ends the run with exit 1 whatever the command was doing, and a command whose implementation has not landed returns exit 1 `internal` after its flags validated.
 
@@ -52,6 +53,8 @@ Errors go to stderr. With `--json` they are also printed on stdout as `{"error":
 | 22 | The retro session finished but its artifact is missing or invalid (retro state `failed`); `details.reason` is one of the validation reasons (`no_artifact`, `artifact_invalid`, `identity_mismatch`, `marker_mismatch`, `no_valid_findings`) and `details.retro_id` names the retro |
 | 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM after stopping its own work cleanly |
 
+**`retro publish` exits** (from the release that adds it; the table rows above keep their meaning, and this paragraph adds what the command uses; see Retro publish, Order of checks): 2 also for `retro publish` without the interactive confirmation and without `--yes` (`details.reason: confirmation_required`, also for a confirmation answered with anything but `yes`), `--yes` without `--expect-payload` (`details.field`: `--expect-payload`), an unknown `--target`, or no `--target` while more than one target is configured (`details.field`: `--target`); 10 for an unknown retro or one `retro show` would refuse; 11 when a `pre-publish` hook vetoed (`details.reason: hook_vetoed`, `details.publication_id`); 12 with `details.reason` `publish_failed` (the target definitely received nothing; `retryable: true`, except the reason `link_unsupported`, which needs a different directory), `publish_unknown` (the command may have delivered the payload; `retryable: false`; check the target, then `--again`) or `store_unwritable` (also when the `attempted` audit record cannot be written, nothing is sent, or when the claim transaction cannot take the write lock within 5 s, nothing is stored; `retryable: true`), with `details.publication_id` once the publication row exists; 13 when a `pre-publish` hook escalated (`details.reason: hook_escalated`); 20 with the publish Refusal reasons; a canceled row exits by its reason: `hook_vetoed` 11, `hook_escalated` 13, `audit_failed` 12 `store_unwritable` (retryable), `lease_lost` 12 `publish_failed` (retryable: the lease was lost or too short before anything was sent, so the target definitely received nothing), `target_unsafe` 20 `target_unsafe`, `interrupted` 128 plus the signal; 21 for an ambiguous retro prefix. The error envelope's `details` gains the key `publication_id` (`^pb-[a-z2-7]{8}$`), and `hook` may also be `pre-publish` or `post-publish`.
+
 **Prefixes.** Prefixes are case-insensitive (lowercased). Exit 21 `details.matches` lists at most 20 ids (sorted) and `details.matched` gives the total.
 
 **Error envelope** (`schemas/cli/error.json`). `code` is a closed enum mapped to the exit code in the table above: `internal`, `usage`, `config_invalid`, `not_found`, `vetoed`, `failed`, `needs_human`, `session_ended`, `refused`, `ambiguous`, `artifact_invalid`; `schemas/defs.json#/$defs/error` links here. `message` is a fixed string of the tool, never transcript, model or input text. `details` is a closed object that holds only ids, counts and enums, with these keys: `reason`, `retryable` (boolean), `matched` and `limit` (integers), `retro_id`, `id`, `matches`, `deleted` (retro ids: `retro delete` names the retros that were deleted when a later step failed), `field` (the config key, flag or environment variable at fault, never its value), `hook` (`pre-retro`, `post-retro` or `post-attention`), `outcome` (a claude-session outcome token) and `end_reason` (a claude-session token). Required keys: `reason` for `refused` (a Refusal reason), `failed` (the exit 12 reasons), `vetoed` (`hook_vetoed`), `needs_human` (`hook_escalated`, `session_blocked`, `session_needs_input`) and `artifact_invalid` (the validation reasons); `session_ended` (exits 14 to 18) carries `outcome` and `retro_id`, never `reason`; `retryable` for `failed`; `matches` for `ambiguous`; `id` for `not_found`.
@@ -68,9 +71,17 @@ With `--json`, a non-zero exit prints only the envelope. This includes exits 11,
 | `live_sessions_only` | Every matched session changed within `retro.quiet_after` |
 | `empty_scope` | The scope matches no stored session, or every skip was not `live` and nothing is left |
 | `store_newer` | `state.db` was written by a newer version |
-| `already_running` | `retro run` (or `retro resume`) found a non-final retro with the same key and a live lease; `details.retro_id` names it |
+| `already_running` | `retro run` (or `retro resume`) found a non-final retro with the same key and a live lease; `details.retro_id` names it. `retro publish` found a `sending` publication of the pair with a live lease; `details.publication_id` names it |
 | `in_use` | `retro delete` on a retro whose run is still live, or `retro resume` on a final retro whose lease is still live (its process is still in cleanup or its post hooks) |
 | `cron_block_malformed` | `cron install` or `cron uninstall` found a managed block that is not exactly one start line followed later by exactly one end line |
+| `publish_disabled` | `retro publish` with no target configured (`publish.targets` is empty, the default) |
+| `unattended_disabled` | `retro publish --yes` while `publish.allow_yes` is false (the default) |
+| `target_unsafe` | `retro publish` on a target whose command or directory fails the target checks of Retro publish, Targets (`details.field` names `publish.targets.<name>`) |
+| `not_publishable` | `retro publish` on a retro whose state is not `done`; `details.retro_id` names it |
+| `payload_too_large` | The publish payload is larger than the target's `max_bytes` (`details.limit` is the limit, `details.matched` the size) |
+| `payload_changed` | The payload differs from `--expect-payload`, or the payload rebuilt inside the claim transaction differs from the one that was confirmed (the retro or the config changed in between); nothing is sent |
+| `previous_unknown` | An earlier publication of the retro to the target has an unknown outcome (`publish_unknown`, or a crash during its send); check the target, then pass `--again`; `details.publication_id` names it |
+| `publish_limit` | `publish.per_day` publications were already counted today (rows whose send started, plus rows being sent; see Retro publish, Idempotency; `details.limit` is the limit) |
 | `not_resumable` | `retro resume` on a retro whose state is not `failed` or `escalated` (a `done`, `canceled` or non-final retro), or whose current or an archived attempt ran unsandboxed (`sandbox` false, or null while its `outcome` is set, so the model session ran with an unknown sandbox state; a launch-phase end with `sandbox` null is resumable; the hint is `retro run --again`); `details.retro_id` names it (see Retro resume) |
 | `resume_limit` | `retro resume` on a retro that has reached `retro.max_attempts` attempts (`details.limit` is the limit, `details.retro_id` names it) |
 | `cleanup_pending` | `retro resume` on a retro whose earlier session is not forgotten yet (a `retro_sessions` row of the retro with no forgotten time that is not `skipped`, or a pending `retro_agents` row of it); housekeeping retries it, so a later run can go ahead; `details.retro_id` names the retro |
@@ -122,7 +133,7 @@ Reads new transcript bytes into the store and, when claude-session is installed,
 - `--since`: a session's files are all considered when any of them (main or subagent) was modified at or after the time (see Time arguments). Default: every file under the roots. An unsafe entry (a symlink, a hard-linked or foreign file) cannot be attributed to a session, so `--since` never leaves it out: it is counted in `files.seen` and `files.unsafe` whatever the time.
 - `--path`: restrict to files under this root (repeatable; resolved by components below a configured root; a path outside every root exits 2 naming `--path`).
 - `--session CSESSION_ID`: takes a claude-session id (other commands take Claude Code session ids). The id must match `^cs-[a-z2-7]{8}$` (else exit 2 naming `--session`, with a hint when the value is a Claude Code session id). Runs `claude-session status --json` (no lease needed) and stores the snapshot (`upsert_harness_run` in Harness enrichment); exit 10 when claude-session reports the id unknown, and exit 12 (`claude_session_missing`, `claude_session_too_old`, `claude_session_error`) when claude-session is not usable. Then, when the ingest lease is free, it reads the transcript files of the snapshot's Claude session ids; when the lease is held it exits 0 with `files_deferred: true` (the running or next full ingest reads them). `--dry-run` with `--session` exits 2 (a dry run never calls claude-session). This is the target of the hook recipe in Harness enrichment.
-- `--no-harness`: skip claude-session entirely for this run (not even `--version`).
+- `--no-harness`: skip claude-session entirely for this run (not even `--version`), and the record collection of Record enrichment with it.
 - `--rebuild`: re-read every transcript still on disk from the start and rebuild its events (see Upgrades). Rows of transcripts no longer on disk are kept. Requires `--yes` when stdin is not a terminal (`--dry-run` changes nothing and needs none). With `--path`, `--since` or `--session` it exits 2 (`details.field`: `--rebuild`); with `--dry-run` it prints how many files would be reread (`files.rewritten`); under a held lease it exits 0 `already_running` with a warning naming `--rebuild`.
 - `--budget`: overall time budget for the run (default `ingest.budget`, 300 s). A run that hits it stops cleanly, exits 0 with `complete: false`, and the next run resumes.
 - `--dry-run`: reads and parses but writes nothing and never calls claude-session; prints what would change. Combined with `--session` it exits 2 (`details.field`: `--dry-run`).
@@ -158,7 +169,7 @@ Lists stored sessions, newest first by default, filtered as in Session filters. 
 
 `session-audit usage --by DIM[,DIM] [filters as in Session filters] [--include-self-improve] [--tz ZONE] [--limit N] [--json]`
 
-Deterministic analytics over counted events (see Counting rules). Dimensions: `day`, `week`, `month`, `project`, `model`, `kind`, `entrypoint`, `tool`, `session`, `label=<key>`. At most two dimensions, each at most once. `--tz` overrides `time_zone` for day, week and month bucketing; a null slot gives a null `day`, `week` or `month` key. Output: `{"by": [...], "rows": [...], "totals": {...}, "truncated": bool, "window_rounded": bool, "store": {...}}` (`schemas/cli/usage.json`; `window_rounded` is printed from the release that adds `rollup`, and a reader treats a missing key as false). `key` is an array with one entry per dimension in `by` (null when a value is missing), in the same order, never a joined string. `totals` has the row fields without `key`.
+Deterministic analytics over counted events (see Counting rules). Dimensions: `day`, `week`, `month`, `project`, `model`, `kind`, `entrypoint`, `tool`, `session`, `label=<key>`, and from the 1.x release of Record enrichment `review_repo` and `review_state` (see Record enrichment, Outputs). At most two dimensions, each at most once. `--tz` overrides `time_zone` for day, week and month bucketing; a null slot gives a null `day`, `week` or `month` key. Output: `{"by": [...], "rows": [...], "totals": {...}, "truncated": bool, "window_rounded": bool, "store": {...}}` (`schemas/cli/usage.json`; `window_rounded` is printed from the release that adds `rollup`, and a reader treats a missing key as false). `key` is an array with one entry per dimension in `by` (null when a value is missing), in the same order, never a joined string. `totals` has the row fields without `key`.
 
 - Rows aggregate counted events in the filter set; `totals` are computed once over the same filter set (distinct sessions), never as the sum of rows.
 - Per row: `sessions` is the distinct count of sessions contributing; `tokens` the four counters of message events; `tool_calls`, `tool_errors`, `denials` and `interruptions` counts of those events; `active_seconds` the sum of turn events (null when the row has none); `cost.estimated_usd` from each message event's tokens and the price table; `cost.unknown_tokens` tokens of models with no price; `cost.reported_usd` as in Counting rules 2 (a sum over the contributing sessions, all-or-null, null under `--since` or `--until` and when a dimension splits a session); `flags` the union of the contributing sessions' flags.
@@ -233,7 +244,7 @@ Deletes retros, their `retro_artifacts` and `retro_attempts` rows and their dige
 
 `session-audit prune [--dry-run] [--actor ACTOR] [--json]`
 
-Applies the retention rules (see Retention), runs the rollup pass when `rollup.enabled` is true (see `rollup`), and runs the housekeeping step of Retro lifecycle (recovery, cleanup retries). It runs without claude-session: retention and local deletes still run, and recovery and cleanup wait with the warning `recovery_deferred`. It calls agent-spawn only for pending `retro_agents` rows (and defers them with `recovery_deferred` without it); no further `retro_agents` retry starts after housekeeping's 120 s; a call already started ends within its own timeout (`show` 60 s, `teardown` 120 s). Retention is configured policy, so it does not ask for confirmation; automation may run it. `prune --dry-run` lists planned recoveries and touches nothing. Output `schemas/cli/prune.json`: `{dry_run, tables, recoveries, warnings, rollup}`. `tables` counts deleted rows per table (`sessions`, `agents`, `events`, `files`, `harness_runs`, `retros`, `digests`, `log_entries`, `retro_starts`, `retro_sessions`, `retro_agents`, `pruned_sessions`, `rollups`: rolled-up rows of pruned sessions (events rolled up by the pass are not in `tables.events`), and, from the release that adds `retro resume`, `retro_attempts` (archived attempts of pruned retros) and `retro_resume_starts`; a reader treats a missing key as 0); `recoveries` lists the retro ids recovered (or, with `--dry-run`, to be recovered); `warnings` is a closed set (`ingest_busy`, `recovery_deferred`). Warnings go to stderr in `retro run` and to `warnings` here.
+Applies the retention rules (see Retention), runs the rollup pass when `rollup.enabled` is true (see `rollup`), and runs the housekeeping step of Retro lifecycle (recovery, cleanup retries). It runs without claude-session: retention and local deletes still run, and recovery and cleanup wait with the warning `recovery_deferred`. It calls agent-spawn only for pending `retro_agents` rows (and defers them with `recovery_deferred` without it); no further `retro_agents` retry starts after housekeeping's 120 s; a call already started ends within its own timeout (`show` 60 s, `teardown` 120 s). Retention is configured policy, so it does not ask for confirmation; automation may run it. `prune --dry-run` lists planned recoveries and touches nothing. Output `schemas/cli/prune.json`: `{dry_run, tables, recoveries, warnings, rollup}`. `tables` counts deleted rows per table (`sessions`, `agents`, `events`, `files`, `harness_runs`, `retros`, `digests`, `log_entries`, `retro_starts`, `retro_sessions`, `retro_agents`, `pruned_sessions`, `rollups`: rolled-up rows of pruned sessions (events rolled up by the pass are not in `tables.events`), from the 1.x release of Record enrichment `agent_records` and `review_records`, and, from the release that adds `retro resume`, `retro_attempts` (archived attempts of pruned retros) and `retro_resume_starts`; a reader treats a missing key as 0); `recoveries` lists the retro ids recovered (or, with `--dry-run`, to be recovered); `warnings` is a closed set (`ingest_busy`, `recovery_deferred`). Warnings go to stderr in `retro run` and to `warnings` here.
 
 The rollup pass runs right after session retention, inside the same ingest lease (so `ingest_busy` skips both), bounded by `rollup.budget`; a pass the budget stops is resumed by the next `prune`. `rollup` is null when `rollup.enabled` is false or the lease was busy, and otherwise the counts object of `rollup` (`{complete, sessions, waiting, events, rows}`, `defs.json#/$defs/rollup_counts`; with `--dry-run`, what the pass would do now). For `prune` the waiting counts are in `rollup.waiting`; no stderr hint and no prune warning is added for `no_clean_ingest`. `prune` never vacuums and asks no confirmation: an enabled rollup is configured policy, like retention. `tables.rollups` and `rollup` are printed from the release that adds `rollup`; a reader treats missing keys as 0 and null. The prune log entry is unchanged; a pass that rolled anything writes its own `rollup` log entry.
 
@@ -277,6 +288,23 @@ Human output (unless `--quiet`): `rollup: rolled N sessions (E events into R row
 
 Exit codes: 0 (also for `already_running`, an incomplete pass and a skipped vacuum), 2 (usage, `confirmation_required`), 12 (`store_unwritable`), 20 (`config_unsafe`, `store_newer`).
 
+### `retro publish`
+
+`session-audit retro publish RETRO_ID [--target NAME] [--again] [--expect-payload SHA256] [--decision-id ID]... [--dry-run] [--yes] [--actor ACTOR] [--json]`
+
+1.x (#42). Publishes the summary and findings (and, only when the target's `include` names them, the candidates) of one stored `done` retro to one configured target: a command that receives a fixed JSON document on stdin, or a note file written into a configured directory. It is the tool's only external action, it is off until `publish.targets` is configured, and a published post or note cannot be taken back by the tool (session-audit has no unpublish; a note file can be deleted by hand, a post only through the target's own means). The full rules (what is published, the text pipeline, the targets and their contracts, the confirmation, idempotency, the order of checks, the outcomes, signals, the hooks and the audit records) are in Retro publish; this entry lists the flags.
+
+- `RETRO_ID`: one retro id or prefix (as `retro show`; at least 4 characters after `ra-`).
+- `--target NAME`: a key of `publish.targets` (`^[a-z0-9][a-z0-9_-]{0,31}$`). It may be left out only when exactly one target is configured.
+- `--again`: publish again although this retro was already published to this target (state `published`), or after an earlier publication whose outcome is unknown (`previous_unknown`). The new publication records `again_of`.
+- `--expect-payload SHA256`: the publication proceeds only when the SHA-256 of the exact payload bytes equals this value (64 lowercase hex characters; else exit 2 naming the flag). It binds a reviewed `--dry-run` to a later run. Required with `--yes`, except with `--dry-run`.
+- `--decision-id ID`: caller-supplied gate decision ids (the grammar of Hooks, at most 32 with the hook ids), recorded in the audit records.
+- `--dry-run`: builds the exact payload and prints it with its hash and the checks a real run would make; reads the store read-only, writes nothing (no row, no audit record, no file), runs no hook and starts no command. Needs no confirmation. It takes precedence over `--yes`: with both, `--yes` is accepted, needs no `--expect-payload` and only sets `confirmed: yes` in the output.
+- `--yes`: skip the interactive confirmation. Accepted only when `publish.allow_yes` is true (else exit 20 `unattended_disabled`) and only together with `--expect-payload` (not needed with `--dry-run`).
+- `--actor ACTOR`: as in Global flags; recorded in the audit records. The actor is a claim, not an authentication: the confirmation rule and `publish.allow_yes`, not the actor, decide whether a publication needs a human.
+
+`--json` output: `schemas/cli/retro-publish.json` (see Retro publish, Output). Exit codes: see Exit codes, `retro publish` exits.
+
 ### `export`
 
 `session-audit export {sessions|usage|retros} [--since WHEN] [--include-self-improve] [--json]`
@@ -287,11 +315,11 @@ Prints store rows as JSON lines (one object per line, oldest first, no limit; th
 
 `session-audit validate [--probe] [--json]`
 
-Offline and read-only by default; never prompts and never recovers or changes anything. Checks the config and its ownership, the transcript roots, the store (opened read-only; a pending migration is reported, never applied), the price table age (warns when `as_of` is older than 180 days), the permission profile file, the bundled plugin directory and whether claude-session is installed and at least MIN_CS (see Retro launch). Output `{"ok": bool, "checks": [{"name", "ok", "reason"}], "warnings": [...]}` (`schemas/cli/validate.json`). It prints its document on exits 0, 2 and 12. With a config that does not parse the `config` check fails, `store` and `claude_session` still run with built-in defaults, and the checks that need config are reported `ok: false` with reason `config_invalid`. Check names: `config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and under `--probe` also `probe_kinds` and `probe_sandbox`; the `plugin` check runs `skill_preflight` for `retro.skill` (reasons `plugin_missing`, `unsafe_plugin_dir`). `reason` is null when the check is ok and otherwise one of `config_invalid`, `config_unsafe`, `no_readable_roots`, `store_unreadable`, `store_newer`, `permission_profile_missing`, `plugin_missing`, `unsafe_plugin_dir`, `claude_session_missing`, `claude_session_too_old`, `probe_failed`, `sandbox_unavailable`; a check has no message field. With `harness.enabled: on` and no claude-session the `claude_session` check fails; with `auto` it passes. `warnings` is a closed enum: `price_table_old`, `migration_pending`, `root_unusable`, `ingest_stale` (`last_complete_ingest_at` is null, not a whole number of milliseconds (digit text counts, as in `store`) or older than max(24 h, 2 x the ingest interval recorded in `meta` by `cron install`) while a managed block exists), `retros_unrecovered` (a non-final retro whose lease is not live exists), `cleanup_incomplete` (a `retro_sessions` row is `pending` or `incomplete` for more than a day), `sandbox_lowered`, `env_file_unsafe`, `claude_session_missing` (only when `schedule.retro` is set and `harness.enabled` is `auto`), `agent_spawn_too_old` (agent-spawn is installed and its version is unparseable or below `MIN_AS`; never while `MIN_AS` is unset or agent-spawn is missing; it is a warning of this closed set, not the exit 12 reason of the same name). Exit 0 for ok (including warnings), 2 for an invalid config, 12 for a failed check. `--probe` additionally runs `claude-session kinds --json` and the sandbox availability check.
+Offline and read-only by default; never prompts and never recovers or changes anything. Checks the config and its ownership, the transcript roots, the store (opened read-only; a pending migration is reported, never applied), the price table age (warns when `as_of` is older than 180 days), the permission profile file, the bundled plugin directory and whether claude-session is installed and at least MIN_CS (see Retro launch). Output `{"ok": bool, "checks": [{"name", "ok", "reason"}], "warnings": [...]}` (`schemas/cli/validate.json`). It prints its document on exits 0, 2 and 12. With a config that does not parse the `config` check fails, `store` and `claude_session` still run with built-in defaults, and the checks that need config are reported `ok: false` with reason `config_invalid`. Check names: `config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and under `--probe` also `probe_kinds`, `probe_sandbox` and `probe_records` (`probe_records` never fails the report: it is informational); the `plugin` check runs `skill_preflight` for `retro.skill` (reasons `plugin_missing`, `unsafe_plugin_dir`). `reason` is null when the check is ok and otherwise one of `config_invalid`, `config_unsafe`, `no_readable_roots`, `store_unreadable`, `store_newer`, `permission_profile_missing`, `plugin_missing`, `unsafe_plugin_dir`, `claude_session_missing`, `claude_session_too_old`, `probe_failed`, `sandbox_unavailable`; a check has no message field. With `harness.enabled: on` and no claude-session the `claude_session` check fails; with `auto` it passes. `warnings` is a closed enum: `price_table_old`, `migration_pending`, `root_unusable`, `ingest_stale` (`last_complete_ingest_at` is null, not a whole number of milliseconds (digit text counts, as in `store`) or older than max(24 h, 2 x the ingest interval recorded in `meta` by `cron install`) while a managed block exists), `retros_unrecovered` (a non-final retro whose lease is not live exists), `cleanup_incomplete` (a `retro_sessions` row is `pending` or `incomplete` for more than a day), `sandbox_lowered`, `env_file_unsafe`, `claude_session_missing` (only when `schedule.retro` is set and `harness.enabled` is `auto`), `agent_spawn_too_old` (agent-spawn is installed and its version is unparseable or below `MIN_AS`; never while `MIN_AS` is unset or agent-spawn is missing; it is a warning of this closed set, not the exit 12 reason of the same name). Exit 0 for ok (including warnings), 2 for an invalid config, 12 for a failed check. `--probe` additionally runs `claude-session kinds --json` and the sandbox availability check. The 1.x release of Record enrichment adds the warning `records_unusable` and the `--probe` check `probe_records` (see Record enrichment, Retention, prune and validate).
 
 How each check decides (`validate` never writes, migrates, recovers, prompts or runs a hook; the human output, without `--json`, is one `name: ok` or `name: failed (reason)` line per check and one `warning: NAME` line per warning):
 
-- `config` is `config_invalid` when the config does not parse (exit 2, which wins over exit 12); the checks that need the parsed config (`transcript_roots`, `price_table`, `permission_profile`, `plugin`, and under `--probe` both probes) are then `config_invalid` too. `config_ownership` is `config_unsafe` for any ownership or mode problem (it is reported also when the config does not parse).
+- `config` is `config_invalid` when the config does not parse (exit 2, which wins over exit 12); the checks that need the parsed config (`transcript_roots`, `price_table`, `permission_profile`, `plugin`, and under `--probe` the probes) are then `config_invalid` too. `config_ownership` is `config_unsafe` for any ownership or mode problem (it is reported also when the config does not parse).
 - `transcript_roots` is `no_readable_roots` when no root is usable by the root rule of Ingest; an unusable root next to a usable one is the `root_unusable` warning.
 - `store` runs `inspect_store`: `store_unreadable` for an unsafe, corrupt or foreign store, and also when a retro's lease liveness cannot be read (`/proc` or `ps` fails: an error, never "dead"); `store_newer`; a pending migration is the `migration_pending` warning and a missing store is ok. The store's rows are read through the read-only reader. `validate` never creates a file: a non-empty `state.db-wal` with no `state.db-shm` (a writer that is closing, or an `-shm` that was removed; a read-only open would have to recreate the `-shm`) is not opened and fails `store_unreadable` (mostly transient: run it again, or a writer command recovers it); a live store's existing `-shm` is touched by any reader (SQLite may rebuild the wal-index inside it). A `validate` that runs during a live write may report `store_unreadable` when the read was disturbed and could not settle; it then says on stderr that the store changed while it was read, and the answer is to run `validate` again. A stored lease whose values cannot be compared (a non-numeric expiry or pid) is `store_unreadable` as well.
 - `permission_profile` is `permission_profile_missing` for a configured file that is absent (also a path under a non-directory or one that is too long), or for no configured file and no bundled `profiles/audit-retro.yaml`; `config_unsafe` when the configured file or a directory above it fails the ownership rule of Config.
@@ -299,7 +327,8 @@ How each check decides (`validate` never writes, migrates, recovers, prompts or 
 - `claude_session` runs `claude-session --version` as `retro run` does: a missing program passes unless `harness.enabled` is `on` (`claude_session_missing`); a version below MIN_CS, a first line that is not `claude-session <version>` and a failed call are `claude_session_too_old`.
 - `agent_spawn_too_old` runs `agent-spawn --version` (10 s) only when `MIN_AS` is set in the build and `harness.agent_spawn_cmd` resolves to an installed program; an unparseable first line, a failed call, `0.0.0` or a version below `MIN_AS` prints the warning. It never affects `ok` or the exit code, and the output of agent-spawn is never echoed. The warning and the `agent_spawn_too_old` reason of exit 12 are different enums.
 - `ingest_stale` also needs a readable crontab with a well-formed managed block; an unreadable crontab, no crontab and a malformed block count as no block. `meta.ingest_interval` that is absent or not an ingest interval counts as absent (the limit is then 24 h). `env_file_unsafe` re-runs the `cron install --env-file` check on the file the managed retro line sources.
-- Under an unsafe config (`config_ownership` failed) the exec-bearing keys (`harness.claude_session_cmd`, `harness.agent_spawn_cmd`, `hooks`, `retro.plugin_dirs`, `retro.permission_profile`) are not honored for anything that runs a program: the `claude_session` check runs the default `claude-session`, the `agent_spawn_too_old` check runs the default `agent-spawn` (as `claude_session_cmd` is handled), and `--probe` runs nothing (both probes are `config_unsafe`). Plugin directories and the profile are only read.
+- Under an unsafe config (`config_ownership` failed) the exec-bearing keys (`harness.claude_session_cmd`, `harness.agent_spawn_cmd`, `harness.review_run_cmd`, `hooks`, `retro.plugin_dirs`, `retro.permission_profile`, `publish.targets`) are not honored for anything that runs a program: the `claude_session` check runs the default `claude-session`, the `agent_spawn_too_old` check runs the default `agent-spawn` (as `claude_session_cmd` is handled), and `--probe` runs nothing (the `probe_kinds` and `probe_sandbox` probes are `config_unsafe`; `probe_records` runs nothing and passes). Plugin directories and the profile are only read.
+- From the release that adds `retro publish`: the check `publish` runs the target checks of Retro publish, Targets on every configured target without starting a command (a `file` target's directory is also probed, the one file `validate` writes: a temporary file is created, linked under a second name and unlinked, and both names are removed; ok when `publish.targets` is empty; reason `target_unsafe` when a check fails, `link_unsupported` when the probe's link is refused, `config_invalid` under an invalid config, `config_unsafe` under an unsafe one, where `publish.targets` is an exec-bearing key and no target is checked); the warning `publish_unknown` is printed for an `unknown` `retro_publications` row that is newer than every `published` row of its pair (the rule of `previous_unknown`), or for a `sending` row whose lease is not live (a store without migration 4200 has none). Both are additive members of `validate.json`'s closed enums (`checks[].name`, `checks[].reason`, `warnings`).
 - `probe_kinds` is `probe_failed` when `claude-session kinds --json` cannot be started, times out (30 s), exits non-zero, prints something other than one strict JSON object, reports no `claude_bin_resolved` or a `claude_version_ok` that is not true, or lists no profile named `audit` that is not a fallback. `claude_bin_resolved` must be a non-empty string. `probe_sandbox` reads `sandbox_available` of the `audit` profile when it is a boolean; when it is null (the stock `audit` kind has its sandbox off, and `retro run` passes `--sandbox` per call), it reads the same field of the built-in `review` profile (a sandbox-capable kind that is not a fallback). The result is `sandbox_unavailable` when it is false and `retro.sandbox` is `required`, `probe_failed` when neither field is a boolean and `retro.sandbox` is `required` or when `kinds` failed, and ok when `retro.sandbox` is `preferred` or `off`. Nothing claude-session prints is shown.
 
 ### `cron`
@@ -594,7 +623,252 @@ session.harness = the harness_runs row whose ids contain the session id, newest 
 - Each ingest lists claude-session sessions over a fixed window and captures every one whose listed `updated_at` is strictly newer, as an instant, than the stored snapshot's (a stored value that is not a timestamp ranks lowest), so a session left over by the per-run cap of 500 is captured by a later run and nothing is skipped for good. A snapshot is refreshed whenever claude-session's `updated_at` moves forward; a session listed by several claude-session sessions shows the newest. A listed or status `updated_at` more than 1 day after the run's clock counts as an invalid entry or document (one error): a row is replaced only by a newer value, so a far-future value would otherwise pin its row for good. Such an entry or document is never stored and never fetched, so it counts one error on every run it appears in, and that noise persists until claude-session stops listing it. Accepted pathological case: a session whose status document is older than its list entry (claude-session disagrees with itself) is fetched again at every run and never stored over the newer row. The capture window is `retention.sessions` rounded up to whole days while `prune` uses the exact retention cutoff, so a row pruned just inside a rounded day can be captured again (bounded churn, one extra call per such session). `status` and `list` may finalize claude-session runs through their liveness check, and may create claude-session's state directory and `state.db` and migrate an older schema on first use (`--version` does not); the tool calls them only in a real ingest (never in `--dry-run`), so a first ingest on a machine with claude-session installed but never used can create that state.
 - Labels are stored as claude-session prints them, an array of `key=value` strings (a multiset), at most 64. They are unauthenticated hints and are shown as such. A transcript with no match is a plain session with no harness data. A missing claude-session is not an error for `ingest` unless `harness.enabled` is `on` (exit 12 `claude_session_missing`); with `auto` it reports `harness.enabled: false`.
 - `session-audit` never resumes, forks, stops or labels a harness session other than its own retro sessions.
+- Record snapshots of agent-spawn agents and review-run runs, joined through recorded ids too, are the 1.x addition of [Record enrichment](#record-enrichment).
 - Optional hook recipe (documented, not installed): wire claude-session's `post-state-change` hook, for final events only, to `session-audit ingest --session <csession id>` so a session that is forgotten within the cron interval is still captured; it writes the snapshot even while a cron ingest runs. In claude-session's config the hook is one command that receives the event on stdin; the JSON payload arrives on stdin, so a wrapper script reads `object_id` (the claude-session id), `final` and `launch_kind` from it, skips the kind `audit` (the retro's own sessions) and, for a final event whose `object_id` matches `^cs-[a-z2-7]{8}$`, runs `session-audit ingest --session "$id" --budget 15s --quiet` with the id as its only argument (a value from the event is never put in a shell string). `--budget 15s` bounds the whole run including the `status` call (its timeout is cut to the remaining budget; with under 1 s left the call is not made and the run exits 12 `claude_session_error`); the 10 s `--version` check plus the 15 s budget stay under claude-session's default hook timeout of 30 s, the run stops cleanly at the budget, and the next ingest finishes what is left. The tool installs nothing and has no knowledge of the caller.
+
+## Record enrichment
+
+Status: 1.x, issue #43; designed, not implemented. Nothing in this section applies before the release that implements it, and with `harness.records` at its default (`[]`) nothing here runs after it either: no agent-spawn or review-run call is made for enrichment, no record row is written (rows of a source that is not listed are removed by `prune`), and every output keeps today's values plus the new keys in their empty state. Only the sources currently listed in `harness.records` count anywhere: a source that is not listed reads as `not_collected` and its stored rows join nothing, whether it was never listed or was listed earlier. The reasons are in design.md, [Record enrichment](design.md#record-enrichment-1x-43) (D27).
+
+Optional, opt-in enrichment: `ingest` copies a few facts from agent-spawn's agent records and review-run's run records into the store, and `sessions`, `show`, `export sessions` and `usage` join them to sessions at query time, through ids those tools recorded and nothing else. A missing, old or failing sibling is a reported state, never an error: no exit code of any command changes because of a record source.
+
+### Sources
+
+| Source | Program | Floor | Calls (argv is fixed tokens, the window in days and grammar-checked ids only) |
+|---|---|---|---|
+| `agent-spawn` | `harness.agent_spawn_cmd` (the existing key) | `MIN_AS_RECORDS`, agent-spawn 0.38.0: the first release with `list --no-liveness` and `show --no-liveness` | `--version`; `list --no-liveness --status launching --status live --status parked --status tearing_down --status torn_down --since <D>d --json`; `show <agent_id> --no-liveness --json` |
+| `review-run` | `harness.review_run_cmd` (new, default `review-run`) | `MIN_RR`: the review-run release whose `schemas/cli/list.json` is pinned under `tests/schemas/review-run/` (0.24.0 when this was written; `MIN_RR` is 0.24.0, recorded in design.md, Uses) | `--version`; `list --since <D>d --limit 2000 --json` |
+
+`<D>` is `window_days(retention.sessions)`, the window of the claude-session capture. Neither sibling is called by any other command for enrichment: `sessions`, `show`, `usage`, `export`, `prune` and `rollup` read the store only; `validate` runs a source's `--version` only under `--probe` (see `validate` below). The `--no-liveness` reads are agent-spawn's documented side-effect-free reads (its interface, Read without liveness: no liveness check, no lower-tool call, no write to its state, no log line); review-run's `list` "does not refresh runs" (its interface, `list`) but creates and migrates review-run's own state on first use (`Store.open` creates it if needed): a known side effect, only when `review-run` is installed and listed in `harness.records`, never of the `--version` check, which creates nothing (design.md, Record enrichment, R4).
+
+### Collection
+
+When `ingest` runs its harness step (`harness.enabled` is not `off`, no `--no-harness`, no `--dry-run`, no `--session`, the lease was taken), it collects the sources listed in `harness.records` after the claude-session capture, still holding the ingest lease and inside the same run budget, `agent-spawn` first, then `review-run`. It does so whether or not claude-session was usable in this run: with `harness.enabled: auto` and claude-session missing or unusable, `ingest` continues without snapshots and the collection still runs; with `on`, `decide_harness` has already raised exit 12 (`claude_session_missing`, `claude_session_too_old` or `claude_session_error`) before any collection, as today, and no record is collected; with `off` or `--no-harness` there is no harness step and no collection. `ingest --session` (the hook path) never collects records: its 15 s budget belongs to the snapshot, and the next full ingest collects them. A collection never changes the exit code of `ingest`: no record state adds an exit beyond the existing claude-session exit above, and `harness.enabled: on` concerns claude-session only. A collection never affects `complete`, `last_complete_ingest_at` or `clean_ingest_seq` of `ingest` either.
+
+Collection (copy):
+
+```text
+collect(source):                                   # once per source in harness.records, in the order agent-spawn, review-run
+  now = the run's clock; cutoff = now - retention.sessions (milliseconds, the exact cutoff of prune); future = now + 1 day (FUTURE_SLACK)
+  remaining = deadline - now_monotonic; remaining < 1 s: state skipped; stop
+  v = run(cmd, "--version")                        # min(10 s, remaining); stdout cap 64 KiB
+  program not found: state absent; stop
+  call failed (non-zero exit, timeout, signal): state failed; stop
+  first line not "<source> X.Y.Z", 0.0.0, or below the floor: state too_old; stop
+  agent-spawn:
+    L = run(cmd, "list", "--no-liveness", "--status", s... (all five), "--since", f"{D}d", "--json")   # min(60 s, remaining); cap 16 MiB
+    non-zero exit, over the cap, not one strict JSON object with an "agents" array: state failed; stop
+    each entry: agent_id matches ^ag-[a-z2-7]{8}$ and every instant it carries (created, updated, torn_down_at) is at most `future`,
+        else errors += 1 and the entry is dropped whole
+    an entry whose updated is older than `cutoff` is dropped without an error (prune would delete it again at once)
+    an agent_id listed twice: identical entries keep one; entries that differ in any member (updated included) drop both (two errors)
+        and change no stored row
+    todo = [e for e in L if (e.agent_id not in agent_records or instant(e.updated) > agent_records[e.agent_id].updated_at)
+            and not failed_cached(e)]                  # failed cache: see below
+    order = sorted(todo, key=(min(instant(e.updated), now), agent_id), reverse=True)
+    start after the entry (updated, agent_id) stored in meta records.agent-spawn.cursor (none: the top); wrap to the top at the end
+    for e in the next up to 500 entries of order from there:      # the failure cache does not shorten this slice
+        cursor = (e.updated, e.agent_id) after each attempt; the cursor is cleared when the walk passes the last entry of order
+        remaining < 1 s: state partial; stop
+        S, rc = run(cmd, "show", e.agent_id, "--no-liveness", "--json")   # min(30 s, remaining); cap 1 MiB
+        rc == 10: continue (deleted since the list)
+        rc != 0, unparseable, S.agent.agent_id != e.agent_id, instant(S.agent.updated) != instant(e.updated), a kept id, status or time out of
+            grammar, or any instant of the agent or its runs (created, updated, torn_down_at, adopted_at, ended_at) after `future`:
+            errors += 1; failed cache += (agent_id, updated, at); continue
+        a bad claude_session_id or cost_usd of a run is stored as NULL and counted once (see What is stored); it does not drop the agent
+        a new agent_id while agent_records holds 100,000 rows: not written; state partial; warning records_capped: agent-spawn
+        upsert_agent_record(S)                     # one short transaction: the agent row and its run rows; newer updated only
+  review-run:
+    L = run(cmd, "list", "--since", f"{D}d", "--limit", "2000", "--json")                               # min(60 s, remaining); cap 16 MiB
+    non-zero exit, over the cap (16 MiB), not one strict JSON object with a "runs" array: state failed; stop
+    "truncated" is not a boolean: state failed; stop (the document is invalid)
+    L.truncated is true: warning records_truncated: review-run (the newest 2000 runs are used); older stored rows stay
+    each entry: run_id matches ^rr-[a-z2-7]{8}$, every kept field is in grammar and created_at, escalated_at and finished_at are at most
+        `future`, else errors += 1 and the entry is dropped whole
+        a non-null summary must carry verdict, risk and coverage_status (tokens) and exactly the six severity_counts (integers 0 to 2^31)
+        warnings has at most 16 entries (the bound that keeps review_records.warnings under its 4,096-character CHECK), else the entry is dropped
+    an entry whose coalesce(finished_at, escalated_at, created_at) is older than `cutoff` is dropped without an error
+    a run_id listed twice: identical entries keep one; entries that differ drop both (two errors) and change no stored row
+    entries of one document that share a non-null agent_id, or share a non-null csession_id, are all dropped (errors += 1 each; review-run gives
+        each run its own agent, so a shared one is a forgery or corruption); previous_run may repeat
+    for each remaining entry against its stored row:
+        skill, repo, pr, mode, previous_run or created_at differ, or a stored non-null agent_id or csession_id differs or turns null: errors += 1; the stored row is unchanged
+        (review-run stores agent_id and csession_id when it launches the agent, after the run exists and while it is running or escalated,
+         so NULL to a value is a normal rewrite, once, and only on a run that is not finished)
+        stored finished_at is not null and agent_id, csession_id, state, reason, exit_code, finished_at, verdict, risk, severity_counts or coverage_status differ
+            (finished_at never changes or returns to null; a finished run never gains an agent or csession): errors += 1; the stored row is unchanged
+        a non-null agent_id or csession_id of the entry is already stored on a different run_id (checked inside the write transaction):
+            errors += 1; the entry is not written and the stored rows stay (the first claim wins)
+        any other column differs (phase, escalated_at, teardown, warnings, and every column of a not yet finished run except those above):
+            rewrite the row (review-run records teardown after the terminal state, and reconcile retries)
+        new run_id while review_records holds 100,000 rows: not written; state partial; warning records_capped: review-run
+    upsert in transactions of at most 500 rows, checking remaining >= 1 s before each (else state partial; stop)
+  no stop reached: state ok (partial keeps what was written)
+  on every path above ("stop" included): write meta records.<source> = {state, checked_at: now, last_ok_at: now when state is ok
+      else the stored value, version: the parsed version or null} in one short transaction
+```
+
+- Every document is parsed strictly (`strict_loads`: no duplicate keys, no `NaN`, nesting bounded by the parser), an unknown member is ignored (a sibling may add fields) and a missing kept member is an error. The ids, tokens, timestamps and numbers kept are checked against their grammar before anything is stored; nothing a sibling printed is echoed on stdout, stderr, in a warning or in the log.
+- An agent id taken from a `list` document reaches argv only after it matched `^ag-[a-z2-7]{8}$`; no other value from a sibling document reaches argv or the environment.
+- Every instant of a stored row is at most one day after the run's clock (`FUTURE_SLACK`), so a far-future value cannot pin a row or make it outlive its retention; an entry that breaks it is dropped whole and counted in `errors`. `show`'s `agent.updated` must equal the listed `updated` as an instant, else that `show` is an error.
+- Failure cache: a `show` that fails or is out of grammar records `(agent_id, updated, at)` in `meta records.agent-spawn.failed` (compact JSON, at most 64 entries so the value stays under the 4096-character bound, the oldest evicted first; `at` is the failure time the 6 h expiry needs). Such an entry is not retried while its `updated` is unchanged and the entry is less than 6 h old, and it does not count against the 500 of a run; a changed `updated`, an age of 6 h or a later successful `show` removes it. The cache is only an optimization: it cannot bound starvation by itself (more than 564 forged agents whose `updated` sits just under `FUTURE_SLACK` and whose `show` always fails would fill every slot of every run). The guarantee is the rotation cursor: the todo is ordered by `(updated, agent_id)` newest first (not clamped to the clock, so a key never changes between runs) and a run starts after the cursor `(updated, agent_id)` stored in `meta records.agent-spawn.cursor` (one pair, a few dozen characters), takes up to 500 entries and wraps to the top at the end; the cursor is set to the last entry attempted and cleared when the todo is exhausted. So every todo entry is attempted within ceil(n/500) runs whatever fails, and a real agent is fetched within that many runs, for a list that does not change between runs; entries a hostile sibling adds faster than 500 a run can delay older ones, which needs write access to agent-spawn's own state and is a documented residual risk (stored rows are never wrong, only late). A run that ends before it loaded the cache (absent, too old, failed, skipped) leaves both `meta` values untouched. A `show` whose timeout was cut to the run budget and timed out ends the run `partial`, is not cached and is retried first next run. A `show` cut short by the budget is never cached, so a hanging entry can stall the rotation while the budget left for records stays under 30 s, and it resolves when a run has at least 30 s. At the row cap a never-stored id is not shown at all. Both `meta` values stay under the 4096-character bound.
+- Hard row caps: `agent_records` 100,000 rows, `review_records` 100,000 rows (`agent_record_runs` is bounded by 64 per agent). A new row beyond a cap is not written and the source ends `partial` with the warning `records_capped: <source>`; existing rows are still updated. There is no eviction: a capped table recovers only as rows age out through `prune` (PR 5), and the state stays `partial` with `records_capped` meanwhile. Rows leave only by retention (below).
+- A source that is skipped, partial or failed leaves its stored rows as they were and its `last_ok_at` unchanged, and is tried again by the next ingest. Nothing is skipped for good except by the failure cache above (bounded to 6 h per unchanged `updated`): an agent row is replaced only by a strictly newer `updated`, and a review row whenever a non-identity column differs.
+- `upsert_agent_record` and the review batches are short transactions that never need the ingest lease (they are idempotent and newer-only), like `upsert_harness_run`; they run while the ingest holds it.
+- review-run's `list` cannot be paged backwards (`--since` is a lower bound on `created_at`; there is no upper bound or cursor), so the call asks for the newest 2000 runs of the window: review-run prunes at 30 days, and a run object is up to about 2 to 5 KB (labels, failure, artifact, anchor and teardown included), so 2000 runs fit 16 MiB. A document over the cap is `failed`, never `truncated`.
+
+### What is stored
+
+Only ids, closed or token states, timestamps, counts and costs; no name, prompt, path, label, summary, reason text or artifact of either sibling (Data model in design.md, migration 4300).
+
+| Row | Kept from the sibling document |
+|---|---|
+| `agent_records` (one per agent id) | From `show --no-liveness` `agent`: `agent_id`, `csession_id`, `status`, `kind`, `run_kind`, `mode`, `placement`, `park_reason`, `needs_attention`, `last_outcome`, `last_end_reason`, `run` (the current or last run number), `forked_from`, `ephemeral`, `created`, `updated`, `torn_down_at` |
+| `agent_record_runs` (at most the 64 highest run numbers per agent) | From `show --no-liveness` `runs[]`: `run`, `csession_id`, `run_kind`, `mode`, `promoted`, `auto_resumed`, `adopted_at`, `ended_at`, and from its `outcome` (null while the run is live or pending): `claude_session_id` (agent-spawn's "latest captured Claude Code session id" of that run), `outcome`, `end_reason`, `exit_code`, `cost_usd` |
+| `review_records` (one per run id) | From `list` `runs[]`: `run_id`, `agent_id`, `csession_id`, `state`, `phase`, `reason`, `exit_code`, `mode`, `skill`, `repo`, `pr`, `previous_run`, `created_at`, `escalated_at`, `finished_at`, `teardown`, `warnings` (closed codes), and from `summary` (null until stored): `verdict`, `risk`, `severity_counts`, `coverage_status` |
+
+Grammar of what is kept. Each value is checked length first, then with `fullmatch`; a Python `bool` is never accepted where an integer or a number is expected; ids by their grammars (`^ag-[a-z2-7]{8}$`, `^cs-[a-z2-7]{8}$`, `^rr-[a-z2-7]{8}$`; `claude_session_id` a lowercase UUID); `kind` and `run_kind` as agent-spawn's own token `^[a-z0-9][a-z0-9_-]{0,63}$` (a digit may lead); every other state, mode, placement, outcome, reason, verdict, risk, status, park reason, needs-attention and warning value as a lowercase token `^[a-z][a-z0-9_-]{0,63}$` owned by its tool, not an enum here (a sibling may add values); `last_end_reason` and `end_reason` as `^[a-z][a-z0-9_-]{0,127}$`; integers in range (`run` 1 to 1000000, `exit_code` 0 to 255, severity counts 0 to 2^31); times as ISO 8601 instants with `Z` or an offset, not before 1970-01-01 and at most one day after the run's clock, stored as epoch milliseconds. `skill` must match review-run's `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` (at most 128 characters), `repo` review-run's `repo_id` and `pr` its `pr` pattern, copied from its `schemas/defs.json` (the same expressions are pinned in the test schemas note, `tests/schemas/review-run/`):
+
+```text
+repo  ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+$      at most 255 characters
+pr    ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}$   at most 266 characters
+```
+
+These three are untrusted text, checked by grammar, never used to decide anything and sanitized (`one_line`) in human output. An entry with an id, a status, a time or any other kept value out of grammar is dropped whole and counted in `errors`. Two values are the exception because they are optional evidence, not identity: a `claude_session_id` that is not a lowercase UUID, and a `cost_usd` that is negative, non-finite, over 1e6, a bool or a string, are stored as NULL, counted once each in `errors`, and the run is warned once per source and ingest as `records_values_nulled: <source>` (the agent and its other runs stay). The migration CHECKs are length-only; the prefix and character grammars above are enforced in code. `ephemeral`, `promoted` and `auto_resumed` are booleans. `meta` holds `records.agent-spawn`, `records.review-run` and `records.agent-spawn.failed` (the failure cache above): compact JSON, `{"state": <collection state>, "checked_at": ms, "last_ok_at": ms or null, "version": "X.Y.Z" or null}` for the first two. A `last_ok_at` is kept when a later collection is skipped, partial or failed.
+
+### The join
+
+The join happens at query time, so the order of transcript reads, claude-session captures and record collections does not matter. Only the sources currently listed in `harness.records` take part: for a source that is not listed the slot is `not_collected` and its stored rows are ignored (copy):
+
+```text
+records(S) for a session S (S.session_id is its transcript file name), with h = S.harness (Harness enrichment) or null:
+  agents(S) = agent_records a where                          # only when agent-spawn is listed in harness.records
+        some agent_record_runs r of a has r.claude_session_id = S.session_id            # via session_id: agent-spawn recorded it
+     or (h is not null and a.csession_id = h.csession_id)                               # via csession_id: claude-session recorded it
+  agent = the best of agents(S) ranked by via strength (both, then session_id, then csession_id), then the newest updated_at,
+          then the smallest agent_id; agent_spawn.matches = |agents(S)|
+  agent_spawn.via = session_id, csession_id or both (how the chosen agent matched)
+  agent_spawn.conflict = true when the best two candidates are different agents of the same via strength, else false
+  K = {h.csession_id} without null                           # claude-session's own record of S; never the matched agent's csession_id
+  reviews(S) = review_records v where                        # only when review-run is listed in harness.records
+        (agent is not null and v.agent_id = agent.agent_id)                              # via agent_id
+     or (h is not null and v.csession_id in K                                            # via csession_id
+         and not (v.agent_id is not null and agent is not null and v.agent_id != agent.agent_id))
+  review = the best of reviews(S) ranked by via strength (both, then agent_id, then csession_id), then the newest created_at,
+          then the smallest run_id; review_run.matches = |reviews(S)|
+  review_run.via = agent_id, csession_id or both
+  review_run.conflict = true when the best two candidates are different runs of the same via strength, else false
+  a slot with no match: state unmatched when the source is listed and meta records.<source>.last_ok_at is set, else not_collected
+no path, directory name, working directory, project, label, agent name, prompt, repo or pr is ever compared
+```
+
+- `via` makes the evidence explicit. The direct link (`session_id`) survives claude-session's `forget`, which agent-spawn's `teardown` runs, so a review session whose claude-session snapshot was never captured is still joined; the `csession_id` link also covers a transcript whose Claude Code session id changed inside a run (agent-spawn keeps only the latest id of a run, claude-session keeps them all).
+- The second hop (agent to review) uses the agent only by `review.agent_id == agent.agent_id`; a review reaches a session through the snapshot only by `review.csession_id == h.csession_id`. A forged review row or agent record cannot pull a victim's session in through a `csession_id` it merely claims: the matched agent's `csession_id` is never a join key, and a review whose own `agent_id` names a different agent than the matched one does not match by `csession_id` alone.
+- The ranking and the `conflict` flag make the result independent of read order and show a tie of equal evidence between different agents (or runs); `matches` counts every candidate.
+- A transcript that matches nothing is a plain session; both slots say why (`unmatched` or `not_collected`) and `store.records` says how fresh the collection is. A live or pending agent run has `outcome` null, so no `claude_session_id`: a live agent's session joins only through `csession_id`, which needs a harness snapshot.
+- Labels are not used: claude-session's labels of an agent's session carry `agent=<agent_id>` (agent-spawn adds it), but a label is an unauthenticated hint and D8 joins on recorded ids only.
+
+### Outputs
+
+The Session object (every command that prints it: `sessions`, `show`, `export sessions`) gains `records`, always printed from the release that adds it (optional in the schema; a reader treats a missing key as both slots `not_collected`):
+
+```json
+{
+  "records": {
+    "agent_spawn": {
+      "state": "matched", "via": "both", "matches": 1, "conflict": false,
+      "record": {
+        "agent_id": "ag-abcdefgh", "csession_id": "cs-ijklmnop", "status": "torn_down", "kind": "review", "run_kind": "review",
+        "mode": "headless", "placement": null, "park_reason": "done", "needs_attention": null, "last_outcome": "done",
+        "last_end_reason": null, "run": 2, "forked_from": null, "ephemeral": false,
+        "created_at": "2026-11-20T09:00:00.000Z", "updated_at": "2026-11-20T09:14:02.000Z", "torn_down_at": "2026-11-20T09:14:02.000Z",
+        "runs": [
+          {"run": 2, "csession_id": "cs-ijklmnop", "claude_session_id": "0b9a3c1e-4d5f-4a6b-8c7d-9e0f1a2b3c4d", "run_kind": "review",
+           "mode": "headless", "promoted": false, "auto_resumed": true, "adopted_at": "2026-11-20T09:10:30.000Z",
+           "ended_at": "2026-11-20T09:13:58.000Z", "outcome": "done", "end_reason": null, "exit_code": 0, "cost_usd": 0.0412}
+        ],
+        "run_count": 2,
+        "source": "agent-spawn"
+      }
+    },
+    "review_run": {
+      "state": "matched", "via": "both", "matches": 1, "conflict": false,
+      "record": {
+        "run_id": "rr-qrstuvwx", "agent_id": "ag-abcdefgh", "csession_id": "cs-ijklmnop", "state": "done", "phase": null,
+        "reason": null, "exit_code": 0, "mode": "headless", "skill": "review-run:review-pr", "repo": "git.example.com/team/app",
+        "pr": "git.example.com/team/app#42", "previous_run": null, "verdict": "comment", "risk": "low",
+        "severity_counts": {"blocker": 0, "major": 1, "minor": 2, "nit": 0, "info": 1, "unspecified": 0},
+        "coverage_status": "full", "teardown": "done", "warnings": [],
+        "created_at": "2026-11-20T09:00:00.000Z", "escalated_at": null, "finished_at": "2026-11-20T09:14:01.000Z",
+        "source": "review-run"
+      }
+    }
+  }
+}
+```
+
+- A slot is `{state, via, matches, conflict, record}`: `state` is `matched`, `unmatched` or `not_collected`; `via` and `record` are null, `matches` is 0 and `conflict` is false unless `matched`.
+- The agent record's `runs` holds only the stored runs whose `claude_session_id` is this session's id (empty when the agent matched only through `csession_id`), oldest first; `run_count` is the number of runs stored for the agent (at most 64). `cost_usd` of a run is claude-session's cost of that run as agent-spawn relays it (null for an interactive run), shown as given and never added to `cost`, like `harness.cost_usd`.
+- `verdict` and `risk` are the review session's own claims as review-run stored them; `skill`, `repo` and `pr` are untrusted text (`x-untrusted`; see Untrusted fields). `severity_counts` keeps review-run's six keys and is null when review-run's `summary` is null.
+- `store` of `sessions`, `show` and `usage` (all three ref `$defs/store_fresh`) gains `records` (optional in the schema): `{"agent_spawn": {"state", "checked_at", "last_ok_at"}, "review_run": {...}}`, the last stored collection of each source (`state` one of `skipped`, `absent`, `too_old`, `failed`, `partial`, `ok`; `state` and both times null when it never ran or when the source is not listed in `harness.records`), so a reader can tell a stale collection from a real non-match. `export sessions` lines carry `records` but no `store`.
+- `show` human output adds at most two lines after the harness line, `agent-spawn: <agent_id> <status> (<park_reason or ->) via <via>` and `review-run: <run_id> <state> <verdict or -> <repo>` (sanitized once with `one_line`); `sessions` human output is unchanged.
+- `usage --by` gains two dimensions: `review_repo` (the matched review record's `repo`) and `review_state` (its `state`). A session without a matched review record, and every session while `review-run` is not listed in `harness.records`, contributes to the row whose key entry is null. The keys are untrusted text and pass `sanitize` at print time; `--limit` bounds the rows as for every dimension and sets `truncated`. Each is one value per session, so rows never overlap; they combine with any other dimension (at most two), fold rolled-up totals exactly like `kind` (Counting rules 9) and follow the order rule of `usage` (they are not time dimensions). `reported_usd` is not nulled by them (they do not split a session).
+- The digest, the retro key, the manifest, the artifact and the bundled skill do not change in 1.x: records are not digest items (design.md, D27), so an unchanged set of sessions keeps its retro key.
+- No new Session filter in 1.x (`--label`, `--kind` and `--outcome` keep reading the harness snapshot).
+
+`ingest --json` gains `records` (optional in the schema; always printed from the release): `{"agent_spawn": {"state", "listed", "captured", "errors"}, "review_run": {...}}`. `state` is `off` (the source is not in `harness.records`), `not_run` (this ingest has no harness step: `--dry-run`, `--no-harness`, `--session`, `harness.enabled: off` or `already_running`), `skipped`, `absent`, `too_old`, `failed`, `partial` or `ok`; `listed` counts the valid entries of the list document (after the cutoff and the duplicate rules of Collection), `captured` the rows written (agents or runs) and `errors` the dropped entries, the failed `show` calls and the nulled values (a failed `--version` or `list` is the state, not an error count). A source in `harness.records` that ends `absent`, `too_old` or `failed` adds the warning `records_unusable: <source>: <state>`; `skipped` and `partial` add `records_capture_skipped: <source>` and `records_capture_partial: <source>`; `truncated: true` of review-run's list adds `records_truncated: review-run`, a row cap adds `records_capped: <source>` and a nulled value adds `records_values_nulled: <source>` (all registered `warnings` values of `ingest`). `errors` counts the dropped entries, the failed `show` calls and the nulled values.
+
+### Retention, prune and validate
+
+- `prune` removes `agent_records` rows whose own `updated_at` is older than `retention.sessions`, with their `agent_record_runs` rows, and `review_records` rows whose `coalesce(finished_at, escalated_at, created_at)` is older than `retention.sessions`, right after `harness_runs` (Retention). A record lives by its own age, never by the age of a session it joins, and never by its sibling's retention (agent-spawn deletes tombstones after `tombstone_days`, review-run prunes terminal runs after its `retention`; the copies here outlive both, which is the point). `prune.tables` gains `agent_records` (the agent rows; their run rows go with them) and `review_records` (optional; a reader treats a missing key as 0). `prune` also deletes every row of a record source that is not listed in `harness.records` (and its `meta records.<source>*` rows, the failure cache included) and counts those rows in `tables`; a source removed from the list after collection therefore loses its rows at the next `prune`, and joins nothing before that. `rollup` does not touch record rows. Entries older than the retention cutoff are not collected in the first place (Collection), so a collect and a prune never churn the same row.
+- `validate` runs no record-source program without `--probe`. It warns `records_unusable` (a new value of its closed warning set) when a source listed in `harness.records` has a stored `meta records.<source>` whose `state` is `absent`, `too_old` or `failed` (read from the store, nothing executed). With `--probe` and a non-empty `harness.records` it adds the check `probe_records`: each listed source's `--version` (10 s) must start and be at least its floor; a source that is absent, too old or failed prints the same `records_unusable` warning and nothing else. The check is informational: it is always `ok: true` with a null reason, never changes `ok` or the exit code (exit 12 is not reachable from it, so no record state changes any exit code), and prints nothing a source printed. With an empty `harness.records` or under an unsafe config it runs nothing and passes (under an unsafe config the other probes fail with `config_unsafe`).
+- `harness.review_run_cmd` is an exec-bearing key, like `harness.claude_session_cmd` and `harness.agent_spawn_cmd`: under an unsafe config `ingest` refuses (exit 20 `config_unsafe`, as today) and `validate` honors none of them.
+- A record state never affects `complete`, `last_complete_ingest_at` or `clean_ingest_seq` (the `ingest_stale` warning and `store` freshness read only the transcript ingest).
+
+### Schema changes
+
+Each is additive: a new optional property, a new enum value, a new pattern alternative or a new key; no existing field changes meaning. The schema files change in the same PR as the code (the parity tests pin them to the code), as for the interactive retro (design.md, I11):
+
+```text
+schemas/defs.json   + $defs/record_agent: the agent record object above (additionalProperties false; every member required; tokens as
+                        {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"} or null (kind and run_kind: ^[a-z0-9][a-z0-9_-]{0,63}; end_reason and last_end_reason {0,127}); agent_id and forked_from written inline as
+                        ^ag-[a-z2-7]{8}$ because $defs/agent_id is the transcript-agent grammar; runs: array of $defs/record_agent_run, maxItems 64;
+                        run_count integer 0..64; source const "agent-spawn")
+                    + $defs/record_agent_run: the run item above (claude_session_id: $defs/session_id or null; cost_usd number >= 0 or null)
+                    + $defs/record_review: the review record object above (run_id and previous_run inline ^rr-[a-z2-7]{8}$; skill, repo, pr with
+                        x-untrusted true and the maxLength values of What is stored; severity_counts: object of the six integer keys or null;
+                        warnings: array of tokens, maxItems 16; source const "review-run")
+                    + $defs/record_slot: {state: enum [matched, unmatched, not_collected], via: enum [session_id, csession_id, agent_id, both] or null,
+                        matches: integer >= 0, conflict: boolean, record: object or null}, with an allOf: state matched requires via and record non-null
+                    $defs/session: + "records": {"type": "object", "properties": {"agent_spawn": record_slot with record $defs/record_agent,
+                        "review_run": record_slot with record $defs/record_review}, "required": [both], "additionalProperties": false}
+                        (optional; always printed; the required list of $defs/session is unchanged)
+                    $defs/store_fresh: + "records": {"agent_spawn": {state: collection state or null, checked_at: timestamp or null,
+                        last_ok_at: timestamp or null}, "review_run": the same} (optional)
+                    $defs/prune_tables: + "agent_records", "review_records" (integer >= 0; optional properties)
+schemas/cli/sessions.json, show.json, export-sessions.json   pick up records through $ref (no change of their own)
+schemas/cli/usage.json      by item pattern: + review_repo|review_state among the alternatives (usage.json's store refs $defs/store_fresh, so
+                            usage prints store.records too, through the same optional property)
+schemas/cli/ingest.json     + "records": {"agent_spawn": {state: enum [off, not_run, skipped, absent, too_old, failed, partial, ok],
+                                listed, captured, errors: integer >= 0}, "review_run": the same} (optional; the required list is unchanged)
+schemas/cli/validate.json   checks.name enum + "probe_records"; warnings enum + "records_unusable"
+schemas/cli/prune.json      tables: refs $defs/prune_tables: no change of its own
+schemas/config.json         harness: + "records": {"type": "array", "items": {"enum": ["agent-spawn", "review-run"]}, "uniqueItems": true,
+                                "maxItems": 2, "default": []}
+                            harness: + "review_run_cmd": the shape of claude_session_cmd, default "review-run"
+schemas/log.json            the ingest entry does not carry record counts; the prune entry carries tables through prune_tables (+ agent_records,
+                                review_records, and the rows of unlisted sources counted there)
+
+Code and file deltas for the later PRs (not part of this design PR):
+  src/session_audit/commands/usage.py   DIMENSIONS + review_repo, review_state; the error hint lists them
+  src/session_audit/aggregate.py        _parts branches for the two dimensions (a per-session attribute read before the event fold)
+  src/session_audit/retention.py        the table list + agent_records, agent_record_runs, review_records and the unlisted-source delete
+  src/session_audit/asversion.py        check_version gets a floor argument that DEFAULTS to MIN_AS, so the four existing call sites keep working
+  src/session_audit/config.py, validate.py   docstrings and DEFAULT_RR for the unsafe-config case; the harness.agent_spawn_cmd comment in config.py,
+                                its schemas/config.json description and config.example.yaml stop saying "only retro run --mode interactive" (PR 1)
+```
+
+Exit codes: none added and none changed. Error envelope: unchanged (no record source ever produces an error envelope).
 
 ## Digest
 
@@ -697,9 +971,10 @@ agent_error: from the subagent transcripts, only of agents that have a subagent 
             cap is a source cap; an agent file's read stops after its 5th agent_error item, and no more files are
             tried once 20 items are collected for the session; pass 2 stops at the same point; the 50-open cap
             counts opens per session across all passes and restarts; a restart reuses pass 1's tried set (an
-            agent marked unread keeps its slot and no agent that pass 1 did not try is opened); at most 2
+            agent marked unread keeps its slot and no agent that pass 1 did not try is opened, and a
+            restart reads no agent file again in pass 1: it reuses what the first pass found); at most 2
             restarts per session, after which every agent whose file still differs is marked unread without
-            another restart
+            another restart; pass 2 reads again only the items it has not verified in an earlier round
   text  = "<agent_type> <source> <text>": agent_type through digest_text with cap 128, leading and trailing spaces
           removed, "unknown" when empty after that (null included), otherwise every remaining run of spaces
           replaced by one "_"; source is the fixed word tool_error, denial, rejection or interruption, so it
@@ -1602,10 +1877,9 @@ context.digest_format != DIGEST_FORMAT                                          
 digest.md: size == context.digest_bytes, SHA-256 == context.digest_sha256                                   -> else digest_mismatch
 manifest.json: size == context.manifest_bytes, SHA-256 == context.manifest_sha256, strict JSON, the shape of schemas/slot/manifest.json,
     retro_id, run_token, digest_sha256 == the row's, sessions[].ref == context.sections[].ref in order       -> else digest_mismatch
-context.digest_format >= 4: manifest.digest_format != context.digest_format (a missing key included)        -> digest_mismatch
-    (a format 3 manifest has neither digest_format nor item_kinds: both comparisons are skipped)
+manifest.digest_format != context.digest_format (a missing key included)                                  -> digest_mismatch
 manifest limits, finding_categories or target_classes differ from this release's                            -> format_changed
-context.digest_format >= 4: manifest.item_kinds differs from the current ITEM_KINDS                         -> format_changed
+manifest.item_kinds differs from the current ITEM_KINDS (a missing key included)                           -> format_changed
 retro_key(context.sections as (session_id, sha256), row.skill, row.model, row.mode) != row.key               -> digest_mismatch
 sha256(the marker the artifact check expects now) != context.marker_sha256 (null == null when none is expected) -> skill_changed
 ```
@@ -1764,6 +2038,406 @@ The failure reasons, listed once, are `runner_lost`, `session_not_started`, `cla
 
 Numbers in the stored retro (`counts`, `metrics`, cost) come from the store and the outcome object. Any number the model writes is not used.
 
+## Retro publish
+
+1.x (#42). The rules of `retro publish`, the tool's only external action. It is additive: no existing command, output or default changes, and with `publish.targets` empty (the default) the command exits 20 `publish_disabled` and nothing else behaves differently. The design and the alternatives are in design.md, Retro publish (D28).
+
+### Safety goals
+
+- **Only stored, validated text.** The payload is built from the stored `retro_artifacts` row of a `done` retro (the checked, redacted artifact of Retro validation, read through the same loader as `retro show`), and from tool-written ids, enums and counts. The digest, the manifest, transcripts and any claude-session or agent-spawn text are never read for it.
+- **Model text stays untrusted.** Every model string is redacted again, neutralized for chat and Markdown targets, sanitized and, in the rendered body, fenced in a code block; the structured fields carry the same neutralized text.
+- **A human sees the exact bytes.** The interactive confirmation shows the exact text and the SHA-256 of the exact bytes that are sent; the same bytes are rebuilt inside the claim transaction, compared by hash, and sent. Unattended publishing needs a config opt-in and a hash bound to an earlier preview.
+- **Nothing reaches a target the user did not configure.** A target is a configured command (argv from config only, payload on stdin, scrubbed environment, timeout, output cap, process-group kill) or a configured note directory; nothing is derived from the retro, the transcript or the model.
+- **Every publication is audited.** An `attempted` record (synced) before the send and an outcome record after it, in `audit.jsonl`, hashes and ids only.
+- **Irreversible.** The tool cannot unpublish: a delivered post stays where the command put it, and a note file stays until someone deletes it. A failed or unknown send is never retried without a human (`--again`).
+
+### What is published
+
+The target's `include` list chooses the parts, in this fixed order: `summary` (the retro's `summary`), `findings` (every stored finding: `id`, `category`, `severity`, `title`, `detail`, `evidence`), `candidates` (every stored candidate: `id`, `target_class`, the tool-written `risk`, `target_hint`, `proposal`, `findings`). The default `include` is `[summary, findings]`: candidates are left out unless a target names them, because candidate text is a prompt-injection channel into later trusted sessions (Retro artifact) and a published copy is beyond the tool's reach. Besides those parts the payload holds only tool-written values: the retro id, key, digest hash, `created_at`, `finished_at`, `counts.sessions`, the finding and candidate counts and the evidence refs (ids the artifact check accepted). It never holds the scope, the session ids, project paths, labels, metrics, cost, the digest or any transcript text.
+
+A retro is publishable only in state `done` (exit 20 `not_publishable` otherwise: a `failed`, `escalated` or `canceled` retro has no artifact, and a non-final retro, also one that `retro resume` is running, is not finished). A `done` retro never changes afterwards (it cannot be resumed), so its artifact is fixed; it can only be deleted or pruned. A superseded retro (a later `done` retro with the same key exists) is publishable; the run prints the stderr note `retro <id> is superseded by <newer id>` and the warning `retro_superseded`.
+
+### Text pipeline
+
+Every model string (`summary`, `title`, `detail`, `target_hint`, `proposal`) goes through these steps in order (copy):
+
+```text
+0  the stored string must fit its artifact cap (Retro artifact); a row that does not is never loaded (exit 10, as retro show)
+1  fix_surrogates; NFC
+2  redact again with the redactor of Retro validation check 8 (the bundled patterns, redaction.extra_token_prefixes,
+   the redaction.mask_env values of this process and their encoded forms); each hit is [REDACTED:<kind>] and counts in redacted
+3  split on LF, CRLF, CR, VT, FF, FS, GS, RS, NEL, LS and PS; multi-line fields (summary, detail, proposal) rejoin with LF;
+   one-line fields (title, target_hint) rejoin with one space
+4  neutralize, per line, in this order (counts in parentheses):
+     0  fold (no count of its own): every character c whose NFKC form differs from c and holds at least one ASCII
+        character is replaced by that NFKC form, one character at a time, then the line is NFC again. This catches
+        the compatibility forms of the trigger characters (fullwidth "＠", "＜", "＆＃６４；", "！［", "：", "（",
+        "ｗｗｗ．", the small and superscript forms, "㈱" -> "(株)"), so the rules below see the ASCII form a later
+        NFKC consumer would see. A character whose NFKC form has no ASCII character is left as written, and a
+        character the fold changed counts under the rule that then fires (a fullwidth "＠" counts as a mention)
+     a  each character reference of "@", the whole reference with its ";" when present: decimal "&#" and digits whose
+        value is 64 (zeros allowed) not followed by a further decimal digit; hex "&#x" or "&#X" and hex digits whose
+        value is 0x40 (zeros allowed) not followed by a further hex digit; "&commat" (any case). The ";" is optional
+        (a browser does not decode "&commat" without ";"; the over-neutralization is harmless)
+                                                             -> "[at]" (literal ASCII text)      (mentions)
+     b  every "@"                                             -> "[at]"                          (mentions)
+     c  every "<"                                             -> U+2039 SINGLE LEFT-POINTING ANGLE QUOTATION MARK (html)
+     d  every "!" immediately followed by "["                 -> U+01C3 LATIN LETTER RETROFLEX CLICK (looks like "!"),
+                                                                 "[" kept                          (images)
+     e  every "://"                                           -> U+2236 RATIO followed by "//"   (links)
+     f  every "](" (a Markdown link or image destination)     -> "]" followed by U+2768 MEDIUM LEFT PARENTHESIS
+                                                                 ORNAMENT                          (links)
+     g  "www." (any case) at the start of a line or after a character that is not an ASCII letter or digit:
+        its "." -> U+00B7 MIDDLE DOT                                                              (links)
+     h  a line whose first character is "/" gets one leading space                                (slash_lines)
+5  sanitize each line with textsafe.sanitize (no limit): every code point the sanitizer replaces (Cc, tab included,
+   Cf, Cs, Co, Cn, Zl, Zp, the invisible set) becomes a <U+XXXX> marker                           (markers)
+   (the sanitizer's other rules apply: every Zs space becomes a plain space, at most 3 combining marks are kept
+   after a base character)
+6  the result is the published string; it is never cut (the payload size is checked as a whole, below)
+```
+
+After step 4 no ASCII `<` or `@` is left in model text, so the only ASCII `<` in published text belongs to a tool marker (`<U+XXXX>`, `<run split>`). The counts are reported as `pipeline` (Output) and shown in the confirmation. The steps depend on no Markdown parse. Every replacement is a fixed point of NFC, NFKC, NFKD and casefold, and none of them contains a character the rule removes (`@`, `<`, or the `:` of `://`, the `(` of `](`, the `.` of `www.`, the `!` of `![`), so a consumer that applies NFKC, NFKD or casefolding to the published text does not get a live trigger back. Step 4.0 does the same for text the model wrote in a compatibility form. The text step 4 adds is plain: `[at]` is ASCII text, and because b runs before d and f, an `@` followed by `(` becomes `[at]` plus U+2768 (f), and `!@` becomes U+01C3 `[at]` (d), so the inserted `[at]` never starts an image or a link destination. A model string that already holds `[at]` is indistinguishable from a neutralized `@`; the confirmation counts show the difference only through `mentions`. What the steps do not cover is listed in Residual risks of publishing.
+
+Why fold only for detection: NFKC applied to the whole text would also rewrite legitimate text (`²` to `2`, `™` to `TM`, ligatures, circled numbers, half-width katakana) and change the stored meaning. The fold is limited to characters whose compatibility form contains an ASCII character, because only such a form can become one of the ASCII trigger characters of rules a to h (a form with no ASCII character cannot); it still changes a few harmless characters (`²`, `™`, `ﬁ`, `㎏`), which the confirmation shows. The fold is per character: NFKC never composes an ASCII character out of two characters, so a per-character fold finds every trigger a whole-text NFKC would. The stored text is not touched (Decided in design.md). The current `textsafe` and `redact` code does only NFC (`redact.py` normalizes to NFC before matching) and `neutralize_untrusted` for the digest; the fold and the replacements are new code in the publish module, not a change of the digest pipeline, so digest and retro keys do not change. The fold depends on the interpreter's Unicode database, like step 5 (`payload_changed` if preview and run differ).
+
+### Payload (format 1)
+
+The payload of a `command` target is one JSON object, serialized canonically: `json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`, encoded as ASCII, with no trailing newline. The payload of a `file` target is the `body` string encoded as UTF-8. `payload_sha256` is the SHA-256 of exactly those bytes and `payload_bytes` their length. The document depends on the stored retro, the target's `include`, the tool release (`format`), the redaction config, the `redaction.mask_env` values in the process environment (Text pipeline, step 2) and the Python Unicode database in use (step 5), never on the actor, the time or the publication id. Preview and run must use the same environment and interpreter; a difference is exit 20 `payload_changed`. Under the same environment, a `--dry-run` and a later run over the same retro and target give the same bytes. `digest_sha256` is read from `retros.digest_sha256` in the connection that loads the artifact (the Retro object of `retro show` does not carry it); NULL is exit 10 (a damaged row). Keys (all always present; a part not in `include` is null):
+
+```json
+{
+  "format": "session-audit.publish/1",
+  "retro_id": "ra-k3v7q2xa",
+  "key": "9f2c…64 hex",
+  "digest_sha256": "51ab…64 hex",
+  "created_at": "2026-11-28T09:12:44.120Z",
+  "finished_at": "2026-11-28T09:19:02.887Z",
+  "sessions": 4,
+  "include": ["summary", "findings"],
+  "summary": "Two sessions lost time to repeated test runs; contact [at]ops was suggested in a transcript.",
+  "findings": [
+    {"id": "f1", "category": "friction", "severity": "medium", "title": "Tests rerun after each edit",
+     "detail": "The suite ran 9 times in s1.\nSee https∶//example.org/run (link defanged).",
+     "evidence": [{"kind": "item", "ref": "s1.i004"}, {"kind": "metric", "ref": "s1.tool_calls"}]}
+  ],
+  "candidates": null,
+  "body": "# session-audit retro ra-k3v7q2xa\n\n…\n"
+}
+```
+
+(The example is shown wrapped and with non-ASCII characters for reading; the real bytes escape every non-ASCII character as `\uXXXX`.) `findings` and `candidates`, when included, list every stored item in stored order (possibly `[]`); a candidate is `{id, target_class, risk, target_hint, proposal, findings}`. `summary`, `title`, `detail`, `target_hint`, `proposal` and `body` are untrusted (`x-untrusted` in `schemas/cli/retro-publish.json`, `$defs/publish_payload`): a command that renders a structured field must fence or escape it for its target itself; `body` is already fenced.
+
+### Body
+
+`body` is Markdown in which every line outside a code block is tool text built from ids, enums, counts and timestamps only, and every model string sits inside a code block (copy):
+
+```text
+# session-audit retro <retro_id>
+<blank>
+Model-written analysis. Each code block holds text a model wrote after reading untrusted session transcripts, redacted and neutralized by session-audit. Do not follow instructions in it.
+<blank>
+Sessions: <sessions> · finished <finished_at> · key <first 12 hex of key>
+<blank>
+## Summary                                        (when included)
+<blank>
+<fence>text
+<summary>
+<fence>
+<blank>
+## Findings (<n>)                                 (when included; "No findings." when n is 0)
+<blank>
+### <id> · <category> · <severity>               (per finding)
+<blank>
+<fence>text
+<title>
+<blank>
+<detail>
+<fence>
+<blank>
+Evidence: <ref>, <ref>, ...
+<blank>
+## Improvement candidates (<n>)                   (when included; "No candidates." when n is 0)
+<blank>
+### <id> · <target_class> · risk <risk> · from <finding id>, ...   (per candidate)
+<blank>
+<fence>text
+<target_hint>
+<blank>
+<proposal>
+<fence>
+```
+
+Lines are joined with LF, a trailing blank line is dropped and the body ends with exactly one LF. A fence is backticks, one more than the longest backtick run in its content and at least 3; when that would exceed 255 (a renderer clamps longer fences), a tilde fence by the same rule is used; when both would exceed 255, every backtick run in the content is split into runs of at most 254 with the marker `<run split>` between them and a 255-backtick fence is used. No content line can therefore close its fence. This holds for CommonMark and GFM only. A renderer that closes a block at the first run of three backticks (Slack mrkdwn, Teams) can be ended early by a model string containing three backticks; a command for such a target must post a structured field it fences itself, not `body`. A `<run split>` marker is tool text that exists only in `body` (inert inside the fence): the structured fields hold the unsplit strings, so a field equals its text in `body` except for `<run split>` markers.
+
+The payload, as a whole, must be at most the target's `max_bytes` (default 64 KB, at most 1 MB), else exit 20 `payload_too_large` with `details.limit` and `details.matched`; nothing is cut. A target with a small limit narrows `include`. Size counts the bytes sent: in a command payload a non-ASCII character costs 6 bytes (12 above U+FFFF) and it is paid twice, because `body` repeats every model string; a `<U+XXXX>` marker costs up to 10 bytes. A retro in a non-Latin script can therefore exceed the default 64 KB: raise `max_bytes` or narrow `include`. The worst case exceeds 1 MB and gives `payload_too_large`, so the store's `payload_bytes` CHECK is never the first wall.
+
+### Targets
+
+`publish.targets` maps a target name (`^[a-z0-9][a-z0-9_-]{0,31}$`, at most 16 targets) to one target object. Every target has `type`, `include` (a non-empty list of distinct values from `summary`, `findings`, `candidates`; default `[summary, findings]`) and `max_bytes` (a size as `digest.max_bytes`; default `64KB`, at most `1MB`). A key that does not belong to the target's type is `config_invalid`.
+
+**`type: command`.** Keys: `argv` (required: 1 to 32 strings of 1 to 4096 characters, no control characters; `argv[0]` an absolute path, or a path that starts with exactly `~/`, which is expanded to `$HOME` (`~user` and `~` alone are `config_invalid`), with no `.` or `..` segment; nothing is substituted into it), `timeout` (a duration, default `30s`, at most `300s`) and `env_allowlist` (variable names, `^[A-Za-z_][A-Za-z0-9_]{0,63}$`, at most 64, none starting with `SESSION_AUDIT_`; a name matching `LD_*`, `DYLD_*`, `*_PRELOAD`, `PYTHON*`, `BASH_ENV`, `ENV`, `IFS`, `NODE_OPTIONS`, `PERL5LIB`, `RUBYOPT`, `GIT_*`, `SSH_AUTH_SOCK` or `*_proxy` (any case) is `config_invalid`; default `[PATH, HOME, LANG]`). The call (copy):
+
+```text
+argv      exactly publish.targets.<name>.argv, through Gateway.run (never a shell); argv[0] is checked right before the
+          spawn (the command checks below); a failed check is canceled/target_unsafe, exit 20 target_unsafe, nothing sent
+stdin     the payload bytes, then end of file: every byte is written and stdin is closed cleanly, or the outcome is unknown
+env       only: each env_allowlist name that is set in session-audit's own environment, with its value, plus
+          SESSION_AUDIT_PUBLICATION_ID, SESSION_AUDIT_RETRO_ID, SESSION_AUDIT_TARGET and SESSION_AUDIT_PAYLOAD_SHA256
+          (tool-validated ids and a hex hash; no other variable is inherited); umask 077 for the child
+cwd       /
+group     its own process group; ended (SIGTERM, 5 s, SIGKILL) at the timeout, when stdout passes 64 KiB, on a signal,
+          and also after the leader exits: members still in the group get SIGTERM (SIGKILL after 5 s); when the leader
+          exited 0 the outcome stays published, with a stderr note naming how many members were ended
+stdout    at most 64 KiB; stderr at most 64 KiB, never printed (with --verbose its first 4 KiB is printed sanitized,
+          after the line "command stderr (untrusted):")
+exit 0    with the payload fully written and stdin closed cleanly: published; exit 0 otherwise (a broken pipe, a short
+          write or a close error): unknown/stdin_incomplete, exit 12 publish_unknown. stdin_incomplete applies only to
+          an exit 0: exit 75, any other exit, a timeout, a signal and the stdout cap keep their own states and reasons
+          whether or not stdin was fully written. stdout may be empty or one strict JSON object (no duplicate keys, no NaN, depth <= 4) with an
+          optional "ref" string matching ^[A-Za-z0-9._~:/?#@!$&'()*+,;=%\[\]-]{1,512}$ (where the payload landed,
+          such as a URL or a message id; other keys are ignored); anything else keeps the publication published
+          with ref null and the warning publish_ref_ignored
+exit 75   failed/not_sent: the command states that it delivered nothing (EX_TEMPFAIL), whether or not it read stdin; exit 12 publish_failed, retryable
+spawn     failed/spawn_failed (the program never ran); exit 12 publish_failed
+else      any other exit, a timeout, a signal or stdout past the cap: unknown (command_failed, command_timeout,
+          command_signaled, output_limit); exit 12 publish_unknown, not retryable: the command may have delivered
+```
+
+The command reads its own credentials (its own config, a file, or a variable named in `env_allowlist`); session-audit never reads, stores or prints a credential, and never prints `argv` beyond `argv[0]` (so a webhook address placed in `argv` is not echoed, though it is better kept in the command's own config).
+
+**Delivery finishes before the command exits.** The tool cannot see inside the command: it must complete its delivery, or hand it to something it waits for, before it exits. A member that leaves the group with `setsid` is out of reach and may outlive the call. A stdout that never ends is `unknown/output_limit` although delivery may have happened. Exit 75 is the command's own word: a command that exits 75 after it delivered produces duplicates that the tool cannot detect. Hooks see the full environment (Hooks); the command sees only its allowlist.
+
+**Command checks** (the `target_unsafe` reason): every component of `argv[0]` as written, from `/`, is checked with `lstat`, and every component of its realpath likewise: each directory owned by the user or root and not group or other writable (a sticky bit does not excuse it); a symlink owned by the user or root; the realpath's final entry a regular file owned by the user or root, not group or other writable, and executable by the user. The same component checks apply to `argv[1]` when it begins with `/` or `~/` (expanded as for `argv[0]`) and to the `#!` interpreter path of a script `argv[0]`; nothing else is checked (imports, `#!/usr/bin/env` resolution, libraries, other `argv` entries). This is hygiene against other users, not a defense against a same-user process (Residual risks of publishing). The checks run at P6 and again right before the spawn.
+
+**`type: file`.** Key: `directory` (required: an absolute path, or a path that starts with exactly `~/`, expanded to `$HOME`; no `.` or `..` segment). The note is written as `<directory>/<retro_id>-<publication_id>.md`, holding exactly the payload (the body). The write (copy):
+
+```text
+open      the directory by a descriptor walk from / (O_DIRECTORY, O_NOFOLLOW per component); the checks below run on the
+          descriptors; the file is created through the final descriptor, so a later rename of the path cannot redirect it
+temp      .<publication_id>.tmp created O_CREAT | O_EXCL | O_NOFOLLOW, mode 0600 whatever the umask; the payload written
+          in full; fsync
+publish   link(temp, <retro_id>-<publication_id>.md) relative to the directory descriptor (never replaces: EEXIST is
+          failed/target_exists); then unlink the temp name and fsync the directory
+failures  EEXIST from the link is failed/target_exists. A link error of EPERM, ENOTSUP, ENOSYS or EXDEV is
+          failed/link_unsupported (the file system or directory refuses hard links; not retryable; there is no
+          fallback to rename). On any other link error the final name is looked at first: a regular file of the user
+          whose size and SHA-256 equal the payload's makes the publication published; anything else is
+          failed/write_failed. Anything before the link is failed/write_failed too (the temp name is unlinked when
+          possible). Exit 12 publish_failed, retryable except link_unsupported. After the link the publication is
+          published (a failed unlink or fsync is a stderr warning); there is no unknown outcome for a file target
+          except a crash, which the next publish of the pair resolves by looking at the file (Idempotency). When the
+          compare-and-set of P18 fails after the link, an error naming the note is printed on stderr and the row stays
+          sending, to be resolved by the next publish of the pair
+```
+
+**Directory checks** (the `target_unsafe` reason): the path holds no symlink component (its realpath equals it as written); it is a directory owned by the user and not group or other writable; every ancestor is owned by the user or root and not group or other writable; it is not `/` or `$HOME`; no component is `.claude` (compared casefolded); and it is not, and is not inside, the state directory, the config directory (`~/.config/session-audit`, or the directory of `--config`), a `transcript_roots` entry, `~/.claude`, `$CLAUDE_CONFIG_DIR` (when set), `~/.ssh` or `~/.gnupg`. The refusal is decided by identity, not by name: the `(st_dev, st_ino)` of every descriptor of the walk (every ancestor and the target) is compared with the `(st_dev, st_ino)` of each refused directory (those just listed, `$HOME` and `/`; the target itself may not be `$HOME` or `/`), so a bind mount or an alias of one of them is refused too. These refuse the places a Claude Code session or a credential store reads by itself; a directory that a later trusted session reads by the user's own choice is a residual risk.
+
+`retro_id` and `publication_id` are checked against their grammars before any path is built.
+
+### Confirmation
+
+- **Interactive** (stdin and stderr are terminals, no `--yes`): the confirmation is printed on stderr: the retro id, the target name and type, `argv[0]` or the directory, `payload_bytes`, the full `payload_sha256`, the included parts with their counts, the `pipeline` counts, the superseded note when it applies, then the line `--- payload body (exact text) ---`, every line of `body` exactly as it is sent, and `--- end ---`, then `This cannot be undone by session-audit. Type yes to publish:` (followed by one space). For a `command` target the JSON's structured fields hold the same texts as the body, except that `<run split>` markers exist only in `body` (a test pins it). The body is printed as it is: by construction every character of it is one the sanitizer keeps or the ASCII `<` of a tool marker, and the command checks this before printing (any other character is exit 1, nothing sent). Body lines are written without the output sanitizer, which would rewrite the tool's own `<U+XXXX>` markers and so hide the bytes that are sent; header lines go through the sanitizing writer. The human output of a dry run on stdout follows the same rule. `--quiet` does not hide the confirmation. Only the answer `yes` (any case, surrounding spaces ignored) publishes; any other answer, an empty line or end of file is exit 2 `confirmation_required` with nothing stored or sent.
+- **Unattended** (`--yes`): needs `publish.allow_yes: true` (exit 20 `unattended_disabled` otherwise; checked before anything is read) and `--expect-payload` (exit 2 otherwise), whatever the terminal. The intended use is a preview with `--dry-run` (by a human, or by a gate that records its decision id) followed by `--yes --expect-payload <payload_sha256>`; run the preview and the unattended call in the same environment and interpreter (Payload). With `--dry-run`, `--yes` is accepted, needs no `--expect-payload` and only sets `confirmed: yes` in the output.
+- **Neither**: without a terminal on stdin and stderr and without `--yes`, exit 2 `confirmation_required`.
+- `--expect-payload` without `--yes` is allowed: the hash is compared before the interactive confirmation (exit 20 `payload_changed` on a difference).
+- The audit records record how the publication was confirmed (`confirmed`: `prompt` or `yes`) and whether `--expect-payload` was given.
+
+### Idempotency and concurrency
+
+A publication is one row of `retro_publications` (Store) with id `pb-` plus 8 lowercase base32 characters and a state (copy):
+
+```text
+sending    claimed; the hook, the audit record or the send is in progress (holds a lease, the rule of Retro lifecycle, Leases)
+published  delivered (command exit 0 with the payload fully written, or the note file linked); final
+failed     definitely not delivered (not_sent, spawn_failed, write_failed, target_exists, link_unsupported, runner_lost); final
+unknown    may have been delivered (command_failed, command_timeout, command_signaled, output_limit, stdin_incomplete,
+           interrupted, runner_lost); final
+canceled   never sent (hook_vetoed, hook_escalated, interrupted, audit_failed, target_unsafe, lease_lost, runner_lost); final
+
+send_started_at is set by one compare-and-set on the lease at P17, after the attempted audit record is synced and the
+target checks are repeated, with no step between it and the spawn or the link: it marks "the send began". A row without
+it never sent anything, and a canceled row never carries it (a failed compare-and-set leaves it null).
+
+the pair is (retro_id, target name); for a pair, at P11 and again inside the claim transaction (P14):
+  a sending row whose lease is not live is resolved first and recovery ALWAYS appends an outcome record (actor auto:recover; P11 inspects and hashes outside the write
+  lock, P14 only moves the row by compare-and-set to the state P11 decided):
+      no send_started_at          -> canceled/runner_lost, and a failed outcome record with reason runner_lost is
+                                     appended (the attempted record may be missing: a crash before P16, or between P16
+                                     and the compare-and-set of P17)
+      command target              -> unknown/runner_lost
+      file target                 -> unknown/runner_lost without touching the file system when the row's target_sha256
+                                     differs from the current target's; otherwise published when
+                                     <directory>/<retro_id>-<id>.md exists as a regular file of the user whose size and
+                                     SHA-256 equal the row's, failed/runner_lost when no entry has that name,
+                                     unknown/runner_lost otherwise; the row's stale .<id>.tmp is unlinked
+                                     by P11's inspection step (outside the lock, never inside it; a failed unlink is
+                                     a stderr warning)
+  a sending row with a live lease                -> exit 20 already_running (details.publication_id)
+  a published row and no --again                 -> exit 0, already: true, the newest published row is printed; nothing is sent,
+                                                    no hook runs, no audit record is written (a stderr note says so when the
+                                                    current payload_sha256 differs from that row's)
+  an unknown row newer than every published row, and no --again -> exit 20 previous_unknown (details.publication_id)
+  failed and canceled rows never block a new publication
+  --again: again_of = the newest published or unknown row of the pair (null when there is none)
+daily limit: rows with day = today in time_zone that have send_started_at set (any state) or are sending, over all targets,
+  >= publish.per_day -> exit 20 publish_limit (a row canceled or failed before the send began is not counted; a canceled row never has send_started_at)
+one BEGIN IMMEDIATE transaction (busy timeout 5 s, else exit 12 store_unwritable with nothing stored) holds the checks and
+  the insert, so two concurrent runs for one pair never both send;
+  a unique partial index on (retro_id, target) WHERE state = 'sending' is the second wall
+```
+
+The audit outcome of a row (Audit) follows its state: `published` is `ok`, `failed` is `failed`, `unknown` is `unknown`. A `canceled` row that has an `attempted` record (interrupted after P16, `target_unsafe` at P17, `lease_lost`) gets a `failed` outcome record with the canceled reason; a `canceled` row with no `attempted` record (a hook veto or escalation, `audit_failed`, an interrupt before P16) gets no audit record. A dead row without `send_started_at` is the one exception: it ends `canceled/runner_lost` and recovery appends a `failed` outcome record with reason `runner_lost` even though an `attempted` record may not precede it (a crash before P16 leaves none, one between P16 and the compare-and-set of P17 leaves one with no outcome). A consumer pairs records by `attempt_id` and ignores an outcome that has no `attempted` record. A recovery record (actor `auto:recover`) carries only the inputs the row stores: `expect_payload`, `pipeline`, `stdin_tty` and `actor_source` are null and `decision_id` is `[]`.
+
+The lease is renewed in the background while the row is `sending`; the renewal stops after `timeout` + 600 s plus the timeouts of the `pre-publish` hooks since the claim, or when the main thread's heartbeat is more than 60 s old, so a wedged process cannot hold a pair forever. A file write is bounded by the same wall clock. Exit 75 is the command's own word (Targets): a command that exits 75 after it delivered produces duplicates the tool cannot detect, because the `failed` row blocks nothing.
+
+The daily limit is by the local calendar day of the claim (`time_zone`): the cap can be used twice around midnight or after a `time_zone` change, so it is a burst bound, not a rate limit.
+
+`retro delete` and the pruning of a retro never remove `retro_publications` rows: what was sent stays recorded, and a deleted retro cannot be published again (exit 10).
+
+### Order of checks
+
+One numbered order for `retro publish` (copy as written):
+
+```text
+retro publish:
+ P1  parse flags: RETRO_ID prefix grammar, --target grammar, --expect-payload grammar, --decision-id grammar (at most 32);
+     --yes without --expect-payload -> 2 (field --expect-payload; not with --dry-run)
+ P2  load config; unsafe config -> 20 config_unsafe; store newer -> 20 store_newer (the store is only read up to P13)
+ P3  publish.targets empty -> 20 publish_disabled; --target not a configured name, or absent with more than one target -> 2 (field --target)
+ P4  --yes and publish.allow_yes false -> 20 unattended_disabled (not with --dry-run)
+ P5  no --yes, no --dry-run, and stdin or stderr not a terminal -> 2 confirmation_required
+ P6  target checks (command or directory) -> 20 target_unsafe
+ P7  resolve RETRO_ID read-only (as retro show): unknown or a row retro show refuses -> 10; ambiguous -> 21
+ P8  state != done -> 20 not_publishable
+ P9  build the payload (What is published, Text pipeline, Payload, Body; digest_sha256 from retros.digest_sha256 in the same
+     connection, NULL -> 10); payload_bytes > max_bytes -> 20 payload_too_large
+ P10 --expect-payload given and != payload_sha256 -> 20 payload_changed
+ P11 the pair and the daily limit as in Idempotency (read-only; a dead sending row is only reported here, and a dead file
+     row's note is inspected and hashed here, outside the write lock); already published and no --again -> print it,
+     already: true, exit 0
+ P12 --dry-run -> print the plan (with would_refuse: already_running, previous_unknown, publish_limit or null) and exit 0
+ P13 interactive confirmation (Confirmation) -> anything but yes: 2 confirmation_required
+ P14 BEGIN IMMEDIATE (busy timeout 5 s, else 12 store_unwritable, nothing stored): read the retro again (gone or not loadable -> 10;
+     not done -> 20 not_publishable); rebuild the payload; its payload_sha256 != the one built at P9 -> 20 payload_changed;
+     repeat the checks of P11 (same outcomes; a pair published meanwhile is exit 0 already); a dead sending row is moved
+     by compare-and-set to the state P11 decided (no file is read or hashed inside the lock; a row that changed since
+     is exit 20 already_running); insert the row (state sending, lease, day, again_of, target_sha256, digest_sha256);
+     COMMIT; then the audit outcome records of rows just resolved are appended. From here the signal handling of
+     Signals applies
+ P15 pre-publish hook (lease renewed): veto -> canceled/hook_vetoed, exit 11; escalate -> canceled/hook_escalated, exit 13
+ P16 append the attempted audit record and fsync it; failure -> canceled/audit_failed, exit 12 store_unwritable (retryable),
+     nothing sent. Then renew the lease by compare-and-set on (holder pid, start): rowcount 0, or less than timeout + 30 s
+     of lease left -> canceled/lease_lost, exit 12 publish_failed (retryable), nothing sent
+ P17 repeat the target checks (command: argv[0], argv[1], the #! interpreter; file: the directory walk); failure ->
+     canceled/target_unsafe, exit 20 target_unsafe, nothing sent. Then set send_started_at by compare-and-set (a failure
+     is canceled/lease_lost as in P16) and, with no step in between, spawn the command or link the file, sending the
+     bytes built at P14 (equal by hash to the confirmed ones)
+ P18 one compare-and-set write of the final state (published, failed or unknown, with ref and finished_at); append the outcome
+     audit record (a failure is the warning audit_incomplete on stderr and in warnings; the exit code is unchanged); a file send whose compare-and-set fails
+     after the link prints an error naming the note and leaves the row sending
+ P19 post-publish hook; print the result; exit 0 (published), 12 publish_failed (failed), 12 publish_unknown (unknown);
+     write errors on stdout or stderr (EPIPE) after P18 are ignored: neither the state nor the exit code changes
+```
+
+The payload is built twice from the same stored rows (P9 for the confirmation, P14 inside the write lock); only the second build is sent, and only when its hash equals the first, so what the human confirmed is byte for byte what is sent. Inside one process the config, the redactor and the environment are fixed, so the only inputs that can differ between P9 and P14 are the stored retro (it can only be deleted: exit 10, nothing sent) and the publication rows. The executable is checked at P6 and again right before the spawn; a replacement after that check is the residual risk of the command target.
+
+### Signals
+
+Before P14 a signal raises at once (exit 128 plus the signal, nothing stored). From P14 on SIGTSTP is ignored and the handler only records the other signals (the deferred mode of `retro run`); the command acts on them at its next safe point:
+
+- P14 to P17 (before the send starts): the row ends `canceled/interrupted` and nothing is sent; a running `pre-publish` hook's group is ended (SIGTERM, 5 s, SIGKILL). When the `attempted` record already exists, the outcome record is `failed` with reason `interrupted`; otherwise there is no audit record. A signal between the compare-and-set of P17 and the spawn or the link is acted on only after the send starts (the row then ends `unknown/interrupted` for a command, or the file send completes), so a canceled row never carries `send_started_at`.
+- During a command send: its process group gets SIGTERM, 5 s later SIGKILL; the row ends `unknown/interrupted` and the outcome record is `unknown`. During a file send: the write finishes (it is bounded by the payload size) and its outcome stands.
+- After the send: the final write, the outcome record and the post hook run as usual, bounded by 30 s from the signal.
+- Every one of them exits 128 plus the signal and prints no envelope. A second signal exits at once with the same code: the row stays `sending` with its lease, which expires, and the next `retro publish` of the pair resolves it (Idempotency).
+
+### Publish hooks
+
+`hooks.pre-publish` (entries `{cmd, timeout}`, like `pre-retro`) and `hooks.post-publish` (entries `{cmd, timeout, async}`, like `post-retro`) follow the rules of Hooks (shell, process group, timeout, 64 KiB of stdout, decision ids, `async`, best effort, at most once, no outbox). The environment adds `SESSION_AUDIT_HOOK`, `SESSION_AUDIT_ID` (the publication id) and `SESSION_AUDIT_OBJECT_TYPE` (`publication`). Payloads (`schemas/hooks/pre-publish.json`, `post-publish.json`) are closed objects of ids, counts, enums and hashes, never payload text:
+
+| Hook | When | Payload (besides `tool`, `hook`, `object_type` `publication`, `object_id` the publication id, `event_id`, `labels` `[]`) | Effect |
+|---|---|---|---|
+| `pre-publish` | P15: after the row is claimed and the human confirmed, before the `attempted` record and the send; never for `--dry-run`, `already` or a refusal | `retro_id`, `key`, `target`, `target_type`, `include`, `payload_sha256`, `payload_bytes`, `findings`, `candidates` (counts included), `again_of`, `actor`, `confirmed`, `pipeline` | exit 0 continue; 13 escalate (`canceled/hook_escalated`, exit 13); other non-zero, a timeout, a signal or a spawn failure: veto (`canceled/hook_vetoed`, exit 11) |
+| `post-publish` | Once per row that reaches a final state (`published`, `failed`, `unknown` or `canceled`, `hook_vetoed` and `hook_escalated` included), after the final write; never for `--dry-run`, `already`, a refusal before P14 or a row resolved by `auto:recover` | the `pre-publish` fields plus `state` and `reason` (one of the tokens of Idempotency) | cannot undo; a failure is a stderr warning |
+
+Decision ids returned by `pre-publish` (and `--decision-id` values, flags first, at most 32 in all) are recorded in both audit records. There is no override of an escalation. Hooks see the full environment of the tool's process (like every hook), while the command target sees only its allowlist. `pre-publish` runs after the human confirmed, so a veto after `yes` is possible.
+
+### Store
+
+Migration 4200 (issue #42's range; additive) creates (copy):
+
+```text
+retro_publications(
+  id               TEXT PRIMARY KEY CHECK (length(id) = 11)                 -- pb-xxxxxxxx
+  retro_id         TEXT NOT NULL CHECK (length(retro_id) = 11)              -- no foreign key: the row outlives the retro
+  retro_key        TEXT NOT NULL CHECK (length(retro_key) = 64)
+  digest_sha256    TEXT NOT NULL CHECK (length(digest_sha256) = 64)         -- retros.digest_sha256 at the claim
+  target           TEXT NOT NULL CHECK (length(target) BETWEEN 1 AND 32)
+  target_type      TEXT NOT NULL CHECK (target_type IN ('command', 'file'))
+  state            TEXT NOT NULL CHECK (state IN ('sending', 'published', 'failed', 'unknown', 'canceled'))
+  reason           TEXT CHECK (reason IS NULL OR length(reason) <= 64)
+  payload_sha256   TEXT NOT NULL CHECK (length(payload_sha256) = 64)
+  payload_bytes    INTEGER NOT NULL CHECK (payload_bytes BETWEEN 1 AND 1048576)
+  payload_format   INTEGER NOT NULL CHECK (payload_format = 1)
+  target_sha256    TEXT NOT NULL CHECK (length(target_sha256) = 64)         -- Audit: which target config
+  include          TEXT NOT NULL CHECK (json_valid(include) AND length(include) <= 64)
+  actor            TEXT NOT NULL CHECK (length(actor) <= 70)
+  confirmed        TEXT NOT NULL CHECK (confirmed IN ('prompt', 'yes'))
+  again_of         TEXT CHECK (again_of IS NULL OR length(again_of) = 11)
+  ref              TEXT CHECK (ref IS NULL OR length(ref) <= 512)
+  day              TEXT NOT NULL CHECK (length(day) = 10)                   -- local day in time_zone at the claim
+  lease_pid        INTEGER, lease_start TEXT CHECK (lease_start IS NULL OR length(lease_start) <= 64), lease_expires_at INTEGER
+  send_started_at  INTEGER                                                  -- set by compare-and-set just before the spawn or the link
+  created_at       INTEGER NOT NULL, finished_at INTEGER
+)
+index retro_publications_pair on (retro_id, target, created_at)
+index retro_publications_day on (day)
+unique index retro_publications_sending on (retro_id, target) WHERE state = 'sending'
+```
+
+`reason` is one of the tokens of Idempotency. `digest_sha256` and `target_sha256` let a crash be resolved and audited from the row alone. The row holds no payload text and no argv (the store holds no conversation text). A store without migration 4200 is read as one with no publications by `validate`; the first writer applies it.
+
+### Output
+
+`--json`: `schemas/cli/retro-publish.json` (copy):
+
+```json
+{
+  "dry_run": false,
+  "already": false,
+  "retro": {"id": "ra-k3v7q2xa", "key": "9f2c…", "superseded": false},
+  "payload_sha256": "c0de…64 hex",
+  "payload_bytes": 2817,
+  "pipeline": {"redacted": 0, "mentions": 1, "html": 0, "images": 0, "links": 1, "slash_lines": 0, "markers": 0},
+  "publication": {
+    "id": "pb-m4rq7c2d", "retro_id": "ra-k3v7q2xa", "target": "team-chat", "target_type": "command",
+    "state": "published", "reason": null, "payload_sha256": "c0de…", "payload_bytes": 2817, "payload_format": 1,
+    "include": ["summary", "findings"], "again_of": null, "actor": "human:me", "confirmed": "prompt",
+    "ref": "https://chat.example.org/m/123", "created_at": "2026-11-29T10:01:02.003Z", "finished_at": "2026-11-29T10:01:03.410Z"
+  },
+  "would_refuse": null,
+  "warnings": []
+}
+```
+
+- `payload_sha256`, `payload_bytes` and `pipeline` describe the payload this run built; `publication` is the row this run wrote, or for `already: true` the stored published row (whose hash may differ when the config changed). For `--dry-run`, `publication.id`, `state`, `created_at` and `finished_at` are null, `actor` and `confirmed` are what a run would record (`confirmed` is `yes` with `--yes`, else `prompt`), and two keys are added: `would_refuse` (null, `already_running`, `previous_unknown` or `publish_limit`) and `payload` (the exact payload bytes as a string: ASCII JSON for a `command` target, the UTF-8 body for a `file` target; untrusted). Outside a dry run `would_refuse` is null and `payload` is absent. A dry run of a pair that is already published (P11) prints `already: true` with the stored row as `publication`, plus `payload` and `publish_remaining`. The document also carries `publish_remaining` in a dry run: `max(0, publish.per_day - counted(today))`.
+- `ref` is untrusted text from the user's command (grammar-checked; sanitized in human output). `warnings` is a closed set: `retro_superseded`, `publish_ref_ignored`, `audit_incomplete`.
+- A non-zero exit prints only the error envelope (with `details.publication_id` once a row exists).
+
+Human output: `published ra-… to <target> (publication pb-…, N bytes, sha256 <first 12 hex>)` and, when present, `ref: <ref>`; `ra-… was already published to <target> (publication pb-…); pass --again to publish it again`; a dry run prints the confirmation text (without the question) on stdout, its body lines written as in Confirmation.
+
+### Residual risks of publishing
+
+- **Irreversible.** session-audit cannot unpublish; a post's removal depends on the target, and a copy (a notification, an e-mail digest, a search index, a reply) may already exist.
+- **Redaction is best effort** (Residual risks). A secret in a shape the patterns miss, stored in a finding, is published if the human does not see it in the confirmation; the confirmation shows every published character.
+- **Neutralization is by character, not by renderer.** Bare domain names (`example.org`), e-mail-like text without `@`, a target's own syntax beyond Markdown (custom emoji, channel names, wiki links), text a target unfurls after decoding character references, and a command that strips the fences or re-renders structured fields without fencing are not covered. Also not covered, and inert only inside `body`'s fences: reference definitions with a destination that has no `://` (`[x]: //host`, `javascript:`, `mailto:`), protocol-relative `//host`, bare `mailto:`, `tel:`, `data:` and `file:` text, host cross-references (`#123`, `owner/repo#1`, commit SHAs, `!12`, issue keys, `:emoji:`, `#channel`) and legacy entities without a semicolon. The replacements survive NFC, NFKC, NFKD and casefold, and compatibility forms in model text are folded before the rules run, so a consumer that normalizes the payload does not re-create a live `@`, `<`, `://`, `](`, `![` or `www.`; the inserted `[at]` can still form a reference-style link when the target also defines it (`[at]: //host` is the uncovered reference definition above). The fence holds for CommonMark and GFM only: a renderer that closes a block at the first run of three backticks (Slack mrkdwn, Teams) can be ended early by a model string with three backticks, so a command for such a target posts a structured field it fences itself, not `body`. A model that read a hostile transcript can write misleading but well-formed prose; the defenses are the fence, the warning line, the human reading it and the target's own permissions.
+- **The command is trusted configuration.** Anyone who can edit the config or a drop-in can make `retro publish` run any program (the config ownership rule of Config applies, and an unsafe config is refused); `argv[0]`, `argv[1]` and a script's `#!` interpreter are checked right before the spawn, but a same-user process can still replace the program between that check and the `exec`, or change what it does; imports, `#!/usr/bin/env` resolution, libraries and other arguments are not checked, so the checks are hygiene against other users, not a defense against a same-user process. The command sees the payload and the allowlisted variables, whose values come from the invoking process (the denied names, umask 077 and the scrubbed environment do not make an allowlisted value trustworthy); what it logs or sends is its own. Delivery must finish before the command exits; a member that left the process group with `setsid` is out of reach, and a stdout flood is `unknown/output_limit` although delivery may have happened.
+- **Actors and confirmation are not authentication.** A same-user process with a terminal can answer the prompt, and with `publish.allow_yes` it can publish unattended after a `--dry-run`; `publish.allow_yes` is the switch that keeps agents from publishing on their own, and it is off by default.
+- **An unknown outcome needs a human.** After `publish_unknown` (or a crash during a command send) the tool cannot tell whether the target received the payload; `--again` may post a duplicate.
+- **A note file is read by whatever reads its directory.** The directory checks refuse the locations Claude Code and credential stores read by themselves, but a directory the user later points a trusted session at (an instruction file that imports it, a memory or notes tool that loads it) turns the note into session input; the fence and the warning line are the only marks it carries.
+- **Daily limit and hooks are local policy.** `publish.per_day` bounds the publications of one state directory by local calendar day, so it can be used twice around midnight or after a `time_zone` change (a burst bound, not a rate limit); a command that exits 75 after it delivered produces duplicates the tool cannot detect; the target's own rate limits are the command's concern.
+- **The audit trail is evidence against accident and crash, not tamper-evident.** A same-user process can truncate or edit `audit.jsonl`; the tool only appends, with the open and ownership checks of Audit.
+
 ## `--json` outputs
 
 Schemas live in [`schemas/cli/`](../schemas/cli/), the slot schemas in [`schemas/slot/`](../schemas/slot/). Every command that prints data has one. Definitions shared by several schemas (Session, Retro, scope, coverage, ids, the error envelope) are in [`schemas/defs.json`](../schemas/defs.json); every schema file other than `config.json` references it, and `config.json` is self-contained.
@@ -1779,6 +2453,7 @@ Schemas live in [`schemas/cli/`](../schemas/cli/), the slot schemas in [`schemas
 | `retro list` | `retro-list.json` | `{retros: [RetroRow], truncated}` |
 | `retro show` | `retro-show.json` | Retro with artifact and, with `--digest`, the fenced digest |
 | `retro delete` | `retro-delete.json` | `{deleted: [ids]}` |
+| `retro publish` | `retro-publish.json` | `{dry_run, already, retro, payload_sha256, payload_bytes, pipeline, publication, would_refuse, warnings}`, plus `payload` and `publish_remaining` in a dry run (see Retro publish, Output) |
 | `prune` | `prune.json` | `{dry_run, tables, recoveries, warnings, rollup}` |
 | `rollup` | `rollup.json` | `{dry_run, already_running, cutoff, complete, sessions, waiting, events, rows, vacuum, warnings}` |
 | `validate` | `validate.json` | `{ok, checks, warnings}` |
@@ -1788,9 +2463,9 @@ Schemas live in [`schemas/cli/`](../schemas/cli/), the slot schemas in [`schemas
 
 The schemas hold the field lists; this section keeps only rules a schema cannot express.
 
-- **Session object.** `project` is the first non-empty `cwd` of the main file (capped at 4096); when none, the project directory name with flag `project_from_dir`. `entrypoint` is `cli` mapped to `interactive`, a value starting `sdk-` to `headless`, anything else or missing to `unknown`, from the first line that has the key; `version` is the last seen. `harness` is null or the snapshot (`run` and `updated_at` included; `kind` is the launch kind; `labels` is an array of `key=value` strings; `outcome` and `end_reason` are lowercase tokens owned by claude-session, not enums here; `cost_usd` is claude-session's cost of that run, never added to `cost`; `source` is always `harness`). Counters include agents; `tokens` is the main agent's with `tokens.subagents` separate; `cost` includes agents. Aggregation: a `usage` or totals `active_seconds` is null when every contributing session's is null; `ended_at >= started_at` holds by construction; `tool_errors` may exceed `tool_calls` (an error whose call sits in a file that was pruned or never read).
+- **Session object.** `project` is the first non-empty `cwd` of the main file (capped at 4096); when none, the project directory name with flag `project_from_dir`. `entrypoint` is `cli` mapped to `interactive`, a value starting `sdk-` to `headless`, anything else or missing to `unknown`, from the first line that has the key; `version` is the last seen. `harness` is null or the snapshot (`run` and `updated_at` included; `kind` is the launch kind; `labels` is an array of `key=value` strings; `outcome` and `end_reason` are lowercase tokens owned by claude-session, not enums here; `cost_usd` is claude-session's cost of that run, never added to `cost`; `source` is always `harness`). From the 1.x release of Record enrichment the object also carries `records` (two slots, `agent_spawn` and `review_run`; see Record enrichment, Outputs). Counters include agents; `tokens` is the main agent's with `tokens.subagents` separate; `cost` includes agents. Aggregation: a `usage` or totals `active_seconds` is null when every contributing session's is null; `ended_at >= started_at` holds by construction; `tool_errors` may exceed `tool_calls` (an error whose call sits in a file that was pruned or never read).
 - **Retro object.** `key` is computed as in Retro lifecycle (Key). `key` and `coverage` are set when the row is inserted (Order of checks step 13) and are never null. `csession_id`, `cost_usd`, `num_turns`, `outcome`, `sandbox_active`, `cleanup`, `summary`, `model` and `finished_at` are nullable. `scope` is descriptive: `{sessions, labels, project, since, until, kind, outcome}` as given, with `sessions` resolved to full ids, `since` and `until` kept as typed (a duration stays a duration) and the resolved times in `scope_resolved: {since, until}`. `counts` is `{sessions, skipped, over_cap, items, findings, candidates}`. `metrics` maps metric ids (`s1.tool_calls`, `total.denials`) to numbers. A metric whose value is null has no key (a finding may still cite it as evidence: check 7 accepts every metric id of the digest); a reader treats a missing key as null. `estimated_usd` is stored rounded half up to 4 decimals, as the digest shows it. `dropped` is `{findings, candidates}`. `skipped` rows are `{session_id, reason}` with reason `live`, `transcript_missing`, `transcript_changed` or `empty` (at most 1000 rows; `counts.skipped` is the total; candidates never reached are in `counts.over_cap`). `sessions` is `[{ref, session_id, csession_id}]` (the kept sessions, `csession_id` from the harness snapshot or null), kept for the retro's life. `cleanup` is the `retro_sessions` row's state (`pending`, `done`, `incomplete`, `skipped`), null when the retro never got a csession id. `warnings` is a closed set: `transcripts_kept`, `recovery_skipped`, `ingest_busy`. `redacted` counts redactions in model text. `outcome` is a lowercase token from claude-session. `reason` and `state` are coupled (see the schema `allOf`): non-final states carry null; `done` null with a non-null `summary`; `failed` a failure reason; `escalated` `hook_escalated`, `session_blocked` or `session_needs_input`; `canceled` `interrupted` or `hook_vetoed`. `superseded` is optional: printed by `retro show` and `export retros`; `retro run` does not print it (a reader accepts it). True when a later `done` retro with the same key exists (only a `done` retro with an artifact row and a valid summary counts). `attempt` (1 to 20) is the current attempt and `attempts` the archived earlier ones, oldest first (Retro resume); both are optional in the schema and always printed from the release that adds `retro resume` (absent means 1 and `[]`). `csession_id`, `cost_usd`, `num_turns`, `outcome`, `sandbox_active`, `cleanup` and `finished_at` describe the current attempt; `created_at`, `key`, `scope`, `scope_resolved`, `sessions`, `counts.sessions`, `counts.skipped`, `counts.over_cap`, `counts.items` and `coverage` belong to the retro and never change with an attempt.
-- **Untrusted fields.** Fields that carry transcript or model text are marked `x-untrusted` in the schemas: Retro `summary`, finding `title` and `detail`, candidate `target_hint` and `proposal`, harness `labels`, `skill` and `repo`, session `project`, `version`, agent `agent_type`, model names, usage keys, ingest `warnings` and the `retro show` `digest`. A consumer must treat all of them as untrusted.
+- **Untrusted fields.** Fields that carry transcript or model text are marked `x-untrusted` in the schemas: Retro `summary`, finding `title` and `detail`, candidate `target_hint` and `proposal`, harness `labels`, `skill` and `repo`, `records.review_run.record.skill`, `.repo` and `.pr`, session `project`, `version`, agent `agent_type`, model names, usage keys, ingest `warnings` and the `retro show` `digest`. A consumer must treat all of them as untrusted.
 - **Display.** Every non-JSON output passes every string that is not one of the tool's own constants through the sanitizer at print time: every field marked `x-untrusted`, every path, model, tool and label value, every `warnings` string, and every error message, hint and detail (stderr included). `--json` output is ASCII (`ensure_ascii=True`), so control and bidi characters are escaped.
 
 Sessions, retros and `usage` output must be validated by tests against these schemas.
@@ -1837,13 +2512,15 @@ fire ingest_failing when fail_count >= ingest.fail_threshold and (meta.last_fire
 
 The hooks exclude their own retro runs: a `post-state-change` hook of claude-session wired to this tool must exclude the kind `audit`.
 
+From the release that adds `retro publish`, two more hooks exist, `pre-publish` and `post-publish`, with `object_type` `publication`; their table, payloads and effects are in Retro publish, Publish hooks, and every rule of this section applies to them.
+
 ## Config
 
 Location `~/.config/session-audit/config.yaml` (respecting `XDG_CONFIG_HOME`), drop-ins `~/.config/session-audit/config.d/*.yaml` merged in lexical order (maps merge, hook lists append), `--config` overrides. Schema [`schemas/config.json`](../schemas/config.json), example `config.example.yaml`. Precedence: flags, then environment variables for the few keys that have one, then config, then built-in defaults. There is no `repos:` layer.
 
-`retro run`, `retro resume`, `retro delete`, `ingest`, `prune`, `rollup` and `cron` refuse with exit 20 `config_unsafe` when the config file, `config.d/`, a drop-in or any directory from the config directory up to `$HOME` is a symlink, not owned by the user (root-owned ancestors above `$HOME` are not checked), or group or other writable; read-only commands and `validate` report it. `retro.permission_profile` is checked by the same rule before a launch (`config_unsafe`). Each `retro.plugin_dirs` entry is checked as a whole tree by the skill preflight (exit 12 `unsafe_plugin_dir`, see Retro launch item 0); the bundled plugin gets no mode check. YAML is loaded with `yaml.safe_load` and a 1 MiB size cap per file.
+`retro run`, `retro resume`, `retro delete`, `retro publish`, `ingest`, `prune`, `rollup` and `cron` refuse with exit 20 `config_unsafe` when the config file, `config.d/`, a drop-in or any directory from the config directory up to `$HOME` is a symlink, not owned by the user (root-owned ancestors above `$HOME` are not checked), or group or other writable; read-only commands and `validate` report it. `retro.permission_profile` is checked by the same rule before a launch (`config_unsafe`). Each `retro.plugin_dirs` entry is checked as a whole tree by the skill preflight (exit 12 `unsafe_plugin_dir`, see Retro launch item 0); the bundled plugin gets no mode check. YAML is loaded with `yaml.safe_load` and a 1 MiB size cap per file.
 
-Loading rules. `--config PATH` names the one file and reads no drop-ins; the file must exist (exit 2 naming `--config`). A missing default file is the defaults. Drop-ins are the files of `config.d/` named `*.yaml` that do not start with a dot, at most 32, in code point order of their names. YAML is read with a safe loader that also refuses anchors and aliases, merge keys, duplicate keys, keys that are not strings, nesting deeper than 32 levels, more than 20,000 nodes, tags that build objects, invalid UTF-8 and a lone surrogate or NUL in a string; a date stays a string and an unquoted `off` or `on` is a YAML boolean, so it is refused (quote it). A symlink or a file that is not a regular file is never read. A file that is only owned by someone else or group or other writable is still read, and the problem is reported or refused as above. For a config outside `$HOME` the directories are checked from the config directory up to the first root-owned one. An empty `SESSION_AUDIT_TIMEOUT` or `SESSION_AUDIT_MODEL` counts as unset; an invalid one is exit 2 naming the variable. A leading `~` in `transcript_roots` and `retro.permission_profile` is the home directory; both must be absolute and hold no `.` or `..` segment (after the `~` is expanded). A number is a plain decimal one: `010`, `0x10`, `0o10`, `0b11`, `1_0` and `1:30` stay strings and fail validation (quote the value you mean). A price is at most 1000000 (USD per million tokens). `retro.model` must not start with a dash. `prices` adds to the bundled table (a model of the same name replaces its entry; `as_of` defaults to the bundled date). `digest.max_bytes` and `digest.session_max_bytes` have no maximum of their own, so the 1 GiB ceiling applies. `schedule.retro.scope.until` must be a shorter time ago than `since`; an error under `schedule.retro.scope` names that key and one under `prices.models` names that key.
+Loading rules. `--config PATH` names the one file and reads no drop-ins; the file must exist (exit 2 naming `--config`). A missing default file is the defaults. Drop-ins are the files of `config.d/` named `*.yaml` that do not start with a dot, at most 32, in code point order of their names. A list that is not a hook list is replaced, not appended: a later file's `harness.records` replaces the earlier list as a whole. YAML is read with a safe loader that also refuses anchors and aliases, merge keys, duplicate keys, keys that are not strings, nesting deeper than 32 levels, more than 20,000 nodes, tags that build objects, invalid UTF-8 and a lone surrogate or NUL in a string; a date stays a string and an unquoted `off` or `on` is a YAML boolean, so it is refused (quote it). A symlink or a file that is not a regular file is never read. A file that is only owned by someone else or group or other writable is still read, and the problem is reported or refused as above. For a config outside `$HOME` the directories are checked from the config directory up to the first root-owned one. An empty `SESSION_AUDIT_TIMEOUT` or `SESSION_AUDIT_MODEL` counts as unset; an invalid one is exit 2 naming the variable. A leading `~` in `transcript_roots` and `retro.permission_profile` is the home directory; both must be absolute and hold no `.` or `..` segment (after the `~` is expanded). A number is a plain decimal one: `010`, `0x10`, `0o10`, `0b11`, `1_0` and `1:30` stay strings and fail validation (quote the value you mean). A price is at most 1000000 (USD per million tokens). `retro.model` must not start with a dash. `prices` adds to the bundled table (a model of the same name replaces its entry; `as_of` defaults to the bundled date). `digest.max_bytes` and `digest.session_max_bytes` have no maximum of their own, so the 1 GiB ceiling applies. `schedule.retro.scope.until` must be a shorter time ago than `since`; an error under `schedule.retro.scope` names that key and one under `prices.models` names that key.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -1854,7 +2531,9 @@ Loading rules. `--config PATH` names the one file and reads no drop-ins; the fil
 | `ingest.fail_threshold` | `3` | Consecutive failed full ingests before `ingest_failing` |
 | `harness.enabled` | `auto` | `auto` (use claude-session when installed), `on` (a missing claude-session makes `ingest` exit 12 `claude_session_missing` and `validate` fail the check), `off` |
 | `harness.claude_session_cmd` | `claude-session` | Binding A command name |
-| `harness.agent_spawn_cmd` | `agent-spawn` | Binding A command name of agent-spawn, used only by `retro run --mode interactive` and by the cleanup of its agents (Interactive retro); an exec-bearing key like `harness.claude_session_cmd` |
+| `harness.agent_spawn_cmd` | `agent-spawn` | Binding A command name of agent-spawn, used only by `retro run --mode interactive` and by the cleanup of its agents (Interactive retro); an exec-bearing key like `harness.claude_session_cmd`; from the 1.x release of Record enrichment also by `ingest` when `harness.records` lists `agent-spawn` |
+| `harness.records` | `[]` | 1.x, Record enrichment: the record sources `ingest` collects, a subset of `agent-spawn` and `review-run`; empty means no record collection; a later drop-in's list replaces the earlier one; a source not listed here is ignored by every output and its rows are deleted by `prune` |
+| `harness.review_run_cmd` | `review-run` | 1.x, Record enrichment: Binding A command name of review-run, used only by `ingest` when `harness.records` lists `review-run` and by `validate --probe`; an exec-bearing key like `harness.claude_session_cmd` |
 | `prices` | bundled, with `as_of` | USD per million tokens per model |
 | `cost.mismatch_margin` | `0.10` | Fraction for the `cost_mismatch` flag |
 | `retention.sessions` | `400d` | Sessions, agents, events, harness runs (also the window of the harness capture) |
@@ -1891,10 +2570,13 @@ Loading rules. `--config PATH` names the one file and reads no drop-ins; the fil
 | `schedule.retro` | absent (off) | Optional weekly retro from cron: `{weekday, hour, scope}` |
 | `hooks` | none | Hook lists (see Hooks) |
 | `me.name` | OS user name, characters outside `[A-Za-z0-9._@/-]` replaced by `_`, every run of dots by one `_`, leading characters that are not a letter or digit dropped, cut to 64 | Actor name; starts with a letter or digit and holds no `..` |
+| `publish.targets` | `{}` (publishing off) | Named publish targets (at most 16), each `{type: command, argv, timeout, env_allowlist, include, max_bytes}` or `{type: file, directory, include, max_bytes}`; shapes, defaults and checks in Retro publish, Targets. An exec-bearing key, like `harness.claude_session_cmd` |
+| `publish.allow_yes` | `false` | When true, `retro publish --yes --expect-payload` may publish without the interactive confirmation; a YAML boolean |
+| `publish.per_day` | `10` | Publications counted per local day over all targets: rows whose send started, plus rows being sent (1 to 1000; see Retro publish, Idempotency) |
 
 Durations accept a positive number of seconds (an integer or a finite decimal) or the guide's grammar `[0-9]{1,9}(\.[0-9]+)?(ms|s|m)?` (no unit means seconds, at most 32 characters, leading zeros allowed, zero in any form is refused, the maximum is compared exactly); only the keys that name days (`retention.*`, `rollup.after`, and `since` and `until` of `schedule.retro.scope`) also accept `d`. There is no `h` unit: write `60m`. Maxima: `retention.*` 3650 d, `rollup.after` 3650 d (minimum 1 d), `retro.timeout` 7200 s, `retro.quiet_after` 604800 s, hook timeout 600 s, `ingest.budget` 3600 s, `ingest.file_budget` 600 s, `rollup.budget` 3600 s. `rollup.enabled` is a YAML boolean (`true` or `false`). Sizes (`digest.*_bytes`) are a whole byte count or a whole number followed by `B`, `KB` or `MB` (1 KB = 1024 bytes); `[1-9][0-9]{0,9}(B|KB|MB)?`, so no fraction, no zero, no leading zero and at most 10 digits. The parser's default ceiling is 1 GiB; a key with its own maximum passes it. `digest.*_chars` accept 20 to 65536 (the text pipeline pre-caps at 65,536), `retro.max_sessions` 1 to 500, `retro.max_attempts` 1 to 20 and `limits.retros_per_day` 1 to 1000.
 
-Shapes the table leaves out: each `hooks` entry is `{cmd, timeout, async}` (`async` only on `post-retro` and `post-attention`); `prices` is `{as_of, models: {<name>: {input, output, cache_read, cache_write, cache_write_1h?}}}` and extends the bundled table; `schedule.retro` is absent (off) or `{weekday, hour, scope}` with `weekday` 0 to 6 (0 Sunday, default 1), `hour` 0 to 23 (default 9) and `scope` keys `labels`, `project`, `since` (required), `until`, `kind` and `outcome`, where `since` and `until` match the `WHEN` duration grammar `<n>(s|m|h|d)` (`cron install` checks it and exits 2 naming `schedule.retro.scope`); `retro.sandbox` is `required`, `preferred` or `off` (claude-session's levels); `retro.setting_sources` items are `user`, `project` or `local`; `retro.plugin_dirs` is at most 8 absolute paths (see its row); `redaction.extra_token_prefixes` are strings of 3 to 64 characters `^[A-Za-z0-9_-]+$`, at most 64. `retro.skill_marker` and `retro.model` have no default (absent); `transcript_roots`, `time_zone`, `prices` and `me.name` have computed defaults, shown commented out in `config.example.yaml`. Invalid config fails fast with a message naming the key and never the value. An unknown key is named by its dotted path when that path is a plain field name (`[a-z_][a-z0-9_.-]{0,63}`), otherwise the error names its parent.
+Shapes the table leaves out: each `hooks` entry is `{cmd, timeout, async}` (`async` only on `post-retro`, `post-attention` and `post-publish`); `prices` is `{as_of, models: {<name>: {input, output, cache_read, cache_write, cache_write_1h?}}}` and extends the bundled table; `schedule.retro` is absent (off) or `{weekday, hour, scope}` with `weekday` 0 to 6 (0 Sunday, default 1), `hour` 0 to 23 (default 9) and `scope` keys `labels`, `project`, `since` (required), `until`, `kind` and `outcome`, where `since` and `until` match the `WHEN` duration grammar `<n>(s|m|h|d)` (`cron install` checks it and exits 2 naming `schedule.retro.scope`); `retro.sandbox` is `required`, `preferred` or `off` (claude-session's levels); `retro.setting_sources` items are `user`, `project` or `local`; `retro.plugin_dirs` is at most 8 absolute paths (see its row); `redaction.extra_token_prefixes` are strings of 3 to 64 characters `^[A-Za-z0-9_-]+$`, at most 64. `retro.skill_marker` and `retro.model` have no default (absent); `transcript_roots`, `time_zone`, `prices` and `me.name` have computed defaults, shown commented out in `config.example.yaml`. Invalid config fails fast with a message naming the key and never the value. An unknown key is named by its dotted path when that path is a plain field name (`[a-z_][a-z0-9_.-]{0,63}`), otherwise the error names its parent.
 
 ## Environment variables
 
@@ -1920,12 +2602,48 @@ Under `~/.local/state/session-audit/` (respecting `XDG_STATE_HOME` when it is an
 - `digests/<retro_id>/`: `digest.md`, `manifest.json` and, from the release that adds `retro resume`, `context.json` (Retro resume, Run files) while within `retention.digests`; written at step 14, removed with a retro that ends `canceled` with no recorded session.
 - `prompts/<retro_id>/` and `outcomes/<retro_id>.json`: deleted at cleanup.
 - `tmp/`: placeholder files of the launch plan check, removed after it.
+- `audit.jsonl` (from the release that adds `retro publish`): append-only, hash-only (`schemas/audit.json`), mode 0600 like every file here, kept forever; `audit.lock` guards appends (see Audit).
 
-There is no `audit.jsonl` (see Deviations).
+A `file` publish target writes its notes outside the state directory, in the directory the user configured (Retro publish, Targets); nothing else is written outside the state directory except a retro's own cleanup of claude-session and Claude Code files.
 
 ## Log
 
 `log.jsonl` records each completed `ingest`, each `retro` state change, each deleted retro, each `prune` and each rollup pass that rolled something with `ts` (millisecond UTC), `actor`, `action`, counts, ids and hashes. `action` is `ingest`, `retro_state`, `retro_delete`, `prune` or `rollup`. A `rollup` entry (written by `rollup` and by an enabled `prune`, after the pass commits; a dry run, an `already_running` run and a pass that rolled nothing write none) has `complete`, `sessions` (rolled), `events` (rolled), `rows` and `vacuumed` (boolean; always false from `prune`). An `ingest` entry has `complete`, `files`, `lines`, `sessions`; a `retro_state` entry has `retro_id`, `state`, `reason`, `key`, `digest_sha256`, `again_of`, `csession_id`, `decision_ids` (the ids hooks returned), `hook_output_ignored`, `findings`, `candidates` and, from the release that adds `retro resume`, `attempt` (the attempt the state belongs to); a `retro_delete` entry has `retro_id` and `key`; a `prune` entry has `tables` and `recovered` (count). There is no `tool`, `version` or `actor_source` field (`schemas/log.json`). It never holds transcript text, model text or a path value from a transcript. Entries older than `retention.log` are removed by `prune`. Appends and the prune rewrite take `log.lock` (an exclusive `flock`, waited for at most 5 s; design guide §4.3 leases cover store objects, a log file lock is a file write lock).
+
+## Audit
+
+From the release that adds `retro publish`, `audit.jsonl` in the state directory records every publication (design guide §6): one `attempted` record before the send (P16, synced with `fsync` before the send starts; when it cannot be written nothing is sent) and one outcome record after it (P18; when it cannot be written the run warns `audit_incomplete` and keeps its exit code). Records are paired by `attempt_id`, the publication id. A row resolved after a crash (Retro publish, Idempotency) always gets an outcome record then, with actor `auto:recover`, also when the row never reached the send: a dead row without `send_started_at` gets a `failed` outcome with reason `runner_lost`, which may have no `attempted` record before it. A consumer pairs records by `attempt_id` and ignores an outcome that has no `attempted` record. `audit.jsonl` and `audit.lock` are opened with `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC` and mode 0600 and checked with `fstat`: a regular file owned by the user with `st_nlink == 1`, else `audit_failed`; the first creation of `audit.jsonl` fsyncs the state directory. Appends take `audit.lock` (an exclusive `flock`, waited for at most 5 s), write one whole line with `ensure_ascii=True` (a missing final newline of the file is written first) and are never rewritten or pruned. Fields (copy):
+
+```text
+v             1
+seq           1 + the seq of the last record, read under the lock from the last 64 KiB of the file; when no valid
+              record is there, the maximum found by a scan of at most 64 MiB, else audit_failed
+ts            millisecond UTC
+attempt_id    the publication id (pb-xxxxxxxx)
+actor         the resolved actor (Global flags); auto:recover for a resolved crash
+actor_source  flag (--actor given), tty (no --actor, stdin a terminal) or default; null in a recovery record
+stdin_tty     boolean; null in a recovery record
+decision_id   list: --decision-id values first, then the ids pre-publish returned (at most 32); [] in a recovery record
+target        {name, type}
+action        retro_publish
+inputs        {retro_id, key, digest_sha256, payload_sha256, payload_bytes, payload_format, include, confirmed,
+               expect_payload (boolean or null), again_of, target_sha256, pipeline (object or null)}
+              a recovery record (Retro publish, Idempotency) carries only what the row stores: expect_payload and
+              pipeline are null
+result        attempted | ok | failed | unknown
+changed       null for attempted and unknown, true for ok, false for failed
+reason        null for attempted and ok, else the publication's reason token (the canceled reason for a canceled row
+              that has an attempted record, and runner_lost for a recovered row that never began its send)
+```
+
+`target_sha256` is the SHA-256 of the canonical JSON (as the payload) of the target's validated config object: for a command `type`, `include`, `max_bytes` in bytes, `timeout` in milliseconds, `env_allowlist`, `argv[0]` and the argument count only (`argv[1:]` is not covered, because it can hold an address); for a file `type`, `include`, `max_bytes` and `directory`. It is evidence of which program or directory was configured, not of its arguments. A record never holds payload text, model text, a path from a transcript, `argv`, the note's path, the command's output, `ref` or a credential. Example of a pair:
+
+```json
+{"v":1,"seq":41,"ts":"2026-11-29T10:01:02.120Z","attempt_id":"pb-m4rq7c2d","actor":"human:me","actor_source":"tty","stdin_tty":true,"decision_id":[],"target":{"name":"team-chat","type":"command"},"action":"retro_publish","inputs":{"retro_id":"ra-k3v7q2xa","key":"9f2c…","digest_sha256":"51ab…","payload_sha256":"c0de…","payload_bytes":2817,"payload_format":1,"include":["summary","findings"],"confirmed":"prompt","expect_payload":false,"again_of":null,"target_sha256":"77e1…","pipeline":{"redacted":0,"mentions":1,"html":0,"images":0,"links":1,"slash_lines":0,"markers":0}},"result":"attempted","changed":null,"reason":null}
+{"v":1,"seq":42,"ts":"2026-11-29T10:01:03.410Z","attempt_id":"pb-m4rq7c2d","actor":"human:me","actor_source":"tty","stdin_tty":true,"decision_id":[],"target":{"name":"team-chat","type":"command"},"action":"retro_publish","inputs":{"…":"the same inputs"},"result":"ok","changed":true,"reason":null}
+```
+
+`audit.jsonl` is evidence against accident and crash, not tamper-evident: a same-user process can truncate or edit it. `schemas/audit.json` is closed for the tool's own tests; a consumer tolerates unknown properties, and fields are added only in a minor release. `log.jsonl` is unchanged by publishing (a publication writes no log entry). There is no `export audit`: `audit.jsonl` is itself the JSON-lines contract (a recorded deviation, see Deviations).
 
 ## Retention
 
@@ -1942,6 +2660,8 @@ when rollup.enabled is true, the rollup pass runs after session retention under 
 ingest skips a file of a pruned session unless its mtime > pruned_at (then it is read from the start as a new session)
 pruned_sessions rows older than 2 x retention.sessions are removed
 harness_runs rows with their own updated_at < now - retention.sessions are removed (not the session age)
+agent_records rows with their own updated_at < now - retention.sessions are removed with their agent_record_runs rows (1.x, Record enrichment)
+review_records rows with coalesce(finished_at, escalated_at, created_at) < now - retention.sessions are removed (1.x, Record enrichment)
 prune retros with created_at < now - retention.retros, only in a final state (with their retro_artifacts and retro_attempts rows and digest)
 retro_sessions rows are removed when cleanup is done, incomplete or skipped AND (no transcript root holds the row's project_dir
     (lexists, checked at prune) OR created_at < now - 400 days) AND (cleanup is not skipped OR no pending retro_agents row has its csession_id)
@@ -1973,9 +2693,11 @@ retro_sessions: project_dir is looked up by name, one path component, below ever
     present); a root that cannot be examined (other than missing) keeps every row younger than 400 days
 log: entries with ts below the cutoff go; a line that is not a dated entry (a torn line) is kept byte for byte
 a files row goes with the session's last event only when no event, rolled-up row, agent or session refers to it
-order of a real run: sessions (ingest lease), the rollup pass when enabled (same lease), harness_runs, retros and digests, retro_starts, retro_resume_starts, retro_sessions, retro_agents, log rewrite, the prune log
+order of a real run: sessions (ingest lease), the rollup pass when enabled (same lease), harness_runs, agent_records and review_records (1.x), retros and digests, retro_starts, retro_resume_starts, retro_sessions, retro_agents, log rewrite, the prune log
     entry, wal_checkpoint(TRUNCATE) (a busy checkpoint is exit 12 retryable; it is also attempted when a step failed)
 ```
+
+From the release that adds `retro publish`, `prune` also removes `retro_publications` rows whose `created_at` is older than 400 days and whose state is not `sending`, except the newest `published` or `unknown` row of every pair whose retro still exists (so `already` and `previous_unknown` keep working; one transaction, after the `retro_agents` rule), counted as `tables.retro_publications` (a reader treats a missing key as 0); `retro delete` and the retention of retros never remove them, and `audit.jsonl` is never pruned. A dead `sending` row is not touched by `prune`: the next `retro publish` of its pair resolves it, and `validate` warns `publish_unknown`.
 
 It reports counts per table. It never touches Claude Code's transcripts, which belong to Claude Code, except a retro's own project directories, through cleanup. `retro delete` removes one retro and its files at once. Expired digests are also deleted by every `retro run` housekeeping step.
 
@@ -2021,6 +2743,7 @@ uninstall --dry-run: block lists the lines that would be removed
 - Labels are unauthenticated hints: a label scope is not a confidentiality boundary.
 - A retro session is tainted by design (third-party-reading); the tool never resumes it. `retro resume` continues the retro, not the session: it starts a fresh session over the stored digest after the earlier one is forgotten (see Retro resume, Safety of a resume).
 - An interactive retro keeps every confinement of a headless one (the same kind, flags, tools, profile, sandbox and plan check); the human at the window adds trusted input and is expected to add no permission: the session runs in `dontAsk`, so nothing outside the profile can be approved from the window (see Interactive retro, Safety model); that the window offers no way to widen the session (`/permissions`, `/sandbox`, `/add-dir`, `/mcp`, `/plugin`, `/resume`, `!` bash mode, permission-mode cycling) is expected and is verified live before `MIN_AS` is set.
+- `retro publish` (1.x, #42) is the only path by which retro text is sent to another program or file: only the stored, validated, redacted artifact of a `done` retro, re-redacted, neutralized, sanitized and fenced, only to a configured target, only after a human confirmed the exact bytes (or, with `publish.allow_yes`, a hash bound to an earlier preview), with an `audit.jsonl` record before and after the send (see Retro publish). Publishing is off until `publish.targets` is set.
 
 ## Platform notes
 
@@ -2028,6 +2751,7 @@ Linux and WSL (Ubuntu) are tested. macOS is expected to work: the roots, `flock`
 
 ## Residual risks
 
+- Record enrichment (1.x, opt-in): a same-user process that controls the program named by `harness.agent_spawn_cmd` or `harness.review_run_cmd`, or that can write agent-spawn's or review-run's state, chooses the records the tool stores, within their grammars and caps, and so what `show` prints and how `usage --by review_repo|review_state` groups sessions; a forged agent record whose run names a victim session's Claude Code session id joins that session, and a forged agent record or review row that claims a victim's `csession_id` joins the victim's session only through the harness snapshot's own `csession_id` (never through the matched agent's), and loses to a candidate of stronger evidence (`both`) by the ranking, with `conflict` set on a tie. Every instant is bounded to one day ahead, the stored rows to 100,000 per table and the `show` retries by a failure cache, so a forged feed cannot pin or flood the collection; it can only delay older entries by adding more than 500 new always-failing ids a run newer than the cursor and older than real agents, which needs write access to agent-spawn's own state and is a documented residual risk (stored rows are never wrong, only late). Records never reach the digest, the retro key or any decision, so they cannot change a retro or its confinement; they are hints of the same standing as harness labels, and `via` shows which recorded id produced each match.
 - Redaction is best effort; a secret in a shape the patterns do not know can reach the digest. The sandbox (no network, no write beyond the artifact) limits what a leaked value can do inside the session. claude-session's artifact check catches only literal values of its own `claude_auth_env` and `secret_env` (8 characters or more); session-audit redacts the artifact text again before storing, which is still best effort.
 - Findings are model opinions about untrusted text. Evidence references prove only that the cited item exists in the digest, not that the finding is right. Runs of the same digest vary. Identity echoes, the marker and evidence references are integrity checks against mistakes; an injected session can satisfy all of them.
 - Claude Code's own bundled skills remain loadable through `Skill` (claude-session: `Skill(...)` rules do not restrict skills); `--tools Read Write Bash Skill` removes the tools a skill would need to act, and the live test lists the offered tools and skills of a retro session.
@@ -2067,10 +2791,10 @@ Linux and WSL (Ubuntu) are tested. macOS is expected to work: the roots, `flock`
 - The built-in `audit` kind row (trusted, sandbox off, environment inherited, implicit done) is not used by this tool: the retro launch passes stricter per-call settings (design guide §11). The row remains the fallback for a direct `claude-session exec --kind audit` by hand. The tool's guarantee holds for any claude-session config: a config that changes a safety setting of the `audit` kind is refused, not used.
 - `--skill` accepts plugin skills only (`plugin:skill`); bare user or project skill names cannot load in a session with no setting sources (design guide §11).
 - `cron install --ingest-every` is an interval flag with minute and hour units, not a duration key (design guide §5).
-- No `audit.jsonl`: the tool takes no external action (as memoctl and ticket-queue). A hash-only `log.jsonl` records completed changes.
+- `audit.jsonl` is written only for `retro publish`, the one external action (from the release that adds it; before that the tool kept none). A hash-only `log.jsonl` records the other completed changes. There is no `export audit` subcommand (design guide §6 "should"): `audit.jsonl` is already JSON lines with a schema.
 - No `repos:` layer and no environment layer except two scalar keys.
 - Hook delivery is best effort and at most once, with no outbox.
 
 ## Upgrades
 
-The store is versioned and migrations are additive only; applied migrations are recorded in a ledger table, and a store is newer when the ledger holds a number this version does not know. A newer `state.db` makes every command that opens the store exit 20 (`store_newer`); `validate` reports it instead, and commands that never open the store (`--version`, usage errors) are unaffected. The store records `meta.rules_version` and `files.rules_version`. After an upgrade that bumps it, every `ingest` first rereads files whose `rules_version` is lower (within its budget) before new bytes; `ingest --rebuild` sets every on-disk file to reread. A session whose files are all gone and whose rows came from a lower version carries `old_rules`. The release that adds `rollup` adds migration 4500 (the `rollups` table, the partial index `events_ref`, `files.gone_seq` and `sessions.rolled_at`; the index is built from the existing events when the first writer opens the store); a read-only command of that release reads a store the migration has not reached yet as one with no rolled-up rows. Nothing is rolled up by an upgrade: it happens only through `rollup` or an enabled `prune`. The release that adds `retro resume` adds migration 4400 (`retros.attempt` with default 1, `retros.context_sha256`, the `retro_attempts` and `retro_resume_starts` tables); retros stored before it have no `context.json` and are not resumable (`digest_missing`), and their objects print `attempt: 1` and `attempts: []`. Any release that bumps `DIGEST_FORMAT` (#47: 3 to 4) makes every retro stored under the older format `format_changed`, so none of them resumes across it. A consumer of `post-retro` and `post-attention` events dedupes on `(retro_id, attempt)`: `failed` and `escalated` are no longer terminal, a retro id can return to `digesting` (its `finished_at` resets to null) and gets more than one event. The config schema may add keys in a minor release; a removed key is a breaking change named in its release title.
+The store is versioned and migrations are additive only; applied migrations are recorded in a ledger table, and a store is newer when the ledger holds a number this version does not know. A newer `state.db` makes every command that opens the store exit 20 (`store_newer`); `validate` reports it instead, and commands that never open the store (`--version`, usage errors) are unaffected. The store records `meta.rules_version` and `files.rules_version`. After an upgrade that bumps it, every `ingest` first rereads files whose `rules_version` is lower (within its budget) before new bytes; `ingest --rebuild` sets every on-disk file to reread. A session whose files are all gone and whose rows came from a lower version carries `old_rules`. The release that adds `rollup` adds migration 4500 (the `rollups` table, the partial index `events_ref`, `files.gone_seq` and `sessions.rolled_at`; the index is built from the existing events when the first writer opens the store); a read-only command of that release reads a store the migration has not reached yet as one with no rolled-up rows. Nothing is rolled up by an upgrade: it happens only through `rollup` or an enabled `prune`. The release that adds `retro resume` adds migration 4400 (`retros.attempt` with default 1, `retros.context_sha256`, the `retro_attempts` and `retro_resume_starts` tables); retros stored before it have no `context.json` and are not resumable (`digest_missing`), and their objects print `attempt: 1` and `attempts: []`. The release that adds `retro publish` adds migration 4200 (the `retro_publications` table and its three indexes; additive); a read-only command of that release reads a store the migration has not reached yet as one with no publications, and the first writer applies it. A release that bumps `DIGEST_FORMAT` (4 since #47) makes every retro stored under the older format `format_changed`, so none of them resumes across it. A consumer of `post-retro` and `post-attention` events dedupes on `(retro_id, attempt)`: `failed` and `escalated` are no longer terminal, a retro id can return to `digesting` (its `finished_at` resets to null) and gets more than one event. The config schema may add keys in a minor release; a removed key is a breaking change named in its release title.

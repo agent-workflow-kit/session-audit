@@ -89,15 +89,17 @@ def test_the_layout_of_one_session_is_exact(
         " active_seconds=2.5 input_tokens=8 output_tokens=16 cache_read_tokens=0"
         " cache_write_tokens=0 estimated_usd=0.0000\n"
         "s1.i001 2021-05-06T07:00:01Z prompt hello\n"
-        "s1.i002 2021-05-06T07:00:02Z assistant hi there\n"
-        "s1.i003 2021-05-06T07:00:03Z tool_call Bash ls -l\n"
-        "s1.i004 2021-05-06T07:00:05Z tool_error boom\n"
+        "s1.i002 2021-05-06T07:00:01Z turn tokens=24 agent_tokens=0 agents=0 tool_calls=1"
+        " tool_errors=1 active_seconds=2.5\n"
+        "s1.i003 2021-05-06T07:00:02Z assistant hi there\n"
+        "s1.i004 2021-05-06T07:00:03Z tool_call Bash ls -l\n"
+        "s1.i005 2021-05-06T07:00:05Z tool_error boom\n"
         "dropped: session_cap=0 total_cap=0\n"
         f"{FENCE_CLOSE}\n"
     )
     assert "NEVER-INCLUDED" not in render(out)
     assert out.skipped == () and out.over_cap == 0 and out.matched_total == 1
-    assert (out.unicode_version, out.digest_format) == (digest.redact.UNICODE_VERSION, 3)
+    assert (out.unicode_version, out.digest_format) == (digest.redact.UNICODE_VERSION, 4)
 
 
 def test_the_rendered_size_equals_the_counted_parts_and_is_utf8(
@@ -141,18 +143,29 @@ def test_every_item_kind_in_time_order_and_numbered_before_any_drop(
     kinds = [(i.ref, i.kind, i.text) for i in section.items]
     assert kinds == [
         ("s1.i001", "prompt", "p one"),
-        ("s1.i002", "assistant", "a1"),
-        ("s1.i003", "tool_call", "Read /etc/hosts"),
-        ("s1.i004", "tool_error", "denied by rule"),
-        ("s1.i005", "denial", "denied by rule"),
-        ("s1.i006", "interruption", "[Request interrupted by user]"),
-        ("s1.i007", "compaction", ""),
-        ("s1.i008", "prompt", "p two"),
-        ("s1.i009", "tool_error", "bad"),
-        ("s1.i010", "rejection", "bad"),
+        (
+            "s1.i002",
+            "turn",
+            "tokens=22 agent_tokens=0 agents=0 tool_calls=1 tool_errors=1 active_seconds=null",
+        ),
+        ("s1.i003", "assistant", "a1"),
+        ("s1.i004", "tool_call", "Read /etc/hosts"),
+        ("s1.i005", "tool_error", "denied by rule"),
+        ("s1.i006", "denial", "denied by rule"),
+        ("s1.i007", "interruption", "[Request interrupted by user]"),
+        ("s1.i008", "compaction", ""),
+        ("s1.i009", "prompt", "p two"),
+        (
+            "s1.i010",
+            "turn",
+            "tokens=0 agent_tokens=0 agents=0 tool_calls=0 tool_errors=1 active_seconds=null",
+        ),
+        ("s1.i011", "tool_error", "bad"),
+        ("s1.i012", "rejection", "bad"),
     ]
-    assert section.items[6].line == "s1.i007 2021-05-06T07:00:06Z compaction"
+    assert section.items[7].line == "s1.i008 2021-05-06T07:00:06Z compaction"
     assert out.items_by_kind["compaction"] == 1 and out.items_by_kind["subagent"] == 0
+    assert out.items_by_kind["turn"] == 2 and out.items_by_kind["outcome"] == 0
 
 
 @pytest.mark.parametrize(
@@ -257,7 +270,7 @@ def test_assistant_prompt_and_error_texts_use_their_caps(
     out = build(
         capsys, gw, corpus, prompt_chars=30, assistant_chars=40, error_chars=50, arg_chars=20
     )
-    got = {i.kind: len(i.text) for i in out.sections[0].items}
+    got = {i.kind: len(i.text) for i in out.sections[0].items if i.kind != "turn"}
     assert got == {
         "prompt": 30,
         "assistant": 40,
@@ -368,15 +381,22 @@ def test_one_subagent_item_per_agent_at_its_parent_calls_time(
     )
     (section,) = build(capsys, gw, corpus).sections
     texts = [(i.ref, i.kind, i.time[-9:], i.text) for i in section.items]
-    assert texts[:3] == [
+    assert texts[:5] == [
         ("s1.i001", "prompt", "07:00:01Z", "go"),
-        ("s1.i002", "tool_call", "07:00:05Z", "Task Explore"),
-        ("s1.i003", "subagent", "07:00:05Z", "Explore tool_calls=1 tool_errors=1 tokens=21"),
+        (
+            "s1.i002",
+            "turn",
+            "07:00:01Z",
+            "tokens=22 agent_tokens=21 agents=1 tool_calls=1 tool_errors=0 active_seconds=null",
+        ),
+        ("s1.i003", "tool_call", "07:00:05Z", "Task Explore"),
+        ("s1.i004", "subagent", "07:00:05Z", "Explore tool_calls=1 tool_errors=1 tokens=21"),
+        ("s1.i005", "agent_error", "07:00:07Z", "Explore tool_error oops"),
     ]
-    assert texts[3] == ("s1.i004", "assistant", "07:00:09Z", "after")
+    assert texts[5] == ("s1.i006", "assistant", "07:00:09Z", "after")
     # an agent whose parent call is not in the main file, or has none, comes last with no time
-    tail = sorted(t[3] for t in texts[4:])
-    assert [t[2] for t in texts[4:]] == ["-", "-"]
+    tail = sorted(t[3] for t in texts[6:])
+    assert [t[2] for t in texts[6:]] == ["-", "-"]
     assert tail == [
         "Plan tool_calls=0 tool_errors=0 tokens=2",
         "unknown tool_calls=0 tool_errors=0 tokens=2",
@@ -466,21 +486,22 @@ FENCE = lambda s: (FENCE_OPEN, FENCE_CLOSE)  # noqa: E731
 
 
 def corpus_with_all_priorities(corpus: Corpus) -> None:
-    """Six turns of different cost (the three most expensive are 2, 4 and 5) and one error."""
+    """Six turns of different cost (the three most expensive are 2, 4 and 5) and one error. Each
+    prompt is followed by its turn item (i002, i005, ...)."""
     lines = [
         prompt("turn one", 1),  # i001
-        say("a1", "one", 2, out=1),  # i002
-        prompt("turn two", 10),  # i003, expensive
-        call("a2", "t2", "Bash", {"command": "big"}, 11, out=5000),  # i004
-        prompt("turn three", 20),  # i005
-        say("a3", "three", 21, out=2),  # i006
-        prompt("turn four", 30),  # i007, expensive
-        say("a4", "four", 31, out=4000),  # i008
-        prompt("turn five", 40),  # i009, expensive
-        say("a5", "five", 41, out=3000),  # i010
-        prompt("turn six", 50),  # i011, the 4th most expensive: priority 2
-        say("a6", "six", 51, out=100),  # i012
-        result("t2", "the error", 52, error=True),  # i013, priority 0
+        say("a1", "one", 2, out=1),  # i003
+        prompt("turn two", 10),  # i004, expensive
+        call("a2", "t2", "Bash", {"command": "big"}, 11, out=5000),  # i006
+        prompt("turn three", 20),  # i007
+        say("a3", "three", 21, out=2),  # i009
+        prompt("turn four", 30),  # i010, expensive
+        say("a4", "four", 31, out=4000),  # i012
+        prompt("turn five", 40),  # i013, expensive
+        say("a5", "five", 41, out=3000),  # i015
+        prompt("turn six", 50),  # i016, the 4th most expensive: priority 2
+        say("a6", "six", 51, out=100),  # i018
+        result("t2", "the error", 52, error=True),  # i019, priority 0
     ]
     write(corpus, S1, lines)
 
@@ -500,11 +521,13 @@ def test_priority_errors_then_three_most_expensive_turns_then_the_rest_newest_fi
     corpus_with_all_priorities(corpus)
     full = build(capsys, gw, corpus)
     (everything,) = full.sections
-    assert everything.items_total == len(everything.items) == 13
+    assert everything.items_total == len(everything.items) == 19
     order = [
-        "s1.i013",  # priority 0
-        "s1.i010", "s1.i009", "s1.i008", "s1.i007", "s1.i004", "s1.i003",  # priority 1
-        "s1.i012", "s1.i011", "s1.i006", "s1.i005", "s1.i002", "s1.i001",  # priority 2
+        "s1.i019",  # priority 0
+        "s1.i015", "s1.i014", "s1.i013", "s1.i012", "s1.i011", "s1.i010",  # priority 1: hot turns
+        "s1.i006", "s1.i005", "s1.i004",
+        "s1.i018", "s1.i016", "s1.i009", "s1.i007", "s1.i003", "s1.i001",  # priority 2
+        "s1.i017", "s1.i008", "s1.i002",  # priority 3: the turn items of the other turns
     ]  # fmt: skip
 
     def kept(count: int, slack: int = 0) -> list[str]:
@@ -526,11 +549,11 @@ def test_a_cap_one_byte_short_of_an_item_drops_it_and_everything_of_lower_priori
 ) -> None:
     corpus_with_all_priorities(corpus)
     (everything,) = build(capsys, gw, corpus).sections
-    exact = section_bytes(everything, ["s1.i013", "s1.i010"])
+    exact = section_bytes(everything, ["s1.i019", "s1.i015"])
     out = build(capsys, gw, corpus, ingest_first=False, session_max_bytes=exact - 1)
-    assert [i.ref for i in out.sections[0].items] == ["s1.i013"]
+    assert [i.ref for i in out.sections[0].items] == ["s1.i019"]
     out = build(capsys, gw, corpus, ingest_first=False, session_max_bytes=exact)
-    assert [i.ref for i in out.sections[0].items] == ["s1.i010", "s1.i013"]
+    assert [i.ref for i in out.sections[0].items] == ["s1.i015", "s1.i019"]
 
 
 def test_coverage_counts_equal_the_drops_exactly(
@@ -551,7 +574,7 @@ def test_coverage_counts_equal_the_drops_exactly(
         for s in out.sections:
             assert s.items_total == len(s.items) + s.dropped_session_cap + s.dropped_total_cap
         cov = out.coverage(len(out.render(RETRO_ID, FENCE)))
-        assert cov["items_total"] == 13 + 30
+        assert cov["items_total"] == 19 + 30
         assert cov["items_kept"] == sum(len(s.items) for s in out.sections)
         for row, s in zip(cov["sessions"], out.sections, strict=True):  # type: ignore[arg-type]
             assert row == {
@@ -594,8 +617,8 @@ def test_a_header_larger_than_the_session_cap_keeps_only_its_header(
     corpus_with_all_priorities(corpus)
     out = build(capsys, gw, corpus, session_max_bytes=100)
     (section,) = out.sections
-    assert section.items == () and section.dropped_session_cap == section.items_total == 13
-    assert section.lines[0] == "## s1" and section.lines[-1].startswith("dropped: session_cap=13")
+    assert section.items == () and section.dropped_session_cap == section.items_total == 19
+    assert section.lines[0] == "## s1" and section.lines[-1].startswith("dropped: session_cap=19")
 
 
 def test_a_total_cap_walks_every_session_by_priority_newest_first_then_ref(
@@ -761,7 +784,8 @@ def test_a_zero_cost_turn_is_never_one_of_the_top_three(
 ) -> None:
     # turn 2 has cost 0 and there are only two positive turns: it is priority 2, not hot
     three_turns(corpus, [{"inp": 0, "out": 5}, {"inp": 0, "out": 0}, {"inp": 0, "out": 7}])
-    order = ["s1.i006", "s1.i005", "s1.i002", "s1.i001"]  # turns 1 and 3, newest first
+    # turns 1 and 3 with their turn items (a hot turn's turn item is priority 1), newest first
+    order = ["s1.i008", "s1.i007", "s1.i006", "s1.i003", "s1.i002", "s1.i001"]
     assert kept_by_cap(corpus, gw, capsys, order) == sorted(order)
 
 
@@ -777,7 +801,7 @@ def test_cache_tokens_decide_the_three_most_expensive_turns(
             {"inp": 0, "out": 10},
         ],
     )
-    order = [f"s1.i{n:03d}" for n in (6, 5, 4, 3, 2, 1)]  # turns 1 to 3; turn 4 is not hot
+    order = [f"s1.i{n:03d}" for n in range(9, 0, -1)]  # turns 1 to 3; turn 4 is not hot
     assert kept_by_cap(corpus, gw, capsys, order) == sorted(order)
 
 
@@ -786,8 +810,9 @@ def test_items_before_the_first_prompt_form_a_turn_that_can_be_expensive(
 ) -> None:
     costs = [{"inp": 0, "out": n} for n in (9000, 1, 2, 3, 4)]
     three_turns(corpus, costs, first_prompt=False)
-    # i001 is turn 0 (hot); then prompt and say of turns 1..4: i002..i009; hot turns are 0, 3 and 4
-    order = ["s1.i009", "s1.i008", "s1.i007", "s1.i006", "s1.i001"]
+    # i001 is turn 0 (hot); then prompt, turn item and say of turns 1..4: i002..i013; hot turns
+    # are 0, 3 and 4
+    order = [f"s1.i{n:03d}" for n in (13, 12, 11, 10, 9, 8, 1)]
     assert kept_by_cap(corpus, gw, capsys, order) == sorted(order)
 
 

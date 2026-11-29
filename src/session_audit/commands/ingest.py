@@ -19,7 +19,10 @@ no log line, no ``meta`` change, no store when there is none yet.
 4. Unless ``--dry-run``, ``--no-harness`` or ``harness.enabled: off``, the claude-session version
    is checked before anything is read (``harness.enabled: on`` and no usable claude-session is exit
    12) and, after the file reads of the same run and still under the lease, ``harness.capture``
-   writes the snapshots (short transactions that never need the lease). ``--session CSESSION_ID``
+   writes the snapshots (short transactions that never need the lease). The opt-in record
+   collection (``records.collect``, sources in ``harness.records``) follows in the same step,
+   whether or not claude-session is usable, and never changes the exit code or ``complete``.
+   ``--session CSESSION_ID``
    writes one snapshot first, without the lease, then reads that snapshot's transcripts when the
    lease is free (``files_deferred`` otherwise).
 
@@ -41,7 +44,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .. import args as a
-from .. import errors, harness, hooks
+from .. import errors, harness, hooks, records
 from ..command import Command, Context
 from ..csversion import Presence, check_version
 from ..eventstore import FileResult, WriteGuard, read_file
@@ -203,10 +206,16 @@ def build_report(
     already_running: bool = False,
     harness_counts: harness.Counts | None = None,
     files_deferred: bool = False,
+    record_counts: records.RecordCounts,
 ) -> dict[str, Any]:
     """The ``--json`` document (``schemas/cli/ingest.json``). Warnings are sanitized and bounded
-    here, whatever put them in. ``harness_counts`` is None when claude-session was not used."""
-    extra = harness_counts.warnings if harness_counts is not None else []
+    here, whatever put them in. ``harness_counts`` is None when claude-session was not used;
+    ``record_counts`` is what the record collection reported (``RecordCounts.not_run`` when there
+    was no harness step)."""
+    extra = [
+        *(harness_counts.warnings if harness_counts is not None else []),
+        *record_counts.warnings,
+    ]
     warnings = [sanitize(w, WARNING_CAP) for w in [*tally.warnings, *extra] if w][:WARNINGS_MAX]
     return {
         "complete": tally.complete and not already_running and not files_deferred,
@@ -221,6 +230,7 @@ def build_report(
             if harness_counts is not None
             else {"enabled": False, "matched": 0, "captured": 0, "errors": 0}
         ),
+        "records": record_counts.to_json(),
         "warnings": warnings,
     }
 
@@ -628,6 +638,11 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def _not_run(ctx: Context) -> records.RecordCounts:
+    """The record states of a run with no harness step."""
+    return records.RecordCounts.not_run(ctx.settings.harness.records)
+
+
 def _budget(ctx: Context, args: argparse.Namespace) -> timedelta:
     return args.budget if args.budget is not None else ctx.settings.ingest.budget
 
@@ -668,7 +683,7 @@ def run_dry(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     finally:
         if conn is not None:
             conn.close()
-    return build_report(tally, dry_run=True)
+    return build_report(tally, dry_run=True, record_counts=_not_run(ctx))
 
 
 @dataclass
@@ -730,6 +745,9 @@ class HarnessUse:
 
     command: str | None = None
     warnings: list[str] = field(default_factory=list)
+    # The run has a harness step (not ``--no-harness``, not ``harness.enabled: off``): the record
+    # collection runs in it whether or not claude-session is usable.
+    records: bool = False
 
 
 def decide_harness(ctx: Context, args: argparse.Namespace) -> HarnessUse:
@@ -743,12 +761,12 @@ def decide_harness(ctx: Context, args: argparse.Namespace) -> HarnessUse:
     command = ctx.settings.harness.claude_session_cmd
     check = check_version(ctx.gateway, command)
     if check.ok:
-        return HarnessUse(command)
+        return HarnessUse(command, records=True)
     if mode == "on":
         raise harness.unavailable(check)
     if check.presence is Presence.MISSING:
-        return HarnessUse()
-    return HarnessUse(warnings=[f"claude_session_unusable: {check.presence.value}"])
+        return HarnessUse(records=True)
+    return HarnessUse(warnings=[f"claude_session_unusable: {check.presence.value}"], records=True)
 
 
 def run_session(ctx: Context, args: argparse.Namespace, store: Store) -> dict[str, Any]:
@@ -790,10 +808,18 @@ def run_session(ctx: Context, args: argparse.Namespace, store: Store) -> dict[st
     counts = harness.Counts(matched=1, captured=1 if written else 0)
     ids = frozenset(fetched.row.claude_session_ids)
     if not ids:
-        return build_report(Tally(), dry_run=False, harness_counts=counts)
+        return build_report(
+            Tally(), dry_run=False, harness_counts=counts, record_counts=_not_run(ctx)
+        )
     lease = acquire(store, IngestTarget())
     if lease is None:
-        return build_report(Tally(), dry_run=False, harness_counts=counts, files_deferred=True)
+        return build_report(
+            Tally(),
+            dry_run=False,
+            harness_counts=counts,
+            files_deferred=True,
+            record_counts=_not_run(ctx),
+        )
     try:
         with discover(ctx, args.path or ()) as discovery, lease:
             return _locked(
@@ -824,7 +850,9 @@ def run_live(ctx: Context, args: argparse.Namespace, store: Store) -> dict[str, 
                 tally.warnings.append(
                     "--rebuild did not run: another ingest holds the lease; run it again later"
                 )
-            return build_report(tally, dry_run=False, already_running=True)
+            return build_report(
+                tally, dry_run=False, already_running=True, record_counts=_not_run(ctx)
+            )
         try:
             with lease:
                 return _locked(ctx, args, store, lease, discovery, deadline, since, use=use)
@@ -878,7 +906,13 @@ def _locked(
                 days=harness.window_days(ctx.settings.retention.sessions),
                 deadline=deadline,
             )
-    report = build_report(tally, dry_run=False, harness_counts=harness_counts)
+    record_counts = records.RecordCounts.not_run(ctx.settings.harness.records)
+    if use is not None and use.records:
+        lease.raise_if_lost()
+        record_counts = records.collect(ctx.gateway, store, ctx.settings, deadline)
+    report = build_report(
+        tally, dry_run=False, harness_counts=harness_counts, record_counts=record_counts
+    )
     assert ctx.actor is not None
     now = _now_ms(ctx)
     with store.transaction() as tx:
