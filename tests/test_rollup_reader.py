@@ -617,7 +617,8 @@ def test_a_crash_at_every_transaction_of_a_rolled_reread_resumes_to_the_same_res
             e.store.transaction = real_tx  # type: ignore[method-assign]
             # every key is still counted exactly once, as events or inside a bucket
             assert e.conn.execute(
-                "SELECT COUNT(*) FROM (SELECT key FROM events GROUP BY key HAVING SUM(counted) <> 1)"
+                "SELECT COUNT(*) FROM "
+                "(SELECT key FROM events GROUP BY key HAVING SUM(counted) <> 1)"
             ).fetchone() == (0,)
             assert e.ingest("a", session=SESSION_A, delete_batch_size=2).complete
             assert (_rows(e), e.counted()) == want, crash_at
