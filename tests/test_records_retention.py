@@ -440,6 +440,69 @@ def test_a_key_that_is_not_utf8_is_pruned_like_any_other(
     assert state(conn, "SELECT CAST(run_id AS BLOB) FROM review_records").count(BAD_KEY) == 0
 
 
+BLOB_KEY = b"abcdefghijk"  # 11 bytes, stored as a BLOB (TEXT affinity keeps it one)
+
+
+@pytest.fixture
+def bounded() -> Iterator[None]:
+    """A loop that does not terminate fails the test instead of hanging the suite."""
+    import signal
+
+    def expired(signum: int, frame: object) -> None:
+        raise TimeoutError("prune did not terminate")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(60)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.usefixtures("bounded")
+@pytest.mark.parametrize("listed", ["[agent-spawn, review-run]", "[]"])
+def test_a_blob_typed_key_ends_the_run_and_is_pruned(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path, listed: str
+) -> None:
+    configure(home, listed)
+    conn = db(home)
+    old = CUTOFF_MS - 1
+    conn.execute(
+        "INSERT INTO agent_records (agent_id, csession_id, status, mode, ephemeral, created_at, "
+        "updated_at) VALUES (?, ?, 'torn_down', 'headless', 0, ?, ?)",
+        (BLOB_KEY, CS, old - 1000, old),
+    )
+    for run in (1, 2):
+        conn.execute(
+            "INSERT INTO agent_record_runs (agent_id, run, csession_id, mode, promoted, "
+            "auto_resumed) VALUES (?, ?, ?, 'headless', 0, 0)",
+            (BLOB_KEY, run, CS),
+        )
+    conn.execute(
+        "INSERT INTO review_records (run_id, state, mode, skill, repo, pr, created_at, "
+        "finished_at) VALUES (?, 'done', 'headless', 'review-pr', "
+        "'git.example.com/team/app', 'git.example.com/team/app#1', ?, ?)",
+        (BLOB_KEY, old, old),
+    )
+    add_agent(conn, A[0], NOW_MS)
+    add_review(conn, R[0], NOW_MS, finished=NOW_MS)
+    unlisted = listed == "[]"
+    dry = prune(capsys, gw, "--dry-run")
+    assert dry.code == 0, dry.err
+    real = prune(capsys, gw)
+    assert real.code == 0, real.err
+    assert real.doc["tables"] == dry.doc["tables"]
+    gone = 2 if unlisted else 1
+    assert real.doc["tables"]["agent_records"] == gone
+    assert real.doc["tables"]["review_records"] == gone
+    left = state(conn, "SELECT CAST(agent_id AS BLOB) FROM agent_records")
+    assert BLOB_KEY not in left and (left == [] if unlisted else left == [A[0].encode()])
+    assert state(conn, "SELECT COUNT(*) FROM agent_record_runs") == ([0] if unlisted else [2])
+    left = state(conn, "SELECT CAST(run_id AS BLOB) FROM review_records")
+    assert BLOB_KEY not in left and (left == [] if unlisted else left == [R[0].encode()])
+
+
 def test_a_non_integer_age_never_survives_and_is_counted_in_the_dry_run(
     gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
 ) -> None:

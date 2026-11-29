@@ -498,36 +498,40 @@ def _record_table(
     cutoff: int,
     listed: bool,
 ) -> None:
-    # Keys travel as bytes (``CAST(key AS BLOB)`` out, ``CAST(? AS TEXT)`` back in): a key that
-    # is not valid UTF-8 is read and deleted like any other. A listed source's rows go when
-    # their age is before the cutoff or is not an integer (a TEXT age would sort above any number
-    # and never expire).
+    # Rows are paged by rowid (both tables are rowid tables), so the loop advances whatever a key
+    # holds: a key may be a BLOB or not valid UTF-8 (both pass the length CHECK), and a key
+    # cursor would stall on one. A key travels as bytes (``CAST(key AS BLOB)`` out) and its run
+    # rows are matched as text or as bytes. A listed source's rows go when their age is before
+    # the cutoff or is not an integer (a TEXT age would sort above any number and never expire).
     condition = f"({age} < ? OR typeof({age}) <> 'integer')" if listed else "1"
     params: tuple[int, ...] = (cutoff,) if listed else ()
-    after = b""
+    after = 0
     while True:
         rows = conn.execute(
-            f"SELECT CAST({key} AS BLOB), {age} FROM {table} "
-            f"WHERE {key} > CAST(? AS TEXT) AND {condition} ORDER BY {key} LIMIT ?",
+            f"SELECT rowid, CAST({key} AS BLOB), {age} FROM {table} "
+            f"WHERE rowid > ? AND {condition} ORDER BY rowid LIMIT ?",
             (after, *params, _PAGE),
         ).fetchall()
         if not rows:
             return
-        after = rows[-1][0]
+        after = rows[-1][0]  # strictly increasing: the loop ends
         if transaction is None:
             report.tables[table] += len(rows)
             continue
         with transaction() as tx:
-            for row_key, stamp in rows:
+            for rowid, row_key, stamp in rows:
                 # A row the collection changed since the read (its age moved) stays.
                 gone = tx.execute(
-                    f"DELETE FROM {table} WHERE {key} = CAST(? AS TEXT) AND {age} IS ? "
-                    f"AND ({condition})",
-                    (row_key, stamp, *params),
+                    f"DELETE FROM {table} WHERE rowid = ? AND {age} IS ? AND ({condition})",
+                    (rowid, stamp, *params),
                 ).rowcount
                 report.tables[table] += gone
                 if gone and child is not None:
-                    tx.execute(f"DELETE FROM {child} WHERE {key} = CAST(? AS TEXT)", (row_key,))
+                    tx.execute(
+                        f"DELETE FROM {child} WHERE {key} = CAST(? AS TEXT) "
+                        f"OR CAST({key} AS BLOB) = ?",
+                        (row_key, row_key),
+                    )
 
 
 # --- retros and digests -----------------------------------------------------------------------
