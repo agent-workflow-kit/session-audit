@@ -575,6 +575,13 @@ def test_a_valid_value_at_each_documented_boundary_is_accepted() -> None:
     assert s.retention.sessions == timedelta(days=3650)
 
 
+def test_retro_max_attempts_accepts_its_bounds() -> None:
+    for value in (1, 20):
+        gw = tree()
+        write(gw, f"retro: {{max_attempts: {value}}}\n")
+        assert ok(gw).retro.max_attempts == value
+
+
 def test_a_scope_with_no_until_and_a_since_in_every_unit() -> None:
     for since in ("90s", "30m", "12h", "7d"):
         gw = tree()

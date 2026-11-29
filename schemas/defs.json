@@ -2687,6 +2687,14 @@
                 "payload_changed",
                 "previous_unknown",
                 "publish_limit",
+                "not_resumable",
+                "resume_limit",
+                "cleanup_pending",
+                "key_answered",
+                "digest_missing",
+                "digest_mismatch",
+                "format_changed",
+                "skill_changed",
                 "claude_session_missing",
                 "claude_session_too_old",
                 "agent_spawn_missing",
@@ -2833,7 +2841,15 @@
                       "payload_too_large",
                       "payload_changed",
                       "previous_unknown",
-                      "publish_limit"
+                      "publish_limit",
+                      "not_resumable",
+                      "resume_limit",
+                      "cleanup_pending",
+                      "key_answered",
+                      "digest_missing",
+                      "digest_mismatch",
+                      "format_changed",
+                      "skill_changed"
                     ]
                   }
                 }
