@@ -693,6 +693,8 @@ def test_inspect_retries_plain_read_only_when_a_wal_appears_after_the_check(
             self.wal_looks = 0
 
         def lstat(self, path):  # type: ignore[no-untyped-def]
+            if str(path) == wal.replace("-wal", "-shm") and targets:
+                return os.lstat(f"{directory}/state.db")  # the writer's -shm exists too
             if str(path) == wal:
                 self.wal_looks += 1
                 if not targets:
@@ -915,7 +917,14 @@ def test_open_read_only_is_immutable_only_without_a_wal_file(
     wal = Path(f"{directory}/state.db-wal")
     wal.write_bytes(b"")
     wal.chmod(0o600)
-    conn = open_read_only(ClockedGateway(), directory)
+    conn = open_read_only(ClockedGateway(), directory)  # an empty log nobody holds is no log
+    assert conn is not None
+    conn.close()
+    assert "immutable=1" in uris[-1]
+    shm = Path(f"{directory}/state.db-shm")
+    shm.write_bytes(b"")
+    shm.chmod(0o600)
+    conn = open_read_only(ClockedGateway(), directory)  # a writer holds it: read through the log
     assert conn is not None
     conn.close()
     assert "mode=ro" in uris[-1] and "immutable" not in uris[-1]

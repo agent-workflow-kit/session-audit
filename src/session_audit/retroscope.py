@@ -145,10 +145,10 @@ class Resolved:
 def _lookup(ctx: Context, prefixes: Sequence[str]) -> tuple[list[str], list[str]]:
     """``(found full ids, unknown full ids)``. A prefix shorter than a full id that is unknown is
     exit 10, an ambiguous one exit 21, at once (nothing is ingested for a bad request)."""
-    found: list[str] = []
-    unknown: list[str] = []
 
-    def work(conn: sqlite3.Connection | None) -> None:
+    def work(conn: sqlite3.Connection | None) -> tuple[list[str], list[str]]:
+        found: list[str] = []  # built here: the read may run again
+        unknown: list[str] = []
         for prefix in prefixes:
             try:
                 found.append(resolve_session(conn, prefix))
@@ -156,12 +156,12 @@ def _lookup(ctx: Context, prefixes: Sequence[str]) -> tuple[list[str], list[str]
                 if len(prefix) != FULL_ID_LENGTH:
                     raise
                 unknown.append(prefix)
+        return found, unknown
 
     try:
-        read_store(ctx, work)
+        return read_store(ctx, work)
     except GrammarError as exc:
         raise errors.from_grammar(exc) from None
-    return found, unknown
 
 
 def resolve_scope(

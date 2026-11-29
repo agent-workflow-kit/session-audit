@@ -915,7 +915,7 @@ def test_an_empty_state_db_is_a_store_error_for_both_commands(
         assert json.loads(result.out)["error"]["details"]["reason"] == "store_unwritable"
 
 
-def test_a_torn_read_is_retried_once(
+def test_a_torn_read_is_retried_until_it_settles(
     gw: TickGateway,
     corpus: Corpus,
     capsys: pytest.CaptureFixture[str],
@@ -959,5 +959,5 @@ def test_a_read_that_keeps_failing_is_the_store_error(
     monkeypatch.setattr("session_audit.commands.show.snapshot_for", torn)
     result = run(capsys, gw, "show", "--json", S1)
     assert result.code == 12
-    assert len(calls) == 2
+    assert len(calls) == 3  # READ_ATTEMPTS
     assert json.loads(result.out)["error"]["details"]["reason"] == "store_unwritable"

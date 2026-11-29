@@ -78,7 +78,7 @@ from ..reader import (
     store_excluded,
     store_pruned_at,
 )
-from ..store import Store, open_read_only, state_dir
+from ..store import ReadConnection, Store, read_consistent, state_dir
 from ..textsafe import fix_surrogates, sanitize
 
 # The ``meta.rules_version`` a fresh store is seeded with (migration 800); a dry run with no
@@ -639,7 +639,7 @@ def run_dry(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
 
     directory = ctx.state_directory or state_dir(os.environ, home_dir(os.environ))
     deadline = run_deadline(ctx.gateway, _budget(ctx, args))
-    conn = _snapshot(open_read_only(ctx.gateway, directory))
+    conn = read_consistent(ctx.gateway, directory, _snapshot)
     try:
         view = _View(conn)
         discovery = open_discovery(
@@ -679,16 +679,17 @@ class _View:
 _SNAPSHOT_TABLES = ("meta", "files", "retro_sessions", "pruned_sessions")
 
 
-def _snapshot(source: sqlite3.Connection | None) -> sqlite3.Connection | None:
+def _snapshot(source: ReadConnection | None) -> sqlite3.Connection | None:
     """Everything a dry run reads from the store (``meta``, ``files``, the retro and prune tables
-    and the ids of ``sessions``), copied in one short read transaction into memory, and the file
-    connection closed. The scan is long and a live ingest may write and checkpoint meanwhile; an
-    ``immutable`` connection kept open across it could read torn pages. None when no store."""
+    and the ids of ``sessions``), copied into memory inside the read transaction that
+    ``store.read_consistent`` opened, which then closes the file connection. The scan is long and
+    a live ingest may write and checkpoint meanwhile; a connection kept open across it could read
+    torn pages. The copy is checked before it is returned (``StaleRead`` repeats the copy). None
+    when no store."""
     if source is None:
         return None
     mem = sqlite3.connect(":memory:", isolation_level=None)
     try:
-        source.execute("BEGIN")
         for table in _SNAPSHOT_TABLES:
             row = source.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
@@ -701,12 +702,10 @@ def _snapshot(source: sqlite3.Connection | None) -> sqlite3.Connection | None:
         mem.executemany(
             "INSERT INTO sessions VALUES (?)", source.execute("SELECT session_id FROM sessions")
         )
-        source.execute("COMMIT")
+        source.check()
     except BaseException:
         mem.close()
         raise
-    finally:
-        source.close()
     return mem
 
 

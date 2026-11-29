@@ -49,7 +49,7 @@ from ..retention import (
     retros,
     session_retention,
 )
-from ..store import Store, open_read_only, state_dir
+from ..store import ReadConnection, Store, read_consistent, state_dir
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -96,11 +96,15 @@ def print_report(ctx: Context, report: Report, document: dict[str, Any]) -> None
 
 
 def run(ctx: Context, args: argparse.Namespace) -> int:
-    report = Report()
     if ctx.dry_run:
-        _plan(ctx, report)
+        from ..config import home_dir  # lazy: config imports args, which imports command
+
+        directory = ctx.state_directory or state_dir(os.environ, home_dir(os.environ))
+        # The plan is repeated (with a fresh report) when a writer disturbs its read.
+        report = read_consistent(ctx.gateway, directory, lambda conn: _plan(ctx, directory, conn))
         print_report(ctx, report, build_report(report, dry_run=True))
         return 0
+    report = Report()
     store = ctx.store()
     try:
         _apply(ctx, store, report)
@@ -118,13 +122,12 @@ def _now(ctx: Context) -> Any:
     return ctx.gateway.now()
 
 
-def _plan(ctx: Context, report: Report) -> None:
-    from ..config import home_dir  # lazy: config imports args, which imports command
-
-    directory = ctx.state_directory or state_dir(os.environ, home_dir(os.environ))
-    conn = open_read_only(ctx.gateway, directory)
+def _plan(ctx: Context, directory: str, conn: ReadConnection | None) -> Report:
+    """The dry-run report, read from ``conn`` inside the read transaction of ``read_consistent``
+    (which closes it). No store, nothing to prune: an empty report, and none is created."""
+    report = Report()
     if conn is None:
-        return  # no store, nothing to prune, and none is created
+        return report
     settings = _settings(ctx)
     now = _now(ctx)
     now_ms = epoch_ms(now)
@@ -142,9 +145,10 @@ def _plan(ctx: Context, report: Report) -> None:
         retro_starts(conn, now, settings, report, apply=False)
         retro_sessions(conn, None, roots, now_ms, report)
         log_entries(LogWriter(ctx.gateway, directory), now, settings, report, apply=False)
+        conn.check()
     finally:
         roots.close()
-        conn.close()
+    return report
 
 
 def _apply(ctx: Context, store: Store, report: Report) -> None:
