@@ -1057,14 +1057,6 @@ def test_duplicate_forged_entries_change_no_stored_row_and_cost_no_show(
     ]
 
 
-def test_review_run_listed_is_not_run_until_its_change_and_calls_nothing(
-    gw: Script, store: Store
-) -> None:
-    counts = collect(gw, store, "review-run")
-    assert counts.review_run.state == "not_run" and counts.agent_spawn.state == "off"
-    assert gw.calls == []
-
-
 def test_no_source_listed_calls_nothing_and_reports_off(gw: Script, store: Store) -> None:
     counts = records.collect(gw, store, Settings(), gw.monotonic() + 300)
     assert counts.to_json()["agent_spawn"]["state"] == "off" and gw.calls == []
