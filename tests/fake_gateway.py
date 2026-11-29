@@ -157,6 +157,7 @@ class FakeGateway:
         on_start: Callable[[int], None] | None = None,
         cancel: threading.Event | None = None,
         reap_group: bool = False,
+        umask: int | None = None,
     ) -> CallResult:
         self.calls.append(
             {
@@ -167,6 +168,8 @@ class FakeGateway:
                 "env": None if env is None else dict(env),
                 "cancel": cancel,
                 "reap_group": reap_group,
+                "umask": umask,
+                "stdout_limit": stdout_limit,
             }
         )
         for prefix, results in self._rules:
@@ -353,6 +356,9 @@ class FakeGateway:
 
     def fstat(self, handle: BinaryIO) -> os.stat_result:
         return handle.fake_stat  # type: ignore[attr-defined, no-any-return]
+
+    def pread(self, handle: BinaryIO, size: int, offset: int) -> bytes:
+        raise NotImplementedError("state directory access is tested against real directories")
 
     def set_blocking(self, handle: BinaryIO) -> None:
         handle.fake_blocking = True  # type: ignore[attr-defined]

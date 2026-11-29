@@ -63,6 +63,7 @@ __all__ = [
     "IngestTarget",
     "Lease",
     "LeaseState",
+    "PublicationTarget",
     "RetroTarget",
     "acquire",
     "identity",
@@ -201,6 +202,57 @@ class RetroTarget:
         )
         if cursor.rowcount != 1:
             raise lease_lost()
+
+
+@dataclass(frozen=True)
+class PublicationTarget:
+    """The lease on a ``retro_publications`` row (the same columns and rule as ``RetroTarget``;
+    only a ``sending`` row holds one, so every compare-and-set also needs that state)."""
+
+    publication_id: str
+
+    def read(self, conn: sqlite3.Connection) -> LeaseState | None:
+        row = conn.execute(
+            "SELECT lease_pid, lease_start, lease_expires_at FROM retro_publications "
+            "WHERE id = ? AND state = 'sending'",
+            (self.publication_id,),
+        ).fetchone()
+        return None if row is None else LeaseState(row[0], row[1], row[2])
+
+    def take(self, conn: sqlite3.Connection, old: LeaseState, new: LeaseState) -> bool:
+        cursor = conn.execute(
+            "UPDATE retro_publications SET lease_pid = ?, lease_start = ?, lease_expires_at = ? "
+            "WHERE id = ? AND state = 'sending' "
+            "AND lease_pid IS ? AND lease_start IS ? AND lease_expires_at IS ?",
+            (new.pid, new.start, new.expires_ms, self.publication_id, old.pid, old.start,
+             old.expires_ms),
+        )  # fmt: skip
+        return cursor.rowcount == 1
+
+    def renew(self, conn: sqlite3.Connection, holder: Holder, expires_ms: int) -> bool:
+        cursor = conn.execute(
+            "UPDATE retro_publications SET lease_expires_at = ? "
+            "WHERE id = ? AND state = 'sending' AND lease_pid = ? AND lease_start = ?",
+            (expires_ms, self.publication_id, holder.pid, holder.start),
+        )
+        return cursor.rowcount == 1
+
+    def clear(self, conn: sqlite3.Connection, holder: Holder) -> bool:
+        cursor = conn.execute(
+            "UPDATE retro_publications SET lease_pid = NULL, lease_start = NULL, "
+            "lease_expires_at = NULL "
+            "WHERE id = ? AND state = 'sending' AND lease_pid = ? AND lease_start = ?",
+            (self.publication_id, holder.pid, holder.start),
+        )
+        return cursor.rowcount == 1
+
+    def holds(self, conn: sqlite3.Connection, holder: Holder) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM retro_publications "
+            "WHERE id = ? AND state = 'sending' AND lease_pid = ? AND lease_start = ?",
+            (self.publication_id, holder.pid, holder.start),
+        ).fetchone()
+        return row is not None
 
 
 # ASCII digits only and a bounded length: str.isdigit() accepts '²' (int() then raises) and int()
@@ -352,6 +404,7 @@ class Lease:
         expires_ms: int,
         ttl: float,
         renew_every: float,
+        renew_until: float | None = None,
     ) -> None:
         if not 0 < renew_every < ttl:
             raise ValueError("the renewal interval must be positive and shorter than the lease")
@@ -361,6 +414,9 @@ class Lease:
         self.expires_ms = expires_ms
         self.ttl = ttl
         self.renew_every = renew_every
+        # A gateway ``monotonic`` time after which the thread stops renewing (a wedged holder
+        # cannot keep a lease forever; ``retro publish`` bounds it, Retro publish, Idempotency).
+        self.renew_until = renew_until
         self._stop = threading.Event()
         self._lost = threading.Event()
         self._thread: threading.Thread | None = None
@@ -467,6 +523,8 @@ class Lease:
                 gateway.sleep(tick)
                 if self._stop.is_set() or gateway.monotonic() < due:
                     continue
+                if self.renew_until is not None and gateway.monotonic() >= self.renew_until:
+                    return
                 due = gateway.monotonic() + self.renew_every
                 try:
                     if own is None:

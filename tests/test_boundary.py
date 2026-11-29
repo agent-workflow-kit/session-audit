@@ -35,6 +35,7 @@ FORBIDDEN_MODULES = frozenset(
         "smtplib",
         "ftplib",
         "ctypes",
+        "fcntl",
     }
 )
 FORBIDDEN_OS_CALLS = frozenset(
@@ -56,6 +57,7 @@ FORBIDDEN_NAMES = frozenset(
         "asyncio.create_subprocess_exec",
         "asyncio.create_subprocess_shell",
         "concurrent.futures.ProcessPoolExecutor",
+        *(f"os.{name}" for name in ("fstat", "pread", "link", "unlink", "rename", "kill", "umask")),
         "datetime.datetime.now",
         "datetime.datetime.utcnow",
         "datetime.datetime.today",
@@ -89,6 +91,20 @@ FORBIDDEN_NAMES = frozenset(
         ),
     }
 )
+# Installing or changing a signal disposition belongs to the signal module of the tool only.
+SIGNAL_CALLS = frozenset(
+    {
+        "signal",
+        "setitimer",
+        "alarm",
+        "pthread_sigmask",
+        "raise_signal",
+        "set_wakeup_fd",
+        "siginterrupt",
+        "pthread_kill",
+    }
+)
+SIGNAL_USERS = frozenset({"interrupt.py"})
 DYNAMIC_IMPORTS = frozenset({"importlib.import_module", "importlib.__import__", "__import__"})
 
 
@@ -134,6 +150,12 @@ def _forbidden(dotted: list[str]) -> str | None:
     return None
 
 
+def _signal_call(dotted: list[str], filename: str) -> str | None:
+    if len(dotted) == 2 and dotted[0] == "signal" and dotted[1] in SIGNAL_CALLS:
+        return None if filename in SIGNAL_USERS else f"signal.{dotted[1]}()"
+    return None
+
+
 def violations(source: str, filename: str) -> list[str]:
     """What in ``source`` reaches around the gateway, as ``file:line: what`` strings."""
     found: list[str] = []
@@ -159,7 +181,7 @@ def violations(source: str, filename: str) -> list[str]:
             chain = _chain(node.func)
             if chain is not None:
                 dotted = [*aliases.get(chain[0], [chain[0]]), *chain[1:]]
-                reason = _forbidden(dotted)
+                reason = _forbidden(dotted) or _signal_call(dotted, filename)
                 if reason:
                     add(node, reason)
                 elif ".".join(dotted) in DYNAMIC_IMPORTS:
@@ -306,6 +328,20 @@ def test_the_gateway_itself_is_exempt(tmp_path: Path) -> None:
         "from shutil import copy",
         "import builtins\nbuiltins.open('x')",
         "import io\nio.open('x')",
+        "import os\nos.fstat(3)",
+        "import os\nos.pread(3, 1, 0)",
+        "import os\nos.link('a', 'b')",
+        "import os\nos.unlink('a')",
+        "import os\nos.rename('a', 'b')",
+        "import os\nos.kill(1, 0)",
+        "import os\nos.umask(0)",
+        "import os as o\no.kill(1, 9)",
+        "from os import fstat",
+        "import fcntl",
+        "from fcntl import flock",
+        "import signal\nsignal.signal(2, None)",
+        "import signal\nsignal.setitimer(0, 1)",
+        "import signal as s\ns.alarm(1)",
     ],
 )
 def test_each_way_around_the_gateway_is_caught(source: str) -> None:
@@ -332,6 +368,12 @@ def test_each_way_around_the_gateway_is_caught(source: str) -> None:
 )
 def test_ordinary_code_is_not_flagged(source: str) -> None:
     assert violations(source, "m.py") == []
+
+
+def test_the_signal_module_may_install_handlers(tmp_path: Path) -> None:
+    call = "import signal\nsignal.signal(2, None)\nsignal.SIGINT\nsignal.getsignal(2)\n"
+    assert violations(call, "interrupt.py") == []
+    assert violations(call, "cli.py") == ["cli.py:2: signal.signal()"]
 
 
 def test_discovery_open_is_the_one_sanctioned_open_method(tmp_path: Path) -> None:

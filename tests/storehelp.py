@@ -11,6 +11,7 @@ from pathlib import Path
 from session_audit.gateway import SystemGateway
 from session_audit.migrations import Migration
 from session_audit.migrations.m800_initial_schema import MIGRATION as M800
+from session_audit.store import STAMP_MARGIN_SECONDS
 
 from .fake_gateway import FakeClock
 
@@ -28,6 +29,13 @@ class ClockedGateway(SystemGateway):
 
     def uid(self) -> int:
         return os.geteuid() if self._uid is None else self._uid
+
+    def sleep(self, seconds: float) -> None:
+        # The store's racy-stamp wait compares a real file ctime with this fake clock, so it never
+        # settles and always runs its four looks; the real wait changes nothing in what a run does.
+        # Every other wait stays real.
+        if seconds != STAMP_MARGIN_SECONDS:
+            super().sleep(seconds)
 
 
 def foreign_gateway() -> ClockedGateway:

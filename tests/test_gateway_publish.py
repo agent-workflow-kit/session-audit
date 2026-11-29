@@ -330,3 +330,32 @@ def test_the_handle_works_through_a_descriptor_walk_from_root(tmp_path: Path) ->
         assert (tmp_path / "note.md").read_bytes() == b"walked"
     finally:
         handle.close()
+
+
+# --- umask and reaped (the sending step) ----------------------------------------------------------
+
+
+def test_the_child_gets_the_umask_asked_for_and_the_parent_keeps_its_own() -> None:
+    before = os.umask(0o022)
+    try:
+        code = "import os; m = os.umask(0); print(oct(m))"
+        result = real().run(python(code), timeout=20, umask=0o077)
+        assert result.stdout.strip() == "0o77"
+        assert os.umask(0o022) == 0o022
+    finally:
+        os.umask(before)
+
+
+def test_reaped_counts_the_members_left_behind() -> None:
+    result = real().run(python(GRANDCHILD), timeout=20, reap_group=True)
+    grandchild = int(result.stdout.split()[0])
+    try:
+        assert result.reaped == 1
+    finally:
+        if not gone(grandchild):
+            os.kill(grandchild, signal.SIGKILL)
+
+
+def test_reaped_is_zero_for_a_clean_exit_and_without_reap_group() -> None:
+    assert real().run(python("pass"), timeout=20, reap_group=True).reaped == 0
+    assert real().run(python("pass"), timeout=20).reaped == 0

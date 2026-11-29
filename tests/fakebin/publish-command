@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Fake publish command for tests of ``retro publish`` (issue #42). Standard library only.
+
+Environment (these names are put in ``env_allowlist`` by the tests):
+  FAKE_PUBLISH_MODE    what to do (below); default ``ok``
+  FAKE_PUBLISH_RECORD  path of a JSON file that receives argv, cwd, umask, the environment and
+                       the stdin it read (written before the mode acts, flushed)
+  FAKE_PUBLISH_PIDS    path that receives the pid of the process and, for ``child``, of its child
+  FAKE_PUBLISH_AUDIT   path of audit.jsonl: its size is recorded (the attempted record exists)
+
+Modes: ok (read stdin, print {"ref": "https://chat.example.org/m/1"}), exit:N (read, exit N),
+noread (exit 0 at once, stdin unread), closed (close stdin, exit 0), sleep (read, sleep 60),
+child (read, leave a ``sleep 60`` child in the group, print its pid, exit 0), flood (read, print
+200000 bytes), out:<text> (read, print the text), signal (read, kill itself with SIGKILL),
+holdstdin (read nothing, sleep 60), err:<text> (read, write the text to stderr, exit 1).
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+mode = os.environ.get("FAKE_PUBLISH_MODE", "ok")
+record = os.environ.get("FAKE_PUBLISH_RECORD")
+pids = os.environ.get("FAKE_PUBLISH_PIDS")
+audit = os.environ.get("FAKE_PUBLISH_AUDIT")
+
+if mode == "noread":
+    pass
+elif mode == "closed":
+    sys.stdin.close()
+    os.close(0)
+elif mode == "holdstdin":
+    time.sleep(60)
+data = b"" if mode in ("noread", "closed", "holdstdin") else sys.stdin.buffer.read()
+
+if record:
+    mask = os.umask(0)
+    os.umask(mask)
+    seen = {
+        "argv": sys.argv,
+        "cwd": os.getcwd(),
+        "umask": mask,
+        "env": dict(os.environ),
+        "stdin": data.decode("ascii", "replace"),
+        "audit_size": os.path.getsize(audit) if audit and os.path.exists(audit) else None,
+        "pgid_is_pid": os.getpgrp() == os.getpid(),
+    }
+    with open(record, "w", encoding="utf-8") as handle:
+        json.dump(seen, handle)
+
+if pids:
+    with open(pids, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+
+if mode == "ok":
+    print(json.dumps({"ref": "https://chat.example.org/m/1"}))
+elif mode.startswith("exit:"):
+    sys.exit(int(mode[5:]))
+elif mode == "sleep":
+    time.sleep(60)
+elif mode == "child":
+    child = subprocess.Popen(["sleep", "60"])
+    if pids:
+        with open(pids, "a", encoding="utf-8") as handle:
+            handle.write(f"\n{child.pid}")
+    print(child.pid)
+elif mode == "flood":
+    sys.stdout.write("x" * 200000)
+elif mode.startswith("out:"):
+    sys.stdout.write(mode[4:])
+elif mode.startswith("err:"):
+    sys.stderr.write(mode[4:])
+    sys.exit(1)
+elif mode == "signal":
+    os.kill(os.getpid(), signal.SIGKILL)
