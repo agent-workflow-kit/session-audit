@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 import pytest
+from jsonschema import ValidationError
 
 from session_audit import errors, publishdefs
 from session_audit.errors import CliError
@@ -240,7 +241,7 @@ def test_an_unknown_reason_of_another_code_is_still_refused() -> None:
         CliError("refused", "x", details={"reason": "publish_failed"})
 
 
-# --- the definitions that came with the output schema (issue #42, step 2) --------------------------
+# --- the definitions that came with the output schema (issue #42, step 2) ------------------------
 
 OUTPUT = json.loads((OWN_SCHEMA_ROOT / "cli" / "retro-publish.json").read_text(encoding="utf-8"))
 
@@ -329,9 +330,7 @@ def test_the_output_enums_are_the_ones_the_code_produces() -> None:
     assert set(publish.DECISIONS) - decided == {"already"}
 
 
-def test_a_dry_run_document_without_its_extra_keys_is_refused_and_a_real_one_may_not_have_them() -> (
-    None
-):
+def test_a_dry_run_document_needs_its_extra_keys_and_a_real_one_may_not_have_them() -> None:
     base = {
         "dry_run": True,
         "already": False,
@@ -363,14 +362,14 @@ def test_a_dry_run_document_without_its_extra_keys_is_refused_and_a_real_one_may
         "warnings": [],
     }
     schema = "session-audit/cli/retro-publish.json"
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         validate(base, schema)  # a dry run carries payload and publish_remaining
     validate({**base, "payload": "x", "publish_remaining": 3}, schema)
     real = {**base, "dry_run": False}
     validate(real, schema)
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         validate({**real, "payload": "x"}, schema)
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         validate({**real, "would_refuse": "publish_limit"}, schema)
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         validate({**base, "payload": "x", "publish_remaining": 3, "extra": 1}, schema)
