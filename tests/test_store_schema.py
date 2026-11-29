@@ -554,6 +554,110 @@ def test_an_agent_records_row_takes_its_bounds(
     _accepted(conn, "agent_records", change)
 
 
+# Every bounded column of the three record tables: the accepted extreme and the first refused
+# value on each side, so a CHECK moved by one (``<= 64`` to ``< 64`` or ``<= 65``) is caught.
+TEXT_CAPS: list[tuple[str, str, int]] = [
+    ("agent_records", "status", 64),
+    ("agent_records", "kind", 64),
+    ("agent_records", "run_kind", 64),
+    ("agent_records", "placement", 64),
+    ("agent_records", "park_reason", 64),
+    ("agent_records", "needs_attention", 64),
+    ("agent_records", "last_outcome", 64),
+    ("agent_records", "mode", 64),
+    ("agent_records", "last_end_reason", 128),
+    ("agent_record_runs", "run_kind", 64),
+    ("agent_record_runs", "outcome", 64),
+    ("agent_record_runs", "mode", 64),
+    ("agent_record_runs", "end_reason", 128),
+    ("review_records", "state", 64),
+    ("review_records", "mode", 64),
+    ("review_records", "phase", 64),
+    ("review_records", "reason", 64),
+    ("review_records", "verdict", 64),
+    ("review_records", "risk", 64),
+    ("review_records", "coverage_status", 64),
+    ("review_records", "teardown", 64),
+    ("review_records", "skill", 128),
+    ("review_records", "repo", 255),
+    ("review_records", "pr", 266),
+]
+EXACT_COLUMNS: list[tuple[str, str, int]] = [
+    ("agent_records", "agent_id", 11),
+    ("agent_records", "csession_id", 11),
+    ("agent_records", "forked_from", 11),
+    ("agent_record_runs", "agent_id", 11),
+    ("agent_record_runs", "csession_id", 11),
+    ("agent_record_runs", "claude_session_id", 36),
+    ("review_records", "run_id", 11),
+    ("review_records", "agent_id", 11),
+    ("review_records", "csession_id", 11),
+    ("review_records", "previous_run", 11),
+]
+INT_RANGES: list[tuple[str, str, int, int]] = [
+    ("agent_records", "run", 1, 1_000_000),
+    ("agent_record_runs", "run", 1, 1_000_000),
+    ("agent_record_runs", "exit_code", 0, 255),
+    ("review_records", "exit_code", 0, 255),
+]
+FLAGS: list[tuple[str, str]] = [
+    ("agent_records", "ephemeral"),
+    ("agent_record_runs", "promoted"),
+    ("agent_record_runs", "auto_resumed"),
+]
+JSON_CAPS: list[tuple[str, int]] = [("severity_counts", 1024), ("warnings", 4096)]
+
+
+def _json_text(length: int) -> str:
+    return '"' + "x" * (length - 2) + '"'  # a JSON string of exactly ``length`` characters
+
+
+@pytest.mark.parametrize(("table", "column", "cap"), TEXT_CAPS)
+def test_every_record_text_column_takes_exactly_its_cap(
+    conn: sqlite3.Connection, table: str, column: str, cap: int
+) -> None:
+    _accepted(conn, table, {column: "x" * cap})
+    _refused(conn, table, {column: "x" * (cap + 1)})
+
+
+@pytest.mark.parametrize(("table", "column", "length"), EXACT_COLUMNS)
+def test_every_record_id_column_takes_exactly_its_length(
+    conn: sqlite3.Connection, table: str, column: str, length: int
+) -> None:
+    _accepted(conn, table, {column: "x" * length})
+    _refused(conn, table, {column: "x" * (length - 1)})
+    _refused(conn, table, {column: "x" * (length + 1)})
+
+
+@pytest.mark.parametrize(("table", "column", "low", "high"), INT_RANGES)
+def test_every_record_integer_column_takes_exactly_its_range(
+    conn: sqlite3.Connection, table: str, column: str, low: int, high: int
+) -> None:
+    _accepted(conn, table, {column: low})
+    _accepted(conn, table, {column: high})
+    _refused(conn, table, {column: low - 1})
+    _refused(conn, table, {column: high + 1})
+
+
+@pytest.mark.parametrize(("table", "column"), FLAGS)
+def test_every_record_flag_is_zero_or_one(
+    conn: sqlite3.Connection, table: str, column: str
+) -> None:
+    _accepted(conn, table, {column: 0})
+    _accepted(conn, table, {column: 1})
+    _refused(conn, table, {column: 2})
+    _refused(conn, table, {column: -1})
+
+
+@pytest.mark.parametrize(("column", "cap"), JSON_CAPS)
+def test_a_review_json_column_takes_exactly_its_cap(
+    conn: sqlite3.Connection, column: str, cap: int
+) -> None:
+    assert len(_json_text(cap)) == cap
+    _accepted(conn, "review_records", {column: _json_text(cap)})
+    _refused(conn, "review_records", {column: _json_text(cap + 1)})
+
+
 def test_an_agent_records_row_is_one_per_agent(conn: sqlite3.Connection) -> None:
     _insert(conn, "agent_records", BASE_ROWS["agent_records"])
     with pytest.raises(sqlite3.IntegrityError):

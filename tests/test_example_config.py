@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from tests.schemas import validate
@@ -131,7 +132,11 @@ def test_the_example_enables_nothing_that_executes_a_command() -> None:
     retro = config.get("retro", {})
     assert retro.get("plugin_dirs", []) == []
     assert "permission_profile" not in retro
-    assert config.get("harness", {}).get("claude_session_cmd", "claude-session") == "claude-session"
+    harness = config.get("harness", {})
+    assert harness.get("claude_session_cmd", "claude-session") == "claude-session"
+    assert harness.get("agent_spawn_cmd", "agent-spawn") == "agent-spawn"
+    assert harness.get("review_run_cmd", "review-run") == "review-run"
+    assert harness.get("records", []) == []
 
 
 def test_the_harness_schema_keys_and_defaults_are_the_models() -> None:
@@ -147,5 +152,81 @@ def test_the_harness_schema_keys_and_defaults_are_the_models() -> None:
     assert schema["records"]["items"]["enum"] == ["agent-spawn", "review-run"]
 
 
-def test_the_example_lists_no_record_source() -> None:
-    assert example()["harness"]["records"] == []
+def test_the_example_shows_the_record_keys_at_their_defaults() -> None:
+    harness = example()["harness"]
+    assert harness["records"] == []
+    assert harness["agent_spawn_cmd"] == "agent-spawn"
+    assert harness["review_run_cmd"] == "review-run"
+
+
+def _model_accepts(harness: dict[str, Any]) -> bool:
+    from session_audit.config import Settings
+    from session_audit.errors import CliError
+
+    try:
+        Settings.model_validate({"harness": harness})
+    except (CliError, ValueError):
+        return False
+    return True
+
+
+def _schema_accepts(harness: dict[str, Any]) -> bool:
+    from jsonschema import ValidationError
+
+    try:
+        validate({"harness": harness}, "session-audit/config.json")
+    except ValidationError:
+        return False
+    return True
+
+
+_CMD_CASES: list[tuple[object, bool]] = [
+    ("review-run", True),
+    ("/opt/bin/rr+1_x.y", True),
+    ("x" * 256, True),
+    ("x" * 257, False),
+    ("", False),
+    ("review-run\n", False),
+    ("review-run ", False),
+    (" review-run", False),
+    ("review run", False),
+    ("review-run١", False),  # an Arabic-Indic digit is not [0-9]
+    ("１", False),  # a full-width digit
+    (1, False),
+    (True, False),
+    (None, False),
+    (["review-run"], False),
+]
+_RECORDS_CASES: list[tuple[object, bool]] = [
+    ([], True),
+    (["agent-spawn"], True),
+    (["review-run"], True),
+    (["agent-spawn", "review-run"], True),
+    (["review-run", "agent-spawn"], True),
+    (["agent-spawn", "agent-spawn"], False),
+    (["agent-spawn", "review-run", "agent-spawn"], False),
+    ([True], False),
+    ([None], False),
+    (["Agent-Spawn"], False),
+    (["agent-spawn\n"], False),
+    (["agent-spawn "], False),
+    (["claude-session"], False),
+    ("agent-spawn", False),
+    ({"agent-spawn": True}, False),
+    (True, False),
+    (None, False),
+]
+
+
+@pytest.mark.parametrize(("value", "valid"), _CMD_CASES)
+def test_the_schema_and_the_model_agree_on_review_run_cmd(value: object, valid: bool) -> None:
+    harness = {"review_run_cmd": value}
+    assert _model_accepts(harness) is valid
+    assert _schema_accepts(harness) is valid
+
+
+@pytest.mark.parametrize(("value", "valid"), _RECORDS_CASES)
+def test_the_schema_and_the_model_agree_on_records(value: object, valid: bool) -> None:
+    harness = {"records": value}
+    assert _model_accepts(harness) is valid
+    assert _schema_accepts(harness) is valid

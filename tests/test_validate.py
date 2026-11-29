@@ -1158,7 +1158,11 @@ def test_listed_record_sources_are_never_run_by_validate_in_this_release(
     run = validate(capsys, gw, *flags)
     assert run.code == 0
     programs = {call[0] for call in gw.runs}
-    assert programs <= {"claude-session"}  # not my-rr, not my-as, not review-run
+    # No record program runs: review-run never, and agent-spawn only for a ``--version`` floor
+    # check (which a later release may add), never any other subcommand.
+    assert not programs & {"review-run", "my-rr"}
+    assert all(call[1:] == ["--version"] for call in gw.runs if call[0] in {"agent-spawn", "my-as"})
+    assert "claude-session" in programs  # not vacuous: validate did run its own program
     assert not [c for c in run.doc["checks"] if "record" in c["name"]]
     assert "records_unusable" not in run.doc["warnings"]
 
@@ -1170,7 +1174,7 @@ def test_an_unsafe_config_with_record_sources_runs_none_of_them(
     gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
     run = validate(capsys, gw, "--probe")
     assert run.code == 12
-    assert {call[0] for call in gw.runs} == {"claude-session"}
+    assert {call[0] for call in gw.runs} == {"claude-session"}  # unsafe: only the default runs
 
 
 def test_an_invalid_records_value_is_config_invalid(
@@ -1180,7 +1184,7 @@ def test_an_invalid_records_value_is_config_invalid(
     run = validate(capsys, gw)
     assert run.code == 2
     assert reasons(run.doc)["config"] == "config_invalid"
-    assert {call[0] for call in gw.runs} <= {"claude-session"}
+    assert not {call[0] for call in gw.runs} & {"review-run", "agent-spawn", "my-rr", "my-as"}
 
 
 def test_a_safe_config_runs_its_own_claude_session_command(
