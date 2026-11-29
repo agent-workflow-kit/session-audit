@@ -1186,7 +1186,11 @@ def test_probe_runs_only_the_version_of_each_listed_source(
     assert run.code == 0
     record_calls = [c for c in gw.runs if c[0] in {"my-as", "my-rr", "agent-spawn", "review-run"}]
     assert sorted(record_calls) == [["my-as", "--version"], ["my-rr", "--version"]]
-    assert check_of(run.doc, "probe_records") == {"name": "probe_records", "ok": True, "reason": None}
+    assert check_of(run.doc, "probe_records") == {
+        "name": "probe_records",
+        "ok": True,
+        "reason": None,
+    }
     assert "records_unusable" not in run.doc["warnings"]
     validate_schema(run.doc, SCHEMA)
 

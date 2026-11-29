@@ -10,6 +10,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -123,7 +124,6 @@ def dump(conn: sqlite3.Connection) -> dict[str, list[Any]]:
     return {
         t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1, 2")]
         for t in ("agent_records", "agent_record_runs", "review_records", "meta")
-        if t != "meta" or True
     }
 
 
@@ -333,9 +333,8 @@ def test_a_store_without_the_tables_survives_the_retention_functions(
 
     conn = sqlite3.connect(":memory:")
     report = retention.Report()
-    settings = retention.Settings(
-        timedelta(days=400), timedelta(days=400), timedelta(days=30), timedelta(days=30), (), None
-    )  # type: ignore[arg-type]
+    day = timedelta(days=400)
+    settings = retention.Settings(day, day, day, day, (), ZoneInfo("UTC"))
     retention.record_rows(conn, None, NOW_MS, settings, report)
     assert report.tables["agent_records"] == 0 and report.tables["review_records"] == 0
 

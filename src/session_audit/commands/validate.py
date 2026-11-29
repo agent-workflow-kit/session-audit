@@ -16,7 +16,8 @@ applied by the loader even when the config is unsafe (``ctx.config_issues`` not 
 check runs the default command and ``--probe`` runs nothing. A record source
 (``harness.records``, 1.x Record enrichment) is run only under ``--probe`` and only for its
 ``--version`` (``probe_records``); without ``--probe`` the warning ``records_unusable`` is read from
-the stored collection state and nothing is started. Hooks are never run (a parsed config already holds only well-formed entries).
+the stored collection state and nothing is started.
+Hooks are never run (a parsed config already holds only well-formed entries).
 """
 
 from __future__ import annotations

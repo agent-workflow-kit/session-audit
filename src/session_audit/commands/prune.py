@@ -7,7 +7,8 @@ The flow of a real run (``retention`` holds the rules):
    The lease is released as soon as session retention is done.
 2. ``harness_runs``, the record rows (``agent_records`` and ``review_records`` by their own age,
    every row of a source not in ``harness.records``), final retros with their artifacts and
-   digests, expired digests, ``retro_starts``, ``retro_resume_starts`` and ``retro_sessions``, each in its own transaction.
+   digests, expired digests, ``retro_starts``, ``retro_resume_starts`` and ``retro_sessions``,
+   each in its own transaction.
 3. Old ``log.jsonl`` entries (rewritten under ``log.lock``), then this run's ``prune`` entry.
 4. ``Store.checkpoint()``: a checkpoint that cannot finish is a retryable exit 12, never
    swallowed. It also runs when a step failed, so the bytes deleted so far leave the disk.
