@@ -334,7 +334,8 @@ def remove_run_transcripts(ctx: Context, project_dir: str) -> bool:
 def _row_is_well_formed(store: Store, row: SessionRow) -> bool:
     """The row binds its own paths: the project directory is the encoding of
     ``<sessions root>/<id>/work`` (so it ends with ``-<id>-work``), the session directory's last
-    component is the id, and the retro it names (when it still has a row) records this id."""
+    component is the id, and the retro it names (when it still has a row) records this id, as its
+    current session or in the ``retro_attempts`` archive of an earlier attempt."""
     if not (
         is_csession_id(row.csession_id)
         and bool(PROJECT_DIR.fullmatch(row.project_dir))
@@ -348,7 +349,16 @@ def _row_is_well_formed(store: Store, row: SessionRow) -> bool:
     found = store.conn.execute(
         "SELECT csession_id FROM retros WHERE id = ?", (row.retro_id,)
     ).fetchone()
-    return found is None or found[0] == row.csession_id  # a deleted retro has no row
+    if found is None or found[0] == row.csession_id:  # a deleted retro has no row
+        return True
+    # an earlier attempt of a resumed retro (#44): the archive records the id it ran under
+    return (
+        store.conn.execute(
+            "SELECT 1 FROM retro_attempts WHERE retro_id = ? AND csession_id = ?",
+            (row.retro_id, row.csession_id),
+        ).fetchone()
+        is not None
+    )
 
 
 def skip_agents(conn: sqlite3.Connection, csession_id: str) -> None:

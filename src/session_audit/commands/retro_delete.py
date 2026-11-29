@@ -17,8 +17,9 @@ The flow, all or nothing:
    one is exit 12 naming the ids that were deleted), then the ``TRUNCATE`` checkpoint
    (a busy one is a retryable exit 12; it is attempted on every path, a failure included).
 
-``retro_starts``, ``retro_sessions`` and ``retro_agents`` rows are never touched: a pending
-cleanup of a deleted retro goes on in the housekeeping of
+The ``retro_attempts`` rows (the archive of a resumed retro) go with their retro; the
+``retro_starts``, ``retro_resume_starts``, ``retro_sessions`` and ``retro_agents`` rows are never
+touched: a pending cleanup of a deleted retro goes on in the housekeeping of
 ``retro run`` and ``prune`` (``retrorecovery``).
 """
 
@@ -127,6 +128,7 @@ def _delete(ctx: Context, store: Store, ids: list[str]) -> list[str | None]:
             page = ids[start : start + PAGE]
             marks = ",".join("?" * len(page))
             conn.execute(f"DELETE FROM retro_artifacts WHERE retro_id IN ({marks})", page)
+            conn.execute(f"DELETE FROM retro_attempts WHERE retro_id IN ({marks})", page)
             conn.execute(f"DELETE FROM retros WHERE id IN ({marks})", page)
     return keys
 

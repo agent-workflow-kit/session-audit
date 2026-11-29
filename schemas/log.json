@@ -149,6 +149,12 @@
             "interactive"
           ],
           "description": "The retro's launch mode; always written."
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "The attempt the state belongs to (1 for a retro that was never resumed); always written, absent in older entries."
         }
       },
       "required": [

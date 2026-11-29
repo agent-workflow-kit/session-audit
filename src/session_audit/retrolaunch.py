@@ -6,11 +6,17 @@ The flow (every state write is a compare-and-set on the lease, ``retrostate.Retr
 13. ``retrostate.insert_retro``: one ``BEGIN IMMEDIATE`` repeats step 10 and inserts the row
     (``digesting``). From here the lease is renewed by a thread until the retro is final, cleaned
     up and its post hooks ran; no write lock is held across a claude-session call or a hook.
-14. ``pre-retro``: allow continues, escalate is ``escalated/hook_escalated`` (exit 13), a veto is
+14. The digest files (``digest.md``, ``manifest.json``, ``context.json``) are written and the row
+    takes ``run_token``, ``digest_sha256`` and ``context_sha256`` (``retrofiles``,
+    ``retrocontext``; a file that cannot be written ends ``failed/session_not_started``, exit 12
+    ``store_unwritable``, with no hook run and nothing to refund); then ``pre-retro``: allow
+    continues, escalate is ``escalated/hook_escalated`` (exit 13), a veto is
     ``canceled/hook_vetoed`` (exit 11); both fire ``post-retro`` once.
-15. ``retro_starts`` row and state ``running`` in one transaction, then the files
-    (``retrofiles.write_run_files``). A file that cannot be written ends ``failed/
-    session_not_started`` (exit 12 ``store_unwritable``) and refunds the start.
+15. ``retro_starts`` row (``retro_resume_starts`` for a later attempt) and state ``running`` in
+    one transaction, then the prompt file. A prompt that cannot be written ends ``failed/
+    session_not_started`` (exit 12 ``store_unwritable``), refunds the start and keeps the digest.
+    The digest directory is removed only for a retro that ends ``canceled`` with no recorded
+    session; ``failed`` and ``escalated`` retros keep it until ``retention.digests``.
 16. ``start --json`` (recorded before anything can write a transcript), the adopting ``exec`` with
     ``--outcome-file`` under the overall deadline, ``collect``, the Outcome mapping
     (``retrooutcome``), the sandbox rule, the artifact check (``retroartifact``), the final state,
@@ -54,6 +60,7 @@ from . import (
     redact,
     retro,
     retroartifact,
+    retrocontext,
     retrofiles,
 )
 from .command import Context
@@ -217,6 +224,8 @@ class Launcher:
         self.hook = hooks.HookOutcome()
         self.fenced: FencedDigest | None = None
         self.run_token: str | None = None
+        self.digest_written = False  # step 14 wrote ``digests/<id>/`` (this process created it)
+        self.reached_running = False  # step 15 wrote ``running``: the hook's ids were logged then
 
     # -- steps 14 and 15 ------------------------------------------------------------------
 
@@ -232,6 +241,48 @@ class Launcher:
             raise errors.CliError("internal", "the digest sections changed after the key")
         retrofiles.check_digest_hash(fenced)
         self.fenced, self.run_token = fenced, run_token
+        context = retrocontext.build_context(
+            row.id,
+            fenced,
+            marker=self._expected_marker(),
+            metrics=retroartifact.digest_metrics(self.prepared.digest),
+            skipped=retroartifact.digest_skipped(self.prepared.digest),
+        )
+        try:
+            digest_files = retrofiles.write_digest_files(
+                gw, self.state_dir, row.id, fenced, context.data
+            )
+        except FilesError as exc:
+            if self.signals.pending:  # a signal wins over the error
+                return self._canceled(delete_files=False)
+            ctx.note("session-audit: error: the retro's files cannot be written")
+            return self._end(
+                Mapped(
+                    "failed",
+                    "session_not_started",
+                    12,
+                    retryable=exc.retryable,
+                    error_reason="store_unwritable",
+                ),
+                # write_digest_files removed what it created; a path it refused is not ours
+                delete_files=False,
+            )
+        self.digest_written = True
+        # the identity columns are written with the files, before the hook: a retro that ends at
+        # its hook (or crashes in ``digesting``) keeps a digest the row anchors (a resume reads it)
+        try:
+            row.set_columns(
+                {
+                    "run_token": run_token,
+                    "digest_sha256": fenced.digest_sha256,
+                    "context_sha256": context.sha256,
+                }
+            )
+        except BaseException:
+            # the row does not anchor the directory (lease lost, disk error): it is this call's
+            # own, so it goes before the exception does
+            retrofiles.remove_digest(gw, self.state_dir, row.id)
+            raise
         self.hook = self._pre_retro(fenced)
         row.lease.raise_if_lost()
         if self.signals.pending:  # the hook was ended by the signal (or the signal came after it)
@@ -240,9 +291,14 @@ class Launcher:
             return self._end(Mapped("canceled", "hook_vetoed", 11), delete_files=True)
         if self.hook.decision is hooks.Decision.ESCALATE:
             return self._end(Mapped("escalated", "hook_escalated", 13), delete_files=True)
-        self._mark_running(run_token, fenced)
+        self._mark_running()
         try:
-            self.files = retrofiles.write_run_files(gw, self.state_dir, row.id, run_token, fenced)
+            prompt = retrofiles.write_prompt_file(
+                gw,
+                self.state_dir,
+                row.id,
+                retrofiles.prompt_text(row.id, run_token, fenced.digest_sha256),
+            )
         except FilesError as exc:
             if self.signals.pending:  # a signal wins over the error
                 return self._canceled(refund=True, delete_files=False)
@@ -256,9 +312,16 @@ class Launcher:
                     error_reason="store_unwritable",
                 ),
                 refund=True,
-                # write_run_files removed what it created; a path it refused is not ours to delete
+                # write_prompt_file removed what it created; a path it refused is not ours to
+                # delete; the digest stays (the retro can be resumed)
                 delete_files=False,
             )
+        self.files = RunFiles(
+            prompt,
+            digest_files.digest,
+            digest_files.manifest,
+            retrofiles.outcome_path(self.state_dir, row.id),
+        )
         row.lease.raise_if_lost()
         if self.signals.pending:  # canceled before ``start``: the model was never reached
             return self._canceled(refund=True, delete_files=True)
@@ -280,6 +343,7 @@ class Launcher:
             max_turns=self.launch.max_turns,
             timeout_seconds=int(self.launch.timeout.total_seconds()),
             mode=self.prepared.mode,
+            attempt=self.row.attempt,
         )
         # a signal ends the hook's group (SIGTERM, 5 s, KILL); one already pending starts none
         with self.signals.watch(preset=True) as cancel:
@@ -294,25 +358,32 @@ class Launcher:
             self.ctx.note(f"session-audit: {line}")
         return outcome
 
-    def _mark_running(self, run_token: str, fenced: FencedDigest) -> None:
+    def _mark_running(self) -> None:
+        """Step 15: the start row and state ``running`` in one transaction. Attempt 1 counts in
+        ``retro_starts``; a later attempt (``retro resume``, #44) in ``retro_resume_starts``."""
         now = self.gw.now()
         day = retro.day_of(self.ctx, now)
         row = self.row
 
         def starts(conn: Any) -> None:
-            conn.execute("INSERT INTO retro_starts (day, retro_id) VALUES (?, ?)", (day, row.id))
+            if row.attempt == 1:
+                conn.execute(
+                    "INSERT INTO retro_starts (day, retro_id) VALUES (?, ?)", (day, row.id)
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO retro_resume_starts (day, retro_id, attempt) VALUES (?, ?, ?)",
+                    (day, row.id, row.attempt),
+                )
 
         row.write(
             "running",
-            columns={
-                "started_at": int(now.timestamp() * 1000),
-                "run_token": run_token,
-                "digest_sha256": fenced.digest_sha256,
-            },
+            columns={"started_at": int(now.timestamp() * 1000)},
             also=starts,
             decision_ids=self.hook.decision_ids,
             output_ignored=self.hook.output_ignored,
         )
+        self.reached_running = True
 
     # -- step 16 --------------------------------------------------------------------------
 
@@ -625,17 +696,20 @@ class Launcher:
             return None
         return validate_and_store_artifact(collected, self._artifact_context())
 
+    def _expected_marker(self) -> str | None:
+        """The marker the artifact check expects (Retro validation, check 6): the bundled skill's
+        line when the skill is the bundled one, else ``retro.skill_marker``."""
+        prepared = self.prepared
+        dirs, bundled = tuple(prepared.plugin_dirs), prepared.bundled_plugin
+        if bundled is not None and dirs == (bundled,):  # the skill is the bundled one
+            return retroartifact.bundled_marker(self.gw, bundled)
+        return self.ctx.settings.retro.skill_marker  # a custom skill: its configured marker, if any
+
     def _artifact_context(self) -> ArtifactContext:
         fenced, run_token = self.fenced, self.run_token
         assert fenced is not None and run_token is not None
         settings = self.ctx.settings
-        prepared, gw = self.prepared, self.gw
-
-        def marker() -> str | None:
-            dirs, bundled = tuple(prepared.plugin_dirs), prepared.bundled_plugin
-            if bundled is not None and dirs == (bundled,):  # the skill is the bundled one
-                return retroartifact.bundled_marker(gw, bundled)
-            return settings.retro.skill_marker  # a custom skill: its configured marker, if any
+        prepared = self.prepared
 
         def redactor() -> redact.Redactor:
             # The digest's masks (built once from the env that ``retro.prepare`` got), so the
@@ -643,13 +717,14 @@ class Launcher:
             return redact.Redactor(list(prepared.masks), settings.redaction.extra_token_prefixes)
 
         return ArtifactContext(
-            gw,
+            self.gw,
             self.row.id,
             run_token,
             fenced.digest_sha256,
             fenced.manifest,
-            prepared.digest,
-            marker,
+            retroartifact.digest_metrics(prepared.digest),
+            retroartifact.digest_skipped(prepared.digest),
+            self._expected_marker,
             redactor,
         )
 
@@ -666,10 +741,18 @@ class Launcher:
         """Final state, cleanup, post hooks, release; then the exit (an error for every code but
         0 and an exit by signal)."""
         row = self.row
-        running = row.digest_sha256 is not None
+        running = self.reached_running
 
         def refunded(conn: Any) -> None:
-            conn.execute("DELETE FROM retro_starts WHERE retro_id = ?", (row.id,))
+            # only this attempt's start: attempt 1 owns the retro_starts row, a later attempt its
+            # own retro_resume_starts row (the earlier attempts' rows are never touched)
+            if row.attempt == 1:
+                conn.execute("DELETE FROM retro_starts WHERE retro_id = ?", (row.id,))
+            else:
+                conn.execute(
+                    "DELETE FROM retro_resume_starts WHERE retro_id = ? AND attempt = ?",
+                    (row.id, row.attempt),
+                )
 
         stored = mapped.artifact
 
@@ -697,8 +780,12 @@ class Launcher:
             self._cleanup_agents()  # after the session row: its purge comes first
         if delete_files:
             retrofiles.delete_local(self.gw, self.state_dir, row.id)
-            if row.digest_sha256 is not None:
-                retrofiles.remove_digest(self.gw, self.state_dir, row.id)
+        # todo(#44): PR 2 (resume) must let a canceled resumed attempt remove the stored digest it
+        # validated; today only the step-14 writer owns the removal
+        if mapped.state == "canceled" and self.session is None and self.digest_written:
+            # a retro that ends canceled before a session was recorded has no use for its digest;
+            # a failed or escalated one keeps it until ``retention.digests``, so it can be resumed
+            retrofiles.remove_digest(self.gw, self.state_dir, row.id)
         self._post_hooks(mapped)
         row.release()
         if self.signals.pending:

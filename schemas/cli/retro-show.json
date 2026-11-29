@@ -309,6 +309,20 @@
         }
       ],
       "description": "The agent-spawn agent of an interactive retro (null for headless or before 16a recorded it); always printed, absent in older documents."
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20,
+      "description": "The attempt the row describes (1 to 20); always printed, absent in older documents (1). csession_id, cost_usd, num_turns, outcome, sandbox_active, cleanup and finished_at describe this attempt."
+    },
+    "attempts": {
+      "type": "array",
+      "items": {
+        "$ref": "../defs.json#/$defs/retro_attempt"
+      },
+      "maxItems": 19,
+      "description": "The archived earlier attempts, oldest first; always printed, [] for a retro with one attempt, absent in older documents."
     }
   },
   "required": [

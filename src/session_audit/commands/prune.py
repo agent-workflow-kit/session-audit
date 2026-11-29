@@ -6,7 +6,7 @@ The flow of a real run (``retention`` holds the rules):
    the old ``pruned_sessions`` rows) is skipped with the warning ``ingest_busy`` and the rest runs.
    The lease is released as soon as session retention is done.
 2. ``harness_runs``, final retros with their artifacts and digests, expired digests,
-   ``retro_starts`` and ``retro_sessions``, each in its own transaction.
+   ``retro_starts``, ``retro_resume_starts`` and ``retro_sessions``, each in its own transaction.
 3. Old ``log.jsonl`` entries (rewritten under ``log.lock``), then this run's ``prune`` entry.
 4. ``Store.checkpoint()``: a checkpoint that cannot finish is a retryable exit 12, never
    swallowed. It also runs when a step failed, so the bytes deleted so far leave the disk.
@@ -45,6 +45,7 @@ from ..retention import (
     log_entries,
     plan_sessions,
     retro_agents,
+    retro_resume_starts,
     retro_sessions,
     retro_starts,
     retros,
@@ -144,6 +145,7 @@ def _plan(ctx: Context, directory: str, conn: ReadConnection | None) -> Report:
         harness_runs(conn, None, now, settings, report)
         retros(conn, None, ctx.gateway, directory, now_ms, settings, report)
         retro_starts(conn, now, settings, report, apply=False)
+        retro_resume_starts(conn, now, settings, report, apply=False)
         retro_sessions(conn, None, roots, now_ms, report)
         retro_agents(conn, None, now_ms, report)
         log_entries(LogWriter(ctx.gateway, directory), now, settings, report, apply=False)
@@ -182,6 +184,8 @@ def _apply(ctx: Context, store: Store, report: Report) -> None:
     try:
         with store.transaction() as conn:
             retro_starts(conn, now, settings, report, apply=True)
+        with store.transaction() as conn:
+            retro_resume_starts(conn, now, settings, report, apply=True)
         retro_sessions(store.conn, store.transaction, roots, now_ms(), report)
         retro_agents(store.conn, store.transaction, now_ms(), report)
     finally:

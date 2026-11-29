@@ -1730,7 +1730,7 @@ Examples (copy):
 ```
 
 ```json
-{"tool": "session-audit", "hook": "pre-retro", "object_type": "retro", "object_id": "ra-abcdefgh", "event_id": "ev-abcdefghijklmnopqrstuvwxyz", "labels": [], "scope": {"sessions": [], "labels": [], "project": null, "since": "7d", "until": null, "kind": null, "outcome": null}, "sessions": 3, "digest_bytes": 41200, "items": 180, "skill": "session-audit:audit", "model": null, "key": "0000000000000000000000000000000000000000000000000000000000000000", "max_turns": 12, "timeout_seconds": 1200, "mode": "interactive"}
+{"tool": "session-audit", "hook": "pre-retro", "object_type": "retro", "object_id": "ra-abcdefgh", "event_id": "ev-abcdefghijklmnopqrstuvwxyz", "labels": [], "scope": {"sessions": [], "labels": [], "project": null, "since": "7d", "until": null, "kind": null, "outcome": null}, "sessions": 3, "digest_bytes": 41200, "items": 180, "skill": "session-audit:audit", "model": null, "key": "0000000000000000000000000000000000000000000000000000000000000000", "max_turns": 12, "timeout_seconds": 1200, "mode": "interactive", "attempt": 1}
 ```
 
 The first is an excerpt of a Retro object (the other members as today). In the `pre-retro` payload of an interactive run, `max_turns` keeps its type and carries `retro.max_turns` as today, but no turn bound is passed or enforced; a hook that gates spend reads `mode` (design.md, Interactive retro, Decided). The `validate` warning `agent_spawn_too_old` is described under `validate`.

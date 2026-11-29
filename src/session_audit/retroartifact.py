@@ -23,7 +23,7 @@ import re
 import sqlite3
 import stat as statmod
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -46,6 +46,8 @@ __all__ = [
     "VALIDATION_REASONS",
     "ArtifactContext",
     "bundled_marker",
+    "digest_metrics",
+    "digest_skipped",
     "validate_and_store_artifact",
     "write_artifact",
 ]
@@ -108,7 +110,11 @@ class ArtifactContext:
     run_token: str
     digest_sha256: str
     manifest: Mapping[str, Any]
-    digest: DigestResult
+    # The tool-written numbers and rows the stored envelope carries, as values: a run computes them
+    # from its in-memory digest (``digest_metrics``, ``digest_skipped``), a resume reads the same
+    # values back from ``context.json``, so both validate through one code path (#44).
+    metrics: Mapping[str, int | float]
+    skipped: Sequence[Mapping[str, str]]
     expected_marker: Callable[[], str | None]
     redactor: Callable[[], redact.Redactor]
 
@@ -385,7 +391,14 @@ class _Text:
 # --- the tool-written parts --------------------------------------------------------------------
 
 
-def _metrics(digest: DigestResult) -> dict[str, int | float]:
+def digest_skipped(digest: DigestResult) -> list[dict[str, str]]:
+    """The ``skipped`` rows the stored envelope (and the run context) carry."""
+    return [{"session_id": s.session_id, "reason": s.reason} for s in digest.skipped]
+
+
+def digest_metrics(digest: DigestResult) -> dict[str, int | float]:
+    """The ``metrics`` map the stored envelope (and the run context) carry: a null metric has no
+    key."""
     found: dict[str, int | float] = {}
 
     def add(ref: str, metrics: Metrics) -> None:
@@ -458,9 +471,11 @@ def _validate(collected: Collected, context: ArtifactContext) -> Mapped:
         }
         for c in candidates
     ]
-    skipped = [{"session_id": s.session_id, "reason": s.reason} for s in context.digest.skipped]
     envelope = encode_artifact(
-        stored, skipped, dict(context.manifest["coverage"]), _metrics(context.digest)
+        stored,
+        [dict(row) for row in context.skipped],
+        dict(context.manifest["coverage"]),
+        dict(context.metrics),
     )
     if len(envelope.encode("utf-8")) > MAX_ARTIFACT_BYTES:
         raise _invalid()

@@ -29,6 +29,7 @@ from .m800_initial_schema import MIGRATION as M800
 from .m4000_interactive_retro import MIGRATION as M4000
 from .m4200_retro_publish import MIGRATION as M4200
 from .m4300_record_enrichment import MIGRATION as M4300
+from .m4400_retro_resume import MIGRATION as M4400
 from .m4500_rollups import MIGRATION as M4500
 
 MIGRATIONS: tuple[Migration, ...] = (
@@ -48,6 +49,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     M4200,
     # #43 record enrichment: 4300
     M4300,
+    # #44 retro resume: 4400
+    M4400,
     # #45: 4500
     M4500,
 )

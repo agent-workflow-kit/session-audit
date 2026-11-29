@@ -14,11 +14,17 @@ log entry after the commit (hash-only fields: ids, hashes, closed tokens and cou
 States written here and what recovery (#27) must handle (a crash or an exit between two writes
 leaves exactly one of them; the lease columns stay set until ``Retro.release``):
 
-``digesting``   row inserted, no files, no session: delete_local, final ``failed/runner_lost``.
-``running``     ``retro_starts`` row, ``run_token`` and ``digest_sha256`` stored, files written or
-                being written, a claude-session session maybe launched: ``csession_id`` is set once
-                ``start`` returned (``retro_sessions`` row ``pending`` in the same transaction);
-                recovery stops the run by that id and cleans up, or just deletes the local files.
+``digesting``   row inserted; step 14 then writes ``digests/<id>/`` (``digest.md``,
+                ``manifest.json``, ``context.json``) and, once the files exist, the identity columns
+                ``run_token``, ``digest_sha256`` and ``context_sha256``; no session yet. A crash
+                here leaves a row that housekeeping ends ``failed/runner_lost``; the digest stays
+                until its retention expires.
+``running``     the ``retro_starts`` row is inserted and step 15 writes ``prompts/<id>/``; the
+                files of step 14 and the identity columns are already there (``running`` does not
+                write them). A claude-session session may be launched: ``csession_id`` is set
+                once ``start`` returned (``retro_sessions`` row ``pending`` in the same
+                transaction); recovery stops the run by that id and cleans up, or just deletes the
+                local files.
 ``validating``  the session ended and was collected; the artifact check (``retroartifact``) runs.
 final states    ``done`` (the artifact check), ``failed``, ``escalated``, ``canceled``:
                 ``finished_at`` set. The lease stays held (and renewed) until cleanup and the post
@@ -104,6 +110,7 @@ class Retro:
         key: str,
         again_of: str | None,
         mode: str = "headless",
+        attempt: int = 1,
     ) -> None:
         self.ctx = ctx
         self.store = store
@@ -112,6 +119,7 @@ class Retro:
         self.key = key
         self.again_of = again_of
         self.mode = mode
+        self.attempt = attempt  # the attempt the row describes (1 until ``retro resume``, #44)
         self.agent_id: str | None = None
         self.digest_sha256: str | None = None
         self.csession_id: str | None = None
@@ -186,6 +194,7 @@ class Retro:
             findings=findings,
             candidates=candidates,
             mode=self.mode,
+            attempt=self.attempt,
         )
 
     def set_columns(self, columns: Mapping[str, Any]) -> None:
@@ -194,6 +203,8 @@ class Retro:
         names = ", ".join(f"{name} = ?" for name in columns)
         with self.store.transaction() as conn:
             self.lease.guarded_update(conn, names, tuple(columns.values()))
+        if "digest_sha256" in columns:
+            self.digest_sha256 = columns["digest_sha256"]
         if "cost_usd" in columns:
             self.cost_usd = columns["cost_usd"]
 
@@ -218,6 +229,7 @@ class Retro:
             candidates=candidates,
             cost_usd=self.cost_usd,
             mode=self.mode,
+            attempt=self.attempt,
         )
         for line in hooks.warning_text(
             hooks.run_hooks(gw, settings, payload, cancel=cancel), hooks.POST_RETRO
@@ -230,6 +242,7 @@ class Retro:
                 retro_id=self.id,
                 failure_reason=reason or "",
                 csession_id=csid if is_csession_id(csid) else None,
+                attempt=self.attempt,
             )
             for line in hooks.warning_text(
                 hooks.run_hooks(gw, settings, failure, cancel=cancel), hooks.POST_ATTENTION

@@ -77,6 +77,12 @@
                   "type": "null"
                 }
               ]
+            },
+            "attempt": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20,
+              "description": "The attempt that ended failed; always sent, absent in older documents."
             }
           },
           "required": [

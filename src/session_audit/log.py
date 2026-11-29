@@ -107,6 +107,8 @@ class PruneTables(_Closed):
     digests: _Count
     log_entries: _Count
     retro_starts: _Count
+    retro_resume_starts: _Count = 0  # optional in the schema: an older entry has none
+    retro_attempts: _Count = 0  # optional in the schema: an older entry has none
     retro_sessions: _Count
     retro_agents: _Count = 0  # optional in the schema: an older entry has none
     pruned_sessions: _Count
@@ -139,6 +141,7 @@ class RetroStateEntry(_Closed):
     findings: Annotated[int, Field(strict=True, ge=0, le=50)] | None
     candidates: Annotated[int, Field(strict=True, ge=0, le=20)] | None
     mode: Literal["headless", "interactive"] = "headless"  # always written
+    attempt: Annotated[int, Field(strict=True, ge=1, le=20)] = 1  # always written (#44)
 
 
 class RetroDeleteEntry(_Closed):
