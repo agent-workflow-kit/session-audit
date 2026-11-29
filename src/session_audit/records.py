@@ -42,8 +42,8 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from . import asversion, rrversion
-from .derive import format_ms
 from .csversion import Presence, VersionCheck
+from .derive import format_ms
 from .gateway import CallResult, CallStatus, Gateway
 from .harness import (
     FUTURE_SLACK,
@@ -1181,7 +1181,7 @@ def collect(gateway: Gateway, store: Store, settings: Settings, deadline: float)
     return counts
 
 
-# --- the query-time join (interface, Record enrichment, The join; design E2, E9, E17, E19) ----------
+# --- the query-time join (interface, Record enrichment, The join; design E2, E9, E17, E19) ------
 
 SESSION_ID = "session_id"
 CSESSION_ID = "csession_id"
@@ -1313,9 +1313,7 @@ def match_agent(index: RecordIndex, session_id: str, csession_id: str | None) ->
     return _rank(_joined(direct, linked, SESSION_ID, CSESSION_ID), index.agent_updated)
 
 
-def match_review(
-    index: RecordIndex, agent: Match | None, csession_id: str | None
-) -> Match | None:
+def match_review(index: RecordIndex, agent: Match | None, csession_id: str | None) -> Match | None:
     """The review of a session: by the matched agent's id, or by the snapshot's ``csession_id``
     (never the matched agent's, and not when the review names a different agent)."""
     direct = index.review_by_agent.get(agent.record_id, set()) if agent is not None else set()
@@ -1461,9 +1459,7 @@ def _slot(
 
 def empty_records() -> dict[str, Any]:
     """The ``records`` object while no source is listed."""
-    return {
-        name: _slot(RecordIndex(), source, None, None) for source, name in SLOT_NAMES.items()
-    }
+    return {name: _slot(RecordIndex(), source, None, None) for source, name in SLOT_NAMES.items()}
 
 
 def records_for(
@@ -1503,9 +1499,7 @@ def store_records(conn: sqlite3.Connection | None, listed: Iterable[str]) -> dic
     listed or never ran."""
     out: dict[str, Any] = {}
     for source, name in SLOT_NAMES.items():
-        found = (
-            _collected(conn, source) if conn is not None and source in set(listed) else {}
-        )
+        found = _collected(conn, source) if conn is not None and source in set(listed) else {}
         state = found.get("state")
         out[name] = {
             "state": state if state in COLLECTION_STATES else None,

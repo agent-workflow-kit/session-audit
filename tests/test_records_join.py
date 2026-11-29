@@ -36,9 +36,7 @@ def gw(monkeypatch: pytest.MonkeyPatch) -> TickGateway:
 
 
 @pytest.fixture
-def home(
-    gw: TickGateway, capsys: pytest.CaptureFixture[str], _private_environment: Path
-) -> Path:
+def home(gw: TickGateway, capsys: pytest.CaptureFixture[str], _private_environment: Path) -> Path:
     corpus = Corpus(_private_environment)
     from .eventhelp import message
 
@@ -289,9 +287,7 @@ def test_agent_via_csession_id_needs_the_snapshot_and_lists_no_runs(
     assert slot["record"]["runs"] == [] and slot["record"]["run_count"] == 1
 
 
-def test_agent_via_both(
-    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_agent_via_both(home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]) -> None:
     configure(home, BOTH)
     add_agent(home, A1, csession=C1, claude=S1)
     add_snapshot(home, C1, [S1])
@@ -540,9 +536,7 @@ def test_golden_show_with_both_records(
 # --- usage --------------------------------------------------------------------------------------
 
 
-def usage(
-    capsys: pytest.CaptureFixture[str], gw: ClockedGateway, *argv: str
-) -> dict[str, Any]:
+def usage(capsys: pytest.CaptureFixture[str], gw: ClockedGateway, *argv: str) -> dict[str, Any]:
     result = run(capsys, gw, "usage", "--json", *argv)
     assert result.code == 0, result.err
     validate(result.doc, "session-audit/cli/usage.json")
@@ -588,8 +582,9 @@ def test_usage_review_dimensions_combine_and_do_not_null_reported_cost(
     with_day = usage(capsys, gw, "--by", "day,review_state")
     assert {r["key"][1] for r in with_day["rows"]} == {"done", "failed", None}
     # not a splitting dimension: the reported total is exactly what an unsplit view reports
-    assert usage(capsys, gw, "--by", "review_state")["totals"]["cost"] == (
-        usage(capsys, gw, "--by", "entrypoint")["totals"]["cost"]
+    assert (
+        usage(capsys, gw, "--by", "review_state")["totals"]["cost"]
+        == (usage(capsys, gw, "--by", "entrypoint")["totals"]["cost"])
     )
     limited = usage(capsys, gw, "--by", "review_repo", "--limit", "1")
     assert limited["truncated"] is True and len(limited["rows"]) == 1

@@ -111,9 +111,7 @@ def read_store[T](ctx: Context, work: Callable[[sqlite3.Connection | None], T]) 
     return read_consistent(ctx.gateway, ctx.state_path(), work)
 
 
-def freshness(
-    conn: sqlite3.Connection | None, listed: Iterable[str] = ()
-) -> dict[str, Any]:
+def freshness(conn: sqlite3.Connection | None, listed: Iterable[str] = ()) -> dict[str, Any]:
     """The ``store`` object: ``meta.last_ingest_at`` and ``meta.last_complete_ingest_at`` (epoch
     milliseconds, read untyped) as timestamps, null when never set or not a whole number, and
     ``records``, the last stored collection of each source in ``listed`` (``harness.records``;

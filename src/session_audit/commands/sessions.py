@@ -101,9 +101,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
-def print_table(
-    ctx: Context, rows: list[Row], truncated: bool, store: dict[str, Any]
-) -> None:
+def print_table(ctx: Context, rows: list[Row], truncated: bool, store: dict[str, Any]) -> None:
     """One line per session; every stored text goes through ``one_line`` (the sanitizer, once)
     and the line is printed with ``put``."""
     for values, _snapshot in rows:

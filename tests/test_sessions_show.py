@@ -28,7 +28,6 @@ from .ingesthelp import S1, S2, S3, Corpus, TickGateway, ingest, state_dir_of
 from .schemas import validate
 from .storehelp import ClockedGateway
 
-
 NO_RECORDS_STORE = {
     "agent_spawn": {"state": None, "checked_at": None, "last_ok_at": None},
     "review_run": {"state": None, "checked_at": None, "last_ok_at": None},
@@ -159,7 +158,11 @@ def test_no_store_gives_an_empty_listing_and_creates_nothing(
     assert result.doc == {
         "sessions": [],
         "truncated": False,
-        "store": {"last_ingest_at": None, "last_complete_ingest_at": None},
+        "store": {
+            "last_ingest_at": None,
+            "last_complete_ingest_at": None,
+            "records": NO_RECORDS_STORE,
+        },
     }
     assert_golden(result.doc, "sessions-empty")
     assert not state_dir_of(_private_environment).exists()
