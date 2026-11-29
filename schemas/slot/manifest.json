@@ -136,6 +136,20 @@
       "minItems": 1,
       "maxItems": 5,
       "uniqueItems": true
+    },
+    "digest_format": {
+      "type": "integer",
+      "minimum": 4,
+      "description": "The DIGEST_FORMAT the digest was built under. Written from format 4 on; absent in a manifest written under format 3."
+    },
+    "item_kinds": {
+      "type": "array",
+      "items": {
+        "$ref": "../defs.json#/$defs/item_kind"
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "The item kinds this digest format can hold, in the order of interface.md Digest, Items, whether or not the digest has an item of each kind. Written from format 4 on; absent in a manifest written under format 3."
     }
   },
   "required": [
