@@ -142,6 +142,13 @@
               "type": "null"
             }
           ]
+        },
+        "mode": {
+          "enum": [
+            "headless",
+            "interactive"
+          ],
+          "description": "The retro's launch mode; always written."
         }
       },
       "required": [

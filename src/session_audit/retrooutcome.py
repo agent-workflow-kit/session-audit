@@ -29,6 +29,7 @@ from .harness import Invalid, strict_loads
 from .launchplan import retryable
 
 __all__ = [
+    "AGENT_ID",
     "CSID_TOKEN",
     "SIGNAL_EXITS",
     "VALIDATION_REASONS",
@@ -42,9 +43,11 @@ __all__ = [
     "map_exec",
     "map_start",
     "RecoveryStatus",
+    "ShownAgent",
     "parse_forget",
     "parse_outcome",
     "parse_recovery_status",
+    "parse_shown_agent",
     "parse_start",
     "parse_status",
     "single_csession_id",
@@ -56,6 +59,8 @@ _TOKEN = re.compile(r"[a-z][a-z0-9_-]{0,63}", re.ASCII)
 _END_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}", re.ASCII)
 _PROJECT_DIR = re.compile(r"[A-Za-z0-9-]{1,200}", re.ASCII)
 CSID_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])cs-[a-z2-7]{8}(?![A-Za-z0-9_-])", re.ASCII)
+AGENT_ID = re.compile(r"ag-[a-z2-7]{8}", re.ASCII)  # an agent-spawn agent id
+_AGENT_STATUSES = ("launching", "live", "parked", "tearing_down", "torn_down")
 SIGNAL_EXITS = (129, 130, 143)
 _LAUNCH_EXITS = (11, 12, 13)
 VALIDATION_REASONS = (
@@ -267,6 +272,7 @@ class Collected:
     sandbox_active: bool | None
     outcome: str | None
     report: dict[str, Any] | None
+    cwd: str | None = None  # the run's cwd (an interactive run's is re-checked after adoption)
 
 
 def parse_status(text: str, csid: str) -> Collected:
@@ -287,6 +293,7 @@ def parse_status(text: str, csid: str) -> Collected:
         active,
         _optional_token(_need(run, "outcome"), _TOKEN),
         report,
+        run["cwd"] if isinstance(run.get("cwd"), str) else None,
     )
 
 
@@ -478,3 +485,37 @@ def map_exec(
     if code == 15 and outcome.outcome == "killed":  # row 9
         return Mapped("failed", "session_failed", 15, outcome="killed")
     return _call_error()  # row 10
+
+
+# --- agent-spawn ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ShownAgent:
+    """What ``agent-spawn show --no-liveness --json`` says of one agent: its status, its labels and
+    its csession id (None before a session). Nothing else is read."""
+
+    status: str
+    labels: tuple[str, ...]
+    csession_id: str | None
+
+
+def parse_shown_agent(text: str, agent_id: str) -> ShownAgent:
+    """The agent of a ``show`` document for ``agent_id``, or ``Invalid``."""
+    agent = _object(_need(_object(strict_loads(text)), "agent"))
+    if _need(agent, "agent_id") != agent_id:
+        raise Invalid("not this agent")
+    status, csid, labels = (
+        _need(agent, "status"),
+        _need(agent, "csession_id"),
+        _need(agent, "labels"),
+    )
+    if status not in _AGENT_STATUSES or (csid is not None and not is_csession_id(csid)):
+        raise Invalid("bad status or id")
+    if (
+        not isinstance(labels, list)
+        or len(labels) > 1024
+        or not all(isinstance(label, str) for label in labels)
+    ):
+        raise Invalid("labels is not a list of strings")
+    return ShownAgent(status, tuple(labels), csid)

@@ -37,7 +37,7 @@ import pytest
 pytest_plugins = ["pytester"]  # test_helpers.py runs the process guard in a pytest of its own
 
 FAKEBIN = Path(__file__).resolve().parent / "fakebin"
-PROTECTED_PROGRAMS = frozenset({"crontab", "claude", "claude-session"})
+PROTECTED_PROGRAMS = frozenset({"crontab", "claude", "claude-session", "agent-spawn"})
 
 
 class RealToolRefused(AssertionError):

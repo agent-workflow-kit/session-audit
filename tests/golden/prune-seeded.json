@@ -9,6 +9,7 @@
     "harness_runs": 1,
     "log_entries": 1,
     "pruned_sessions": 1,
+    "retro_agents": 0,
     "retro_sessions": 1,
     "retro_starts": 1,
     "retros": 1,

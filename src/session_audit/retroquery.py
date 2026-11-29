@@ -120,7 +120,7 @@ _LIST_COLUMNS = (
     "SELECT r.id, r.key, r.state, r.reason, r.created_at, r.started_at, r.finished_at, "
     "r.scope, r.resolved_scope, r.counts, r.skill, r.model, r.session_map, r.warnings, "
     "r.dropped, r.cost_usd, r.turns, r.sandbox, r.outcome, r.csession_id, r.redacted, "
-    "r.again_of, "
+    "r.again_of, r.mode, "
     f"{SUPERSEDED_SQL} AS superseded, "
     "EXISTS (SELECT 1 FROM retro_artifacts a WHERE a.retro_id = r.id) AS has_artifact, "
     "(SELECT a.summary FROM retro_artifacts a WHERE a.retro_id = r.id) AS summary, "
