@@ -17,8 +17,8 @@ The flow, all or nothing:
    one is exit 12 naming the ids that were deleted), then the ``TRUNCATE`` checkpoint
    (a busy one is a retryable exit 12; it is attempted on every path, a failure included).
 
-``retro_starts`` and ``retro_sessions`` rows are never touched: a pending cleanup of a deleted
-retro goes on in the housekeeping of ``retro run`` and ``prune`` (``retrorecovery``).
+``retro_starts``, ``retro_sessions`` and ``retro_agents`` rows are never touched: a pending
+cleanup of a deleted retro goes on in the housekeeping of ``retro run`` and ``prune`` (``retrorecovery``).
 """
 
 from __future__ import annotations
