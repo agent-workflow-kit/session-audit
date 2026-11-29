@@ -2629,6 +2629,16 @@
           "type": "integer",
           "minimum": 0
         },
+        "agent_records": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Agent record rows removed by their own age or because agent-spawn is not in harness.records; their run rows go with them (printed from the release that adds record enrichment; a reader treats a missing key as 0)."
+        },
+        "review_records": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Review record rows removed by their own age or because review-run is not in harness.records (printed from the release that adds record enrichment; a reader treats a missing key as 0)."
+        },
         "rollups": {
           "type": "integer",
           "minimum": 0,

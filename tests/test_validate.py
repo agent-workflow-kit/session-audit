@@ -1151,22 +1151,156 @@ RECORD_CONFIG = (
 )
 
 
-@pytest.mark.parametrize("flags", [(), ("--probe",)])
-def test_listed_record_sources_are_never_run_by_validate_in_this_release(
-    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path, flags: tuple[str, ...]
+def version_of(program: str, text: str) -> CallResult:
+    return CallResult(CallStatus.EXITED, 0, stdout=f"{program} {text}\n")
+
+
+def good_sources(gw: ValidateGateway) -> None:
+    gw.versions = {
+        "my-as": version_of("agent-spawn", "0.38.3"),
+        "my-rr": version_of("review-run", "0.24.0"),
+    }
+
+
+def test_validate_without_probe_never_starts_a_record_program(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
 ) -> None:
     write_config(home, RECORD_CONFIG)
-    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
-    run = validate(capsys, gw, *flags)
+    good_sources(gw)
+    run = validate(capsys, gw)
     assert run.code == 0
     programs = {call[0] for call in gw.runs}
-    # No record program runs: review-run never, and agent-spawn only for a ``--version`` floor
-    # check (which a later release may add), never any other subcommand.
-    assert not programs & {"review-run", "my-rr"}
-    assert all(call[1:] == ["--version"] for call in gw.runs if call[0] in {"agent-spawn", "my-as"})
+    assert not programs & {"review-run", "my-rr", "agent-spawn", "my-as"}
     assert "claude-session" in programs  # not vacuous: validate did run its own program
     assert not [c for c in run.doc["checks"] if "record" in c["name"]]
     assert "records_unusable" not in run.doc["warnings"]
+
+
+def test_probe_runs_only_the_version_of_each_listed_source(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, RECORD_CONFIG)
+    good_sources(gw)
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, "--probe")
+    assert run.code == 0
+    record_calls = [c for c in gw.runs if c[0] in {"my-as", "my-rr", "agent-spawn", "review-run"}]
+    assert sorted(record_calls) == [["my-as", "--version"], ["my-rr", "--version"]]
+    assert [t for p, t in gw.run_timeouts if p in {"my-as", "my-rr"}] == [10.0, 10.0]
+    assert check_of(run.doc, "probe_records") == {
+        "name": "probe_records",
+        "ok": True,
+        "reason": None,
+    }
+    assert "records_unusable" not in run.doc["warnings"]
+    validate_schema(run.doc, SCHEMA)
+
+
+def test_probe_records_is_only_present_when_a_source_is_listed(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, "--probe")
+    assert "probe_records" not in [c["name"] for c in run.doc["checks"]]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,  # absent
+        version_of("agent-spawn", "0.37.9"),  # below the floor
+        version_of("agent-spawn", "0.0.0"),  # a source tree
+        version_of("somebody-else", "9.9.9"),  # not agent-spawn
+        CallResult(CallStatus.EXITED, 3),  # failed
+        CallResult(CallStatus.TIMEOUT),
+    ],
+)
+def test_an_unusable_source_under_probe_is_only_the_warning(
+    capsys: pytest.CaptureFixture[str],
+    gw: ValidateGateway,
+    home: Path,
+    answer: CallResult | None,
+) -> None:
+    write_config(home, "harness: {records: [agent-spawn], agent_spawn_cmd: my-as}\n")
+    gw.versions = {
+        "my-as": answer or CallResult(CallStatus.SPAWN_FAILED, detail="scripted missing")
+    }
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, "--probe")
+    assert run.code == 0 and run.doc["ok"] is True
+    assert check_of(run.doc, "probe_records")["ok"] is True
+    assert "records_unusable" in run.doc["warnings"]
+    validate_schema(run.doc, SCHEMA)
+
+
+def test_the_review_run_floor_is_its_own(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, "harness: {records: [review-run], review_run_cmd: my-rr}\n")
+    gw.versions = {"my-rr": version_of("review-run", "0.23.9")}
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, "--probe")
+    assert run.code == 0 and "records_unusable" in run.doc["warnings"]
+
+
+def test_a_probe_prints_nothing_a_source_printed(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, "harness: {records: [agent-spawn], agent_spawn_cmd: my-as}\n")
+    gw.versions = {
+        "my-as": CallResult(
+            CallStatus.EXITED, 0, stdout="agent-spawn 0.38.3\nSECRET-TEXT", stderr="SECRET-TEXT"
+        )
+    }
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, "--probe")
+    assert "SECRET-TEXT" not in run.out + run.err
+
+
+@pytest.mark.parametrize("state", ["absent", "too_old", "failed"])
+def test_a_stored_bad_state_warns_without_starting_anything(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path, state: str
+) -> None:
+    write_config(home, RECORD_CONFIG)
+    set_meta(home, "records.review-run", json.dumps({"state": state}))
+    run = validate(capsys, gw)
+    assert run.code == 0 and "records_unusable" in run.doc["warnings"]
+    assert not {call[0] for call in gw.runs} & {"review-run", "agent-spawn", "my-rr", "my-as"}
+    validate_schema(run.doc, SCHEMA)
+
+
+@pytest.mark.parametrize("stored", ["ok", "partial", "skipped", "garbage"])
+def test_a_usable_or_unreadable_stored_state_does_not_warn(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path, stored: str
+) -> None:
+    write_config(home, RECORD_CONFIG)
+    value = "{not json" if stored == "garbage" else json.dumps({"state": stored})
+    set_meta(home, "records.review-run", value)
+    assert "records_unusable" not in validate(capsys, gw).doc["warnings"]
+
+
+def test_a_bad_state_of_a_source_that_is_not_listed_does_not_warn(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, "harness: {records: [agent-spawn]}\n")
+    set_meta(home, "records.review-run", json.dumps({"state": "failed"}))
+    assert "records_unusable" not in validate(capsys, gw).doc["warnings"]
+
+
+def test_a_store_before_migration_4300_validates_with_listed_sources(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, RECORD_CONFIG)
+    make_store(home)
+    conn = connect(home)
+    for table in ("agent_record_runs", "agent_records", "review_records"):
+        conn.execute(f"DROP TABLE {table}")
+    conn.execute("DELETE FROM schema_migrations WHERE number = 4300")
+    conn.commit()
+    conn.close()
+    run = validate(capsys, gw)
+    assert run.code == 0, run.err
+    assert "migration_pending" in run.doc["warnings"]
 
 
 def test_an_unsafe_config_with_record_sources_runs_none_of_them(
@@ -1177,6 +1311,8 @@ def test_an_unsafe_config_with_record_sources_runs_none_of_them(
     run = validate(capsys, gw, "--probe")
     assert run.code == 12
     assert {call[0] for call in gw.runs} == {"claude-session"}  # unsafe: only the default runs
+    assert check_of(run.doc, "probe_records")["ok"] is True  # nothing is run, nothing fails
+    assert "records_unusable" not in run.doc["warnings"]
 
 
 def test_an_invalid_records_value_is_config_invalid(
@@ -1187,6 +1323,18 @@ def test_an_invalid_records_value_is_config_invalid(
     assert run.code == 2
     assert reasons(run.doc)["config"] == "config_invalid"
     assert not {call[0] for call in gw.runs} & {"review-run", "agent-spawn", "my-rr", "my-as"}
+
+
+def test_an_invalid_config_under_probe_prints_no_probe_records_and_runs_no_record_program(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    write_config(home, "harness: {records: [agent-spawn], agent_spawn_cmd: my-as, bogus: 1}\n")
+    good_sources(gw)
+    gw.kinds = CallResult(CallStatus.EXITED, 0, stdout=json.dumps(kinds_doc()))
+    run = validate(capsys, gw, "--probe")
+    assert run.code == 2
+    assert "probe_records" not in [c["name"] for c in run.doc["checks"]]
+    assert not {call[0] for call in gw.runs} & {"agent-spawn", "my-as", "review-run", "my-rr"}
 
 
 def test_a_safe_config_runs_its_own_claude_session_command(

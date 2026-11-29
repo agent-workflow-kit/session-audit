@@ -340,7 +340,7 @@ def now_ms(env: Env) -> int:
 
 
 def settings(sessions: timedelta = 400 * DAY) -> retention.Settings:
-    return retention.Settings(sessions, 180 * DAY, 7 * DAY, 90 * DAY, (), ZoneInfo("UTC"))
+    return retention.Settings(sessions, 180 * DAY, 7 * DAY, 90 * DAY, (), ZoneInfo("UTC"), ())
 
 
 def prune(env: Env, cfg: retention.Settings | None = None, *, batch: int = 2000) -> Report:

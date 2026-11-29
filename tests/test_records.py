@@ -1315,3 +1315,55 @@ def test_a_list_over_the_output_cap_is_failed_not_truncated(
     run = ingest(capsys, Recording())
     assert run.code == 0 and run.doc["records"]["agent_spawn"]["state"] == "failed"
     assert scalar(_private_environment, "SELECT COUNT(*) FROM agent_records") == 0
+
+
+def test_a_capped_agent_table_recovers_as_prune_removes_old_rows(
+    gw: Script, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from session_audit import retention
+
+    monkeypatch.setattr(records, "ROW_CAP", 2)
+    publish_many(gw, 2)
+    collect(gw, store)
+    publish_many(gw, 3)
+    assert collect(gw, store).agent_spawn.state == "partial"
+    stored = rows(store)
+    assert len(stored) == 2
+    old = NOW_MS - 401 * DAY_MS
+    store.conn.execute(
+        "UPDATE agent_records SET updated_at = ? WHERE agent_id = ?", (old, stored[0])
+    )
+    store.conn.commit()
+    day = timedelta(days=400)
+    config = retention.Settings(day, day, day, day, (), ZoneInfo("UTC"), ("agent-spawn",))
+    retention.record_rows(store.conn, store.transaction, NOW_MS, config, retention.Report())
+    assert rows(store) == [stored[1]]
+    gw.listing = list_doc([e for e in gw.listing["agents"] if e["agent_id"] != stored[0]])
+    counts = collect(gw, store)
+    assert counts.agent_spawn.state == "ok" and len(rows(store)) == 2
+
+
+def test_collect_and_prune_agree_at_the_cutoff(gw: Script, store: Store) -> None:
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from session_audit import retention
+
+    at = (NOW - timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    older = (NOW - timedelta(days=400, milliseconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    gw.listing = list_doc(
+        [entry(1, updated=at, created=at), entry(2, updated=older, created=older)]
+    )
+    gw.shows[aid(1)] = shown(1, updated=at, created=at)
+    gw.shows[aid(2)] = shown(2, updated=older, created=older)
+    collect(gw, store)
+    assert rows(store) == [aid(1)]  # the entry at the cutoff is stored, one ms older is not
+    day = timedelta(days=400)
+    config = retention.Settings(day, day, day, day, (), ZoneInfo("UTC"), ("agent-spawn",))
+    report = retention.Report()
+    retention.record_rows(store.conn, store.transaction, NOW_MS, config, report)
+    assert report.tables["agent_records"] == 0  # prune deletes nothing collect stored
+    assert rows(store) == [aid(1)]
