@@ -137,8 +137,14 @@ redaction:
 # Default: no hooks.
 hooks: {}
 # hooks:
+#   pre-retro:           # exit 0 continue, 13 escalate, anything else vetoes the run
+#     - cmd: "my-gate --stdin-json"
+#       timeout: 30s
 #   post-retro:
 #     - cmd: "my-notifier --stdin-json"
+#       async: true
+#   post-attention:      # reasons: retro_failed, ingest_failing
+#     - cmd: "my-alert --stdin-json"
 #       async: true
 
 # Actor name (me.name) written to log.jsonl. Default: the OS user name, with characters

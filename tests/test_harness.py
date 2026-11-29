@@ -46,6 +46,13 @@ from .ingesthelp import (
 from .schemas import validate
 from .storehelp import ClockedGateway
 
+# claude-session is not on PyPI, and hard-linked files make its isolated runs fail with
+# unsafe_path, so the hint is the git URL with --link-mode=copy (the README shows the same line).
+INSTALL_HINT = (
+    "Install it with: uv tool install --link-mode=copy "
+    "git+https://github.com/agent-workflow-kit/claude-session"
+)
+
 CS1, CS2, CS3 = "cs-aaaaaaab", "cs-aaaaaaac", "cs-aaaaaaad"
 UNKNOWN_UUID = "99999999-9999-4999-8999-999999999999"
 NOW = datetime(2026, 6, 1, tzinfo=UTC)  # the clock of the parsing tests
@@ -773,6 +780,7 @@ def test_a_missing_claude_session_with_on_is_exit_12_before_anything_is_read(
     assert run.code == 12
     assert run.doc["error"]["details"] == {"reason": "claude_session_missing", "retryable": False}
     assert scalar(_private_environment, "SELECT count(*) FROM files") == 0
+    assert INSTALL_HINT in run.err
 
 
 @pytest.mark.parametrize(
@@ -792,6 +800,7 @@ def test_an_old_or_unparsable_claude_session_with_on_is_too_old(
     run = ingest(capsys, gw)
     assert run.code == 12 and run.doc["error"]["details"]["reason"] == reason
     assert all(k == "--version" for k in keys(fake))
+    assert INSTALL_HINT in run.err
 
 
 def test_a_failed_version_call_with_on_is_claude_session_error(
