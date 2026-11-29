@@ -20,6 +20,8 @@ Rules (interface.md, Ingest rules 3 and 6):
   for the next run, except a tail longer than 8 MiB, which sets ``skip_to_lf`` and moves the
   offset to the end of file (the next run discards through the next LF first).
 - Budgets are checked between lines and between skip steps with the gateway's monotonic clock.
+- A file with rolled-up rows (``rolled=True``) that grew is never read on from its offset: it is
+  reread from the start (``Reason.ROLLED``), so its buckets are replaced by its events.
 - The file is reread from the start when (dev, inode) changed, its size is below the offset, the
   head hash differs or the tail hash differs (and when forced, or when the stored rules version
   is lower than the current one). The head is the first ``min(4096, offset)`` bytes, rewritten as
@@ -57,6 +59,7 @@ class Reason(enum.Enum):
     TAIL = "tail"  # tail hash differs (or the stored tail is inconsistent)
     RULES = "rules"  # stored rules version is lower than the current one
     FORCED = "forced"  # the caller asked (--rebuild)
+    ROLLED = "rolled"  # the file has rolled-up rows and grew: never read on from its offset
 
     @property
     def reread(self) -> bool:
@@ -146,6 +149,7 @@ class IncrementalRead:
         file_budget: timedelta,
         run_deadline: float | None,
         force: bool = False,
+        rolled: bool = False,
     ) -> None:
         self._file = opened.file
         self._gateway = gateway
@@ -161,6 +165,7 @@ class IncrementalRead:
         self._tail = bytearray()
         self._skip = False
         self._pos = 0
+        self._rolled = rolled
         self.reason = self._detect(previous, force)
 
     @property
@@ -188,6 +193,10 @@ class IncrementalRead:
         offset = prev.offset
         if offset < 0 or self._info.st_size < offset:
             return Reason.SHRUNK if offset >= 0 else Reason.HEAD
+        if self._rolled and self._info.st_size > offset:
+            # Lines appended to a file whose events are inside buckets could repeat a key whose
+            # only copy is a bucket: reread from the start so the buckets are replaced.
+            return Reason.ROLLED
         if offset == 0:
             self._skip = prev.skip_to_lf
             return Reason.CONTINUE
@@ -319,6 +328,22 @@ def load_progress(conn: sqlite3.Connection, path: bytes) -> Progress | None:
     )
 
 
+def file_has_rollups(conn: sqlite3.Connection, session_id: str, path: bytes) -> bool:
+    """Whether the stored file at ``path`` has rolled-up rows (``rollups``, migration 4500). The
+    lookup goes through the ``(session_id, file_id)`` index; a store without the table has none."""
+    has = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rollups'"
+    ).fetchone()
+    if has is None:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM rollups WHERE session_id = ? "
+        "AND file_id = (SELECT id FROM files WHERE path = ?) LIMIT 1",
+        (session_id, path),
+    ).fetchone()
+    return row is not None
+
+
 def save_progress(conn: sqlite3.Connection, path: bytes, progress: Progress) -> None:
     """Write the progress columns of ``path`` (insert the row when it is new). Touches no other
     column; call inside the transaction that stores the events of the same lines."""
@@ -374,6 +399,7 @@ __all__ = [
     "Stop",
     "current_rules_version",
     "decode_line",
+    "file_has_rollups",
     "load_progress",
     "run_deadline",
     "save_progress",

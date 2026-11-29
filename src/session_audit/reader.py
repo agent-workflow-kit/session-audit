@@ -60,6 +60,7 @@ class Skip(enum.Enum):
     EXCLUDED = "excluded"  # a retro session's own project directory
     VANISHED = "vanished"  # gone between the listing and the open
     PRUNED = "pruned"  # a pruned session's file that has not changed since
+    CLOSED = "closed"  # a new file of a session with rolled-up totals (#45)
 
 
 @dataclass(frozen=True)
@@ -121,13 +122,14 @@ class AgentMeta:
 class ScanStats:
     """Counters of one run. ``seen`` is every file whose name is a transcript name, whatever
     became of it. ``unsafe``, ``excluded`` and ``vanished`` feed the ingest counts of the same
-    names; ``pruned`` and ``unreadable_dirs`` have no ingest count of their own."""
+    names; ``pruned``, ``closed`` and ``unreadable_dirs`` have no ingest count of their own."""
 
     seen: int = 0
     unsafe: int = 0
     excluded: int = 0
     vanished: int = 0
     pruned: int = 0
+    closed: int = 0
     unreadable_dirs: int = 0
     capped_roots: list[int] = field(default_factory=list)
 
@@ -251,6 +253,7 @@ class Discovery:
         *,
         excluded: Callable[[str], bool],
         pruned_at: Callable[[str], int | None],
+        closed: Callable[[str, bytes], bool] | None = None,
         scan_cap: int = SCAN_CAP,
     ) -> None:
         self.gateway = gateway
@@ -259,6 +262,7 @@ class Discovery:
         self.stats = ScanStats()
         self._excluded = excluded
         self._pruned_at = pruned_at
+        self._closed = closed
         self._cap = scan_cap
 
     def __enter__(self) -> Discovery:
@@ -583,6 +587,16 @@ class Discovery:
             file.close()
             self.stats.pruned += 1
             return Skip.PRUNED
+        if self._closed is not None:
+            try:
+                shut = self._closed(candidate.session_id, candidate.path)
+            except BaseException:
+                file.close()
+                raise
+            if shut:
+                file.close()
+                self.stats.closed += 1
+                return Skip.CLOSED
         try:
             self.gateway.set_blocking(file)
         except BaseException:
@@ -594,6 +608,8 @@ class Discovery:
         """True for a listed file ``open`` would skip as excluded or pruned (judged by the listing
         alone, nothing is counted): it is never part of what a budget stop leaves remaining."""
         if self._excluded(candidate.project_dir):
+            return True
+        if self._closed is not None and self._closed(candidate.session_id, candidate.path):
             return True
         pruned = self._pruned_at(candidate.session_id)
         return pruned is not None and candidate.mtime_ns // 1_000_000 <= pruned
@@ -709,6 +725,31 @@ def store_excluded(store: _HasConn) -> Callable[[str], bool]:
     return excluded
 
 
+def store_closed(store: _HasConn) -> Callable[[str, bytes], bool]:
+    """``closed(session_id, path)``: a file the store does not know (no ``files`` row at ``path``)
+    of a session with ``sessions.rolled_at`` set or any ``rollups`` row. Such a file is skipped
+    (#45, Interplay with the reader): the totals already count what it could add, and counting it
+    again would count twice. A file with a row is never closed: it is reread instead."""
+
+    def closed(session_id: str, path: bytes) -> bool:
+        conn = store.conn
+        if conn.execute("SELECT 1 FROM files WHERE path = ?", (path,)).fetchone() is not None:
+            return False
+        row = conn.execute(
+            "SELECT rolled_at FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if row is not None and row[0] is not None:
+            return True
+        return (
+            conn.execute(
+                "SELECT 1 FROM rollups WHERE session_id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            is not None
+        )
+
+    return closed
+
+
 def store_pruned_at(store: _HasConn) -> Callable[[str], int | None]:
     """The prune time (epoch milliseconds) of a pruned session, else None."""
 
@@ -813,6 +854,7 @@ def open_discovery(
     *,
     excluded: Callable[[str], bool],
     pruned_at: Callable[[str], int | None],
+    closed: Callable[[str, bytes], bool] | None = None,
     paths: Sequence[str] = (),
     scan_cap: int = SCAN_CAP,
 ) -> Discovery:
@@ -834,7 +876,13 @@ def open_discovery(
                 root.handle.close()
         raise
     return Discovery(
-        gateway, opened, filters, excluded=excluded, pruned_at=pruned_at, scan_cap=scan_cap
+        gateway,
+        opened,
+        filters,
+        excluded=excluded,
+        pruned_at=pruned_at,
+        closed=closed,
+        scan_cap=scan_cap,
     )
 
 
@@ -847,5 +895,6 @@ def discover(ctx: Context, paths: Sequence[str] = ()) -> Discovery:
         ctx.settings.transcript_roots,
         excluded=store_excluded(store),
         pruned_at=store_pruned_at(store),
+        closed=store_closed(store),
         paths=paths,
     )

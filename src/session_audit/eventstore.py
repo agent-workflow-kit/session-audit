@@ -46,11 +46,12 @@ from .incremental import (
     Progress,
     Reason,
     Stop,
+    file_has_rollups,
     save_progress,
 )
 from .parser import MAX_BLOCKS, Event, FileFacts, Kind, ParseContext, parse_line
 from .reader import AgentMeta, Candidate, Opened
-from .store import Store
+from .store import Store, has_rollups
 from .textsafe import fix_surrogates
 
 MAX_COPIES = 8  # stored copies per key
@@ -335,7 +336,7 @@ def _write_facts(
     conn.execute(
         "UPDATE files SET parse_errors = ?, unknown_lines = ?, min_ts = ?, max_ts = ?, "
         "last_ts = ?, first_cwd = ?, first_entrypoint = ?, last_version = ?, "
-        "cost_state_usd = ?, cost_invalid = ?, last_read = ?"
+        "cost_state_usd = ?, cost_invalid = ?, last_read = ?, gone_seq = NULL"
         + (", copies_dropped = 0, rereading = 1" if reset else "")
         + " WHERE path = ?",
         (
@@ -472,6 +473,35 @@ def delete_session_rollups(
     return len(rows), sorted({r[1] for r in rows}), done
 
 
+def delete_file_rollups(
+    conn: sqlite3.Connection, session_id: str, file_id: int, limit: int
+) -> tuple[int, bool]:
+    """Delete up to ``limit`` rolled-up rows of one file (``limit`` may be 0): what remains of a
+    reread's batch after its events. Returns the number deleted and whether the file has none
+    left."""
+    rows = conn.execute(
+        "SELECT id FROM rollups WHERE session_id = ? AND file_id = ? ORDER BY id LIMIT ?",
+        (session_id, file_id, max(limit, 0)),
+    ).fetchall()
+    conn.executemany("DELETE FROM rollups WHERE id = ?", [(r[0],) for r in rows])
+    left = conn.execute(
+        "SELECT 1 FROM rollups WHERE session_id = ? AND file_id = ? LIMIT 1", (session_id, file_id)
+    ).fetchone()
+    return len(rows), left is None
+
+
+def delete_file_batch(
+    conn: sqlite3.Connection, session_id: str, file_id: int, limit: int = DELETE_BATCH
+) -> tuple[int, bool]:
+    """One reread batch: the file's events, then (once they are exhausted) its rolled-up rows,
+    sharing ``limit`` rows. Done only when both are exhausted."""
+    count, done = delete_batch(conn, file_id, limit)
+    if done and has_rollups(conn):
+        more, done = delete_file_rollups(conn, session_id, file_id, limit - count)
+        count += more
+    return count, done
+
+
 @dataclass
 class Budget:
     """The budgets of one file: the run deadline and this file's own, on the gateway's
@@ -510,9 +540,11 @@ def delete_old_events(
     clock: Budget,
     *,
     batch: int = DELETE_BATCH,
+    session_id: str | None = None,
 ) -> tuple[bool, int]:
     """Finish a pending deletion for the file at ``path`` (its ``rereading`` is set): batches of at
-    most ``batch`` rows, each its own short transaction with the lease checked, the lease margin
+    most ``batch`` rows (a file's events, then its rolled-up rows when ``session_id`` is given),
+    each its own short transaction with the lease checked, the lease margin
     ensured before it and the budget checked after it. The last batch clears ``rereading``.
     Returns ``(finished, deleted rows)``; not finished means a budget ended the run, and the next
     run resumes (``rereading`` is still set). A crash anywhere between batches is the same."""
@@ -524,7 +556,10 @@ def delete_old_events(
             row = conn.execute("SELECT id FROM files WHERE path = ?", (path,)).fetchone()
             if row is None:
                 return True, deleted
-            count, done = delete_batch(conn, row[0], batch)
+            if session_id is None:
+                count, done = delete_batch(conn, row[0], batch)
+            else:
+                count, done = delete_file_batch(conn, session_id, row[0], batch)
             deleted += count
             if done:
                 conn.execute("UPDATE files SET rereading = 0 WHERE id = ?", (row[0],))
@@ -601,6 +636,10 @@ def _reset(
         file = _file_ref(conn, candidate)
         ensure_identity(conn, candidate, file.file_id, now, meta)
         _write_facts(conn, candidate.path, FileFacts(), now, reset=True)
+        # The file is read again from the start: its session may be rolled up no longer.
+        conn.execute(
+            "UPDATE sessions SET rolled_at = NULL WHERE session_id = ?", (candidate.session_id,)
+        )
 
 
 def _pending_deletion(store: Store, path: bytes) -> bool:
@@ -643,6 +682,7 @@ def read_file(
         file_budget=file_budget,
         run_deadline=run_deadline,
         force=force,
+        rolled=file_has_rollups(store.conn, opened.candidate.session_id, opened.candidate.path),
     )
     candidate = opened.candidate
     result = FileResult(run.reason, None)
@@ -650,7 +690,12 @@ def read_file(
         _reset(store, lease, candidate, meta, run.checkpoint())
     if _pending_deletion(store, candidate.path):
         finished, _ = delete_old_events(
-            store, lease, candidate.path, clock, batch=delete_batch_size
+            store,
+            lease,
+            candidate.path,
+            clock,
+            batch=delete_batch_size,
+            session_id=candidate.session_id,
         )
         if not finished:
             result.stop = clock.hit() or Stop.FILE_BUDGET
@@ -697,6 +742,7 @@ __all__ = [
     "CHUNK_EVENTS",
     "CHUNK_LINES",
     "DELETE_BATCH",
+    "delete_file_rollups",
     "delete_session_rollups",
     "LEASE_MARGIN_SECONDS",
     "MAX_COPIES",
@@ -705,6 +751,7 @@ __all__ = [
     "WriteGuard",
     "dedupe_id",
     "delete_batch",
+    "delete_file_batch",
     "delete_old_events",
     "ensure_identity",
     "event_key",
