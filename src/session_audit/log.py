@@ -221,7 +221,7 @@ class LogWriter:
         path = f"{self._directory}/{name}"
         handle = self._gateway.open_private(path, create=True, append=append)
         try:
-            info = os.fstat(handle.fileno())
+            info = self._gateway.fstat(handle)
             if (
                 not statmod.S_ISREG(info.st_mode)
                 or info.st_uid != self._gateway.uid()
@@ -248,11 +248,10 @@ class LogWriter:
             finally:
                 lock.close()
 
-    @staticmethod
-    def _torn_prefix(log: Any) -> bytes:
+    def _torn_prefix(self, log: Any) -> bytes:
         """A newline when the file does not end with one, so the new entry starts its own line."""
-        size = os.fstat(log.fileno()).st_size
-        if size and os.pread(log.fileno(), 1, size - 1) != b"\n":
+        size = self._gateway.fstat(log).st_size
+        if size and self._gateway.pread(log, 1, size - 1) != b"\n":
             return b"\n"
         return b""
 
@@ -334,7 +333,7 @@ class LogWriter:
     def _open_existing(self, name: str) -> Any:
         handle = self._gateway.open_private(f"{self._directory}/{name}", create=False)
         try:
-            info = os.fstat(handle.fileno())
+            info = self._gateway.fstat(handle)
             if not statmod.S_ISREG(info.st_mode) or info.st_uid != self._gateway.uid():
                 raise _unwritable(f"{name} is not a regular file of this user")
         except BaseException:

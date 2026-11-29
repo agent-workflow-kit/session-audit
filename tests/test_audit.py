@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -280,6 +282,73 @@ def test_a_lock_that_is_held_is_audit_failed(state: str, monkeypatch: Any) -> No
     finally:
         held.close()
     assert not (Path(state) / "audit.jsonl").exists() or not records(state)
+
+
+def test_the_umask_is_held_only_around_the_two_opens_never_across_the_lock_wait(
+    state: str,
+) -> None:
+    class Tracking(ClockedGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.depth = 0
+            self.opened: list[int] = []
+            self.locked: list[int] = []
+
+        @contextlib.contextmanager
+        def umask(self, mask: int) -> Iterator[None]:
+            self.depth += 1
+            try:
+                with super().umask(mask):
+                    yield
+            finally:
+                self.depth -= 1
+
+        def open_private(self, *args: Any, **kwargs: Any) -> Any:
+            self.opened.append(self.depth)
+            return super().open_private(*args, **kwargs)
+
+        def lock_exclusive(self, handle: Any, timeout: float) -> bool:
+            self.locked.append(self.depth)
+            return super().lock_exclusive(handle, timeout)
+
+    gateway = Tracking()
+    AuditWriter(gateway, state).outcome(fields(), "ok", None)
+    assert gateway.opened == [1, 1] and gateway.locked == [0]
+
+
+def deep(state: str, kind: str = "tail") -> None:
+    path = Path(state) / "audit.jsonl"
+    path.write_text("[" * 50000 + "\n", encoding="ascii")
+    path.chmod(0o600)
+
+
+def test_a_deeply_nested_tail_is_skipped_not_a_crash(state: str) -> None:
+    deep(state)
+    assert AuditWriter(ClockedGateway(), state).outcome(fields(), "ok", None) is None
+    assert records_tail(Path(state) / "audit.jsonl")["seq"] == 1
+
+
+def test_a_deeply_nested_line_in_the_scan_is_skipped(state: str) -> None:
+    path = Path(state) / "audit.jsonl"
+    good = render({"v": 1, "seq": 4, "ts": "2026-01-01T00:00:00.000Z", **RECOVERY,
+                   "result": "ok", "changed": True, "reason": None})  # fmt: skip
+    path.write_text(good + "\n" + ("[" * 50000 + "\n") * 3, encoding="ascii")
+    path.chmod(0o600)
+    AuditWriter(ClockedGateway(), state).outcome(fields(), "ok", None)
+    assert records_tail(path)["seq"] == 5
+
+
+def test_an_unexpected_error_of_the_append_is_audit_failed_and_an_outcome_returns_it(
+    state: str,
+) -> None:
+    class Broken(ClockedGateway):
+        def lock_exclusive(self, handle: Any, timeout: float) -> bool:
+            raise RecursionError("boom")
+
+    writer = AuditWriter(Broken(), state)
+    with pytest.raises(AuditFailed):
+        writer.attempted(fields())
+    assert isinstance(writer.outcome(fields(), "ok", None), AuditFailed)
 
 
 # --- the shape: the code accepts a subset of the schema ------------------------------------------

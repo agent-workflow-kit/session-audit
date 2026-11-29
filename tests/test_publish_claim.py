@@ -206,7 +206,9 @@ def test_the_rebuild_error_leaves_nothing_stored(store: Store) -> None:
     assert rows(store) == []
 
 
-def test_a_pair_published_meanwhile_rolls_everything_back(store: Store) -> None:
+def test_a_pair_published_meanwhile_commits_the_resolutions_and_claims_nothing(
+    store: Store,
+) -> None:
     insert_dead(store, "pb-aaaaaaaa", sent=None)
     resolved = resolution(store, "canceled", "runner_lost")
     insert_dead(
@@ -216,7 +218,8 @@ def test_a_pair_published_meanwhile_rolls_everything_back(store: Store) -> None:
     with pytest.raises(publish.AlreadyPublished) as done:
         claim(store, resolutions=resolved)
     assert done.value.row.id == "pb-bbbbbbbb"
-    assert [r["state"] for r in rows(store)] == ["sending", "published"]  # nothing resolved
+    assert [r["state"] for r in rows(store)] == ["canceled", "published"]  # resolved, no claim
+    assert [r.row.id for r in done.value.resolved] == ["pb-aaaaaaaa"]
 
 
 def test_the_claim_waits_at_most_the_busy_budget_for_the_write_lock(
@@ -284,19 +287,64 @@ def test_a_row_that_changed_since_it_was_inspected_is_already_running(store: Sto
     assert rows(store)[0]["lease_pid"] == 7 and len(rows(store)) == 1
 
 
-def test_a_published_dead_file_row_makes_the_pair_already_published(store: Store) -> None:
+def test_a_published_dead_file_row_makes_the_pair_already_published_and_is_persisted(
+    store: Store,
+) -> None:
     insert_dead(store, sent=5, target_type="file")
-    with pytest.raises(publish.AlreadyPublished):
+    with pytest.raises(publish.AlreadyPublished) as done:
         claim(store, target_type="file", resolutions=resolution(store, "published", None))
-    assert rows(store)[0]["state"] == "sending"  # not persisted: nothing was claimed
+    (only,) = rows(store)  # no new row; the dead one is final
+    assert (only["state"], only["reason"], only["lease_pid"]) == ("published", None, None)
+    assert only["finished_at"] is not None
+    assert [r.row.id for r in done.value.resolved] == ["pb-aaaaaaaa"]
 
 
-def test_an_unknown_resolution_blocks_the_claim_until_again_and_rolls_back(store: Store) -> None:
+def test_an_unknown_resolution_blocks_the_claim_and_is_persisted(store: Store) -> None:
     insert_dead(store, sent=5)
-    with pytest.raises(CliError) as caught:
+    with pytest.raises(publish.ClaimRefused) as caught:
         claim(store, resolutions=resolution(store, "unknown", "runner_lost"))
-    assert caught.value.details["reason"] == "previous_unknown"
-    assert rows(store)[0]["state"] == "sending"  # the refusal rolled the resolution back
+    assert caught.value.error.details["reason"] == "previous_unknown"
+    (only,) = rows(store)
+    assert (only["state"], only["reason"]) == ("unknown", "runner_lost")
+    assert [r.row.id for r in caught.value.resolved] == ["pb-aaaaaaaa"]
+
+
+def test_the_daily_limit_still_persists_the_resolution_of_a_dead_row(store: Store) -> None:
+    insert_dead(store, sent=None)
+    insert_dead(
+        store, "pb-cccccccc", state="published", retro_id="ra-bbbbbbbb", lease_pid=None,
+        lease_start=None, lease_expires_at=None, send_started_at=5, created_at=2_000,
+    )  # fmt: skip
+    with pytest.raises(publish.ClaimRefused) as caught:
+        claim(store, per_day=1, resolutions=resolution(store, "canceled", "runner_lost"))
+    assert caught.value.error.details["reason"] == "publish_limit"
+    assert [r["state"] for r in rows(store)] == ["canceled", "published"]
+
+
+def test_resolutions_are_persisted_without_a_claim(store: Store) -> None:
+    insert_dead(store, sent=5)
+    done = publish.persist_resolutions(
+        store, retro_id=RETRO, name="team-chat", day=NOW_DAY,
+        resolutions=resolution(store, "unknown", "runner_lost"),
+    )  # fmt: skip
+    assert [r.row.id for r in done] == ["pb-aaaaaaaa"]
+    (only,) = rows(store)
+    assert (only["state"], only["reason"]) == ("unknown", "runner_lost")
+
+
+def test_persisting_a_row_that_changed_meanwhile_is_already_running_and_stores_nothing(
+    store: Store,
+) -> None:
+    insert_dead(store, sent=5)
+    stale = resolution(store, "unknown", "runner_lost")
+    with store.transaction() as conn:
+        conn.execute("UPDATE retro_publications SET lease_pid = 7, lease_start = 'new'")
+    with pytest.raises(CliError) as caught:
+        publish.persist_resolutions(
+            store, retro_id=RETRO, name="team-chat", day=NOW_DAY, resolutions=stale
+        )
+    assert caught.value.details["reason"] == "already_running"
+    assert rows(store)[0]["state"] == "sending"
 
 
 def test_the_daily_limit_is_checked_inside_the_claim(store: Store) -> None:
@@ -304,9 +352,9 @@ def test_the_daily_limit_is_checked_inside_the_claim(store: Store) -> None:
         store, "pb-cccccccc", state="published", retro_id="ra-bbbbbbbb", lease_pid=None,
         lease_start=None, lease_expires_at=None, send_started_at=5,
     )  # fmt: skip
-    with pytest.raises(CliError) as caught:
+    with pytest.raises(publish.ClaimRefused) as caught:
         claim(store, per_day=1)
-    assert caught.value.details["reason"] == "publish_limit"
+    assert caught.value.error.details["reason"] == "publish_limit"
     assert len(rows(store)) == 1
 
 

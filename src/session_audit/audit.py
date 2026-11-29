@@ -11,7 +11,7 @@ validate is a bug in the caller (``ValueError``).
 The files are opened through ``Gateway.open_private`` (never following a final symlink, mode 0600
 on creation, ``O_APPEND``) and checked with ``fstat``: a regular file of this user with
 ``st_nlink == 1``, else ``AuditFailed``. (``open_private`` opens read-write, which the writer needs
-to read the last record's ``seq``; the design text says ``O_WRONLY``.) An append takes
+to read the last record's ``seq``: the design says ``O_RDWR | O_APPEND``.) An append takes
 ``audit.lock``
 (an exclusive ``flock``, at most ``LOCK_TIMEOUT`` seconds), ends a torn last line, writes the whole
 line, and the first creation of ``audit.jsonl`` also syncs the state directory. ``seq`` is one more
@@ -22,7 +22,6 @@ maximum of a scan of at most 64 MiB; a longer file without a record is ``AuditFa
 from __future__ import annotations
 
 import json
-import os
 import stat as statmod
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Self
@@ -183,21 +182,22 @@ class AuditWriter:
                 created = False
             except FileNotFoundError:
                 created = True
-            with self._gateway.umask(0o077):
-                lock = self._open(LOCK_NAME, append=False)
+            lock = self._open(LOCK_NAME, append=False)
+            try:
+                if not self._gateway.lock_exclusive(lock, LOCK_TIMEOUT):
+                    raise AuditFailed("audit.lock is held by another process")
+                log = self._open(AUDIT_NAME, append=True)
                 try:
-                    if not self._gateway.lock_exclusive(lock, LOCK_TIMEOUT):
-                        raise AuditFailed("audit.lock is held by another process")
-                    log = self._open(AUDIT_NAME, append=True)
-                    try:
-                        self._write(log, fields, sync)
-                    finally:
-                        log.close()
+                    self._write(log, fields, sync)
                 finally:
-                    lock.close()
+                    log.close()
+            finally:
+                lock.close()
             if created:
                 self._sync_directory()
-        except OSError as exc:
+        except AuditFailed:
+            raise
+        except Exception as exc:  # noqa: BLE001 - nothing but AuditFailed may leave the writer
             raise AuditFailed(f"audit.jsonl cannot be written ({type(exc).__name__})") from None
 
     def _sync_directory(self) -> None:
@@ -208,9 +208,12 @@ class AuditWriter:
             handle.close()
 
     def _open(self, name: str, *, append: bool) -> Any:
-        handle = self._gateway.open_private(f"{self._directory}/{name}", create=True, append=append)
+        with self._gateway.umask(0o077):  # held for the open only, never across the lock wait
+            handle = self._gateway.open_private(
+                f"{self._directory}/{name}", create=True, append=append
+            )
         try:
-            info = os.fstat(handle.fileno())
+            info = self._gateway.fstat(handle)
             if (
                 not statmod.S_ISREG(info.st_mode)
                 or info.st_uid != self._gateway.uid()
@@ -231,8 +234,8 @@ class AuditWriter:
             **fields,
         }
         data = (render(record) + "\n").encode("ascii")
-        size = os.fstat(log.fileno()).st_size
-        if size and os.pread(log.fileno(), 1, size - 1) != b"\n":
+        size = self._gateway.fstat(log).st_size
+        if size and self._gateway.pread(log, 1, size - 1) != b"\n":
             data = b"\n" + data  # a torn last line stays on its own line
         view = memoryview(data)
         while view:
@@ -246,12 +249,11 @@ class AuditWriter:
     # --- seq -------------------------------------------------------------------------------
 
     def _next_seq(self, log: Any) -> int:
-        fd = log.fileno()
-        size = os.fstat(fd).st_size
+        size = self._gateway.fstat(log).st_size
         if size == 0:
             return 1
         start = max(0, size - TAIL_BYTES)
-        last = _last_seq(os.pread(fd, size - start, start), whole=start == 0)
+        last = _last_seq(self._gateway.pread(log, size - start, start), whole=start == 0)
         if last is not None:
             return last + 1
         if size > SCAN_LIMIT:
@@ -260,7 +262,7 @@ class AuditWriter:
         offset = 0
         carry = b""
         while offset < size:
-            chunk = os.pread(fd, min(_CHUNK, size - offset), offset)
+            chunk = self._gateway.pread(log, min(_CHUNK, size - offset), offset)
             if not chunk:
                 break
             offset += len(chunk)
@@ -275,7 +277,7 @@ class AuditWriter:
 def _seq_of(line: bytes) -> int | None:
     try:
         doc = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     seq = doc.get("seq") if isinstance(doc, dict) else None
     if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 1:

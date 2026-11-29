@@ -11,6 +11,7 @@ gateway, ``lstat`` and descriptor walks only, never a path that is followed blin
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -480,6 +481,27 @@ def send_file(
         writer = handle.create_exclusive(temporary, 0o600)
     except OSError:
         return SendResult("failed", "write_failed")  # not ours: nothing to remove
+    try:
+        return _write_note(gateway, handle, writer, temporary, final, payload)
+    except BaseException:
+        # A signal (or anything else) mid-send: the temporary name this call created holds the
+        # payload and is removed, never left behind. A note already linked stays (the caller ends
+        # the row ``unknown``, the safe direction).
+        with contextlib.suppress(Exception):
+            writer.close()
+        with contextlib.suppress(Exception):
+            _unlink(handle, temporary)
+        raise
+
+
+def _write_note(
+    gateway: Gateway,
+    handle: DirHandle,
+    writer: Any,
+    temporary: bytes,
+    final: bytes,
+    payload: bytes,
+) -> SendResult:
     try:
         _write_all(writer, payload)
         gateway.fsync_file(writer)

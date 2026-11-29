@@ -67,6 +67,8 @@ class SendGateway(ClockedGateway):
         self.scripted: CallResult | None = None
         self.on_ask: Callable[[], None] | None = None
         self.on_fsync: Callable[[], None] | None = None
+        self.fsyncs = 0
+        self.on_fsync_at: dict[int, Callable[[], None]] = {}  # the nth fsync_file call (1-based)
         self.on_script_lstat: Callable[[], None] | None = None
         self.before_run: Callable[[], None] | None = None
         self.after_run: Callable[[], None] | None = None
@@ -93,6 +95,9 @@ class SendGateway(ClockedGateway):
         return Masked(super().open_root(path))
 
     def fsync_file(self, handle: Any) -> None:
+        self.fsyncs += 1
+        if self.fsyncs in self.on_fsync_at:
+            self.on_fsync_at.pop(self.fsyncs)()
         if self.on_fsync is not None:
             hook, self.on_fsync = self.on_fsync, None
             hook()
@@ -870,7 +875,10 @@ def test_a_crash_during_or_after_a_command_send_is_unknown_and_never_sent_twice(
     details = error(run(capsys, gw, RETRO), 20, "previous_unknown")
     assert len(gw.ran) == sent  # the rerun sent nothing
     first = rows(home)[0]
-    assert (first["state"], first["reason"]) == ("sending", None)  # a refusal resolves nothing
+    # the refusal commits the resolution of the dead row and appends its recovery record
+    assert (first["state"], first["reason"]) == ("unknown", "runner_lost")
+    recovery = [r for r in audit(home) if r["actor"] == "auto:recover"]
+    assert [(r["result"], r["reason"]) for r in recovery] == [("unknown", "runner_lost")]
     out = done(run(capsys, gw, RETRO, "--again"))
     old, new = rows(home)
     assert (old["state"], old["reason"]) == ("unknown", "runner_lost")
@@ -992,6 +1000,19 @@ def test_a_directory_made_unsafe_after_the_confirmation_is_canceled_target_unsaf
     assert list((home / "elsewhere").iterdir()) == []
 
 
+def keep_temp_names(patch: pytest.MonkeyPatch) -> None:
+    """A process that dies leaves its temporary note name behind; the cleanup of a signal that is
+    caught does not run. Make every removal of a temporary name fail while this patch is active."""
+    real_unlink = os.unlink
+
+    def unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        if os.fsdecode(path).startswith(".pb-"):
+            raise PermissionError(1, "operation not permitted")
+        real_unlink(path, *args, **kwargs)
+
+    patch.setattr(os, "unlink", unlink)
+
+
 def test_a_file_crash_before_the_link_resolves_failed_runner_lost_and_clears_the_temp(
     capsys: pytest.CaptureFixture[str],
     gw: SendGateway,
@@ -1006,6 +1027,7 @@ def test_a_file_crash_before_the_link_resolves_failed_runner_lost_and_clears_the
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "link", die)
+        keep_temp_names(patch)
         crash_then_rerun(capsys, gw, home, lambda g: None)
     (stale,) = notes.iterdir()
     assert stale.name.startswith(".pb-") and stale.name.endswith(".tmp")
@@ -1035,6 +1057,7 @@ def test_a_file_crash_after_the_link_resolves_published_by_the_exact_note(
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "link", link_then_die)
+        keep_temp_names(patch)
         crash_then_rerun(capsys, gw, home, lambda g: None)
     first = sorted(p.name for p in notes.iterdir())
     assert len(first) == 2  # the note and its temp name
@@ -1042,6 +1065,15 @@ def test_a_file_crash_after_the_link_resolves_published_by_the_exact_note(
     out = done(run(capsys, gw, RETRO, answer=None))
     assert out["already"] is True
     assert sorted(p.name for p in notes.iterdir()) == [n for n in first if not n.startswith(".")]
+    (resolved,) = rows(home)  # the resolution is committed although nothing was claimed
+    assert (resolved["state"], resolved["reason"], resolved["lease_pid"]) == (
+        "published",
+        None,
+        None,
+    )
+    assert [(r["result"], r["reason"]) for r in audit(home) if r["actor"] == "auto:recover"] == [
+        ("ok", None)
+    ]
     again = done(run(capsys, gw, RETRO, "--again"))
     old, new = rows(home)
     assert (old["state"], old["reason"]) == ("published", None)
@@ -1071,6 +1103,11 @@ def test_a_file_crash_with_a_tampered_note_resolves_unknown(
     (note,) = [p for p in notes.iterdir() if not p.name.startswith(".")]
     note.write_text("edited by someone")
     error(run(capsys, gw, RETRO, answer=None), 20, "previous_unknown")
+    (row,) = rows(home)
+    assert (row["state"], row["reason"]) == ("unknown", "runner_lost")
+    assert [(r["result"], r["reason"]) for r in audit(home) if r["actor"] == "auto:recover"] == [
+        ("unknown", "runner_lost")
+    ]
 
 
 def test_a_file_row_of_a_changed_target_is_unknown_without_touching_the_directory(
@@ -1096,6 +1133,367 @@ def test_a_file_row_of_a_changed_target_is_unknown_without_touching_the_director
     before = sorted(p.name for p in notes.iterdir())
     error(run(capsys, gw, RETRO, answer=None), 20, "previous_unknown")
     assert sorted(p.name for p in notes.iterdir()) == before and list(other.iterdir()) == []
+
+
+# --- R1: the resolutions of dead rows are committed whatever the decision ------------------------
+
+
+def test_a_dry_run_resolves_and_stores_nothing(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    prepare(home)
+    crash_then_rerun(capsys, gw, home, arm_fsync)
+    gw.on_fsync = None
+    done(run(capsys, gw, RETRO, "--dry-run", answer=None))
+    assert rows(home)[0]["state"] == "sending" and audit(home)[-1]["result"] == "attempted"
+
+
+def test_the_daily_limit_still_resolves_a_dead_row_and_records_it(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    prepare(home, cfg("  per_day: 1\n"))
+    add_done(home, OTHER)
+    crash_then_rerun(capsys, gw, home, arm_fsync)  # RETRO: a dead row that never began its send
+    gw.on_fsync = None
+    done(run(capsys, gw, OTHER))  # the one publication of the day
+    error(run(capsys, gw, RETRO), 20, "publish_limit")
+    dead = rows(home)[0]
+    assert (dead["state"], dead["reason"], dead["lease_pid"]) == ("canceled", "runner_lost", None)
+    recovery = [r for r in audit(home) if r["actor"] == "auto:recover"]
+    assert [(r["attempt_id"], r["result"], r["reason"]) for r in recovery] == [
+        (dead["id"], "failed", "runner_lost")
+    ]
+
+
+def test_a_refusal_for_a_live_row_resolves_nothing(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    prepare(home)
+    pid = os.getpid()
+    add_publication(
+        home, state="sending", reason=None, finished_at=None, lease_pid=pid,
+        lease_start=gw.process_start(pid), send_started_at=None,
+        lease_expires_at=int(gw.now().timestamp() * 1000) + 120_000,
+    )  # fmt: skip
+    error(run(capsys, gw, RETRO, answer=None), 20, "already_running")
+    assert rows(home)[0]["state"] == "sending" and audit(home) == []
+
+
+def test_a_note_linked_after_the_inspection_ends_the_run_already_and_sends_nothing(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notes = notes_dir(home)
+    prepare(home, file_cfg(notes))
+    payload = done(run(capsys, gw, RETRO, "--dry-run", answer=None))["payload"].encode()
+    real_link = os.link
+
+    def die(*args: Any, **kwargs: Any) -> None:
+        raise Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", die)
+        crash_then_rerun(capsys, gw, home, lambda g: None)
+    (dead,) = rows(home)
+
+    def holder_links_its_note() -> None:  # the holder, past its lease, finishes after P11
+        note = notes / f"{RETRO}-{dead['id']}.md"
+        note.write_bytes(payload)
+        note.chmod(0o600)
+
+    gw.on_ask = holder_links_its_note
+    out = done(run(capsys, gw, RETRO))
+    assert out["already"] is True and out["publication"]["id"] == dead["id"]
+    assert len(rows(home)) == 1 and rows(home)[0]["state"] == "published"
+    assert [p.name for p in notes.iterdir()] == [f"{RETRO}-{dead['id']}.md"]  # one note, no second
+    assert [(r["result"], r["reason"]) for r in audit(home) if r["actor"] == "auto:recover"] == [
+        ("ok", None)
+    ]
+    assert real_link is os.link
+
+
+def test_the_decision_before_the_claim_is_made_again_and_wins_over_the_confirmed_one(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    prepare(home)
+    crash_then_rerun(capsys, gw, home, arm_before_run)  # a dead command row that began its send
+    gw.before_run = None
+    ran = len(gw.ran)
+    # the human confirms a run that P11 saw as blocked by nothing: with --again it goes on
+    out = done(run(capsys, gw, RETRO, "--again"))
+    assert out["publication"]["state"] == "published" and len(gw.ran) == ran + 1
+
+
+# --- R2, R3, R16, R15, R5, R13 --------------------------------------------------------------------
+
+
+def break_final_write(monkeypatch: pytest.MonkeyPatch, times: int) -> list[str]:
+    """Make the P18 write fail ``times`` times with the store error, then work."""
+    from session_audit import errors as err
+
+    calls: list[str] = []
+    real = retro_publish.publish.finish
+
+    def finish(held: Any, state: str, reason: str | None, ref: str | None) -> bool:
+        if state in ("published", "failed", "unknown") and len(calls) < times:
+            calls.append(state)
+            raise err.CliError(
+                "failed", "store busy", details={"reason": "store_unwritable", "retryable": True}
+            )
+        return real(held, state, reason, ref)
+
+    monkeypatch.setattr(retro_publish.publish, "finish", finish)
+    monkeypatch.setattr(retro_publish, "FINISH_RETRY_SECONDS", 0.0)
+    return calls
+
+
+def test_a_final_write_that_fails_once_is_retried_and_the_run_succeeds(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(home)
+    calls = break_final_write(monkeypatch, 1)
+    out = done(run(capsys, gw, RETRO))
+    assert out["publication"]["state"] == "published" and calls == ["published"]
+    assert rows(home)[0]["state"] == "published" and len(audit(home)) == 2
+
+
+def test_a_final_write_that_keeps_failing_is_publish_unknown_not_a_retryable_store_error(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(home)
+    calls = break_final_write(monkeypatch, 99)
+    result = run(capsys, gw, RETRO)
+    details = error(result, 12, "publish_unknown")
+    assert details["retryable"] is False and details["publication_id"].startswith("pb-")
+    assert len(calls) == retro_publish.FINISH_ATTEMPTS and len(gw.ran) == 1
+    assert "lease_lost" not in result.err + result.out
+    (row,) = rows(home)
+    assert row["state"] == "sending"  # the lease expires and the next run resolves it
+    attempted, outcome = audit(home)
+    assert (attempted["result"], outcome["result"], outcome["reason"]) == (
+        "attempted",
+        "unknown",
+        "runner_lost",
+    )
+
+
+def test_a_final_write_that_keeps_failing_names_the_note_of_a_file_target(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notes = notes_dir(home)
+    prepare(home, file_cfg(notes))
+    break_final_write(monkeypatch, 99)
+    result = run(capsys, gw, RETRO)
+    details = error(result, 12, "publish_unknown")
+    assert f"{notes}/{RETRO}-{details['publication_id']}.md" in result.err
+    assert str(notes) not in result.out and str(notes) not in json.dumps(rows(home))
+    assert str(notes) not in (state_dir_of(home) / "audit.jsonl").read_text()
+
+
+def test_the_unknown_error_of_a_lost_row_names_a_reason_of_the_closed_set() -> None:
+    from session_audit.publishdefs import REASONS_BY_STATE
+
+    error_ = retro_publish.failure_error("unknown", "runner_lost", "pb-m4rq7c2d")
+    assert error_.hint is not None and "unknown/runner_lost" in error_.hint
+    assert "runner_lost" in REASONS_BY_STATE["unknown"]
+    assert "lease_lost" not in REASONS_BY_STATE["unknown"]
+
+
+def test_a_lost_lease_at_the_final_write_of_a_command_is_publish_unknown_without_an_outcome(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    prepare(home)
+    gw.after_run = lambda: steal_lease(home)
+    result = run(capsys, gw, RETRO)
+    details = error(result, 12, "publish_unknown")
+    assert details["retryable"] is False and "lease_lost" not in result.err + result.out
+    assert [r["result"] for r in audit(home)] == ["attempted"]  # no outcome record
+    assert rows(home)[0]["state"] == "sending" and len(gw.ran) == 1
+
+
+def test_a_lost_lease_at_the_final_write_of_a_file_names_the_note_and_has_no_outcome(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    notes = notes_dir(home)
+    prepare(home, file_cfg(notes))
+    gw.on_fsync_at[2] = lambda: steal_lease(
+        home
+    )  # the 1st fsync is the audit record, the 2nd the note
+    result = run(capsys, gw, RETRO)
+    details = error(result, 12, "publish_unknown")
+    assert f"{notes}/{RETRO}-{details['publication_id']}.md" in result.err
+    assert [r["result"] for r in audit(home)] == ["attempted"]
+    assert len(list(notes.iterdir())) == 1  # the note was written
+
+
+def test_a_lease_that_is_held_but_too_short_for_the_send_is_canceled_lease_lost(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(home)
+    monkeypatch.setattr(retro_publish, "SEND_MARGIN_SECONDS", 10_000.0)  # more than any lease
+    details = error(run(capsys, gw, RETRO), 12, "publish_failed")
+    assert details["retryable"] is True and gw.ran == []
+    (row,) = rows(home)
+    assert (row["state"], row["reason"], row["send_started_at"]) == ("canceled", "lease_lost", None)
+    attempted, outcome = audit(home)
+    assert (outcome["result"], outcome["reason"]) == ("failed", "lease_lost")
+    assert attempted["result"] == "attempted"
+
+
+def test_an_attempted_record_whose_sync_fails_gets_a_failed_outcome(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    prepare(home)
+
+    def fail() -> None:
+        raise OSError(5, "I/O error")
+
+    gw.on_fsync = fail  # the line is written, then its sync fails
+    details = error(run(capsys, gw, RETRO), 12, "store_unwritable")
+    assert details["retryable"] is True and gw.ran == []
+    attempted, outcome = audit(home)
+    assert (attempted["result"], outcome["result"], outcome["reason"]) == (
+        "attempted",
+        "failed",
+        "audit_failed",
+    )
+    (row,) = rows(home)
+    assert (row["state"], row["reason"]) == ("canceled", "audit_failed")
+
+
+def test_a_hostile_ref_is_noted_on_stderr_in_human_mode(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(home)
+    monkeypatch.setenv("FAKE_PUBLISH_MODE", 'out:{"ref": "\x1b[2Jbad ref"}')
+    result = run(capsys, gw, RETRO, json_output=False)
+    assert result.code == 0 and "publish_ref_ignored" in result.err
+    assert "\x1b" not in result.err and "bad ref" not in result.err
+
+
+def test_a_failed_outcome_record_warns_on_stderr_even_with_quiet(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit import audit as audit_module
+
+    prepare(home)
+    real = audit_module.AuditWriter._next_seq
+    calls: list[int] = []
+
+    def seq(self: Any, log: Any) -> int:
+        calls.append(1)
+        if len(calls) > 1:  # the second append is the outcome record
+            raise OSError(5, "I/O error")
+        return real(self, log)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(audit_module.AuditWriter, "_next_seq", seq)
+    result = run(capsys, gw, RETRO, "--quiet", json_output=False)
+    assert result.code == 0 and "audit_incomplete" in result.err
+    assert [r["result"] for r in audit(home)] == ["attempted"] and len(gw.ran) == 1
+    assert rows(home)[0]["state"] == "published"
+
+
+def test_audit_incomplete_is_in_the_json_warnings_and_on_stderr(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit import audit as audit_module
+
+    prepare(home)
+    real = audit_module.AuditWriter._next_seq
+    calls: list[int] = []
+
+    def seq(self: Any, log: Any) -> int:
+        calls.append(1)
+        if len(calls) > 1:
+            raise RecursionError("deep")  # not an OSError: it must still end as audit_incomplete
+        return real(self, log)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(audit_module.AuditWriter, "_next_seq", seq)
+    result = run(capsys, gw, RETRO)
+    out = done(result)
+    assert out["warnings"] == ["audit_incomplete"] and "audit_incomplete" in result.err
+    assert out["publication"]["state"] == "published"
+
+
+def test_an_unexpected_error_of_the_attempted_record_sends_nothing(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit import audit as audit_module
+
+    prepare(home)
+
+    def seq(self: Any, log: Any) -> int:
+        raise RecursionError("deep")
+
+    monkeypatch.setattr(audit_module.AuditWriter, "_next_seq", seq)
+    details = error(run(capsys, gw, RETRO), 12, "store_unwritable")
+    assert details["retryable"] is True and gw.ran == []
+    (row,) = rows(home)
+    assert (row["state"], row["reason"]) == ("canceled", "audit_failed")
+
+
+def test_a_tampered_audit_tail_of_deep_json_does_not_break_a_run(
+    capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
+) -> None:
+    prepare(home)
+    path = state_dir_of(home) / "audit.jsonl"
+    path.write_text("[" * 50000 + "\n", encoding="ascii")
+    path.chmod(0o600)
+    out = done(run(capsys, gw, RETRO))
+    assert out["publication"]["state"] == "published" and out["warnings"] == []
+    assert [r["result"] for r in audit_after_garbage(path)] == ["attempted", "ok"]
+
+
+def audit_after_garbage(path: Path) -> list[dict[str, Any]]:
+    lines = path.read_text(encoding="ascii").splitlines()[1:]
+    return [json.loads(line) for line in lines]
+
+
+def test_a_signal_during_a_file_send_names_the_note_and_ends_unknown(
+    capsys: pytest.CaptureFixture[str],
+    gw: SendGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notes = notes_dir(home)
+    prepare(home, file_cfg(notes))
+
+    def signal_during_write(*args: Any, **kwargs: Any) -> None:
+        raise Interrupted(15)
+
+    gw.on_fsync_at[2] = signal_during_write  # the note's sync: after the attempted record's
+    result = run(capsys, gw, RETRO)
+    assert result.code == 143
+    (row,) = rows(home)
+    assert (row["state"], row["reason"]) == ("unknown", "interrupted")
+    assert list(notes.iterdir()) == []  # the temporary note was removed on the way out
+    assert str(notes) in result.err
 
 
 # --- what the records may hold -------------------------------------------------------------------

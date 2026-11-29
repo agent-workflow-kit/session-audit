@@ -122,7 +122,9 @@ class CallResult:
     # direction: not complete).
     stdin_complete: bool = True
     # With ``reap_group``: how many processes were still alive in the child's group when its
-    # leader had exited on its own (they were ended). 0 otherwise.
+    # leader had exited on its own (they were ended). 0 otherwise, and 0 where the member list is
+    # unavailable (no ``/proc``, as on macOS): the stderr note "N process(es) were ended" is then
+    # omitted although the group was ended.
     reaped: int = 0
 
     @property
@@ -388,6 +390,11 @@ class Gateway(Protocol):
 
     def fstat(self, handle: BinaryIO) -> os.stat_result:
         """``fstat`` of an open file: the authority on what was opened."""
+        ...
+
+    def pread(self, handle: BinaryIO, size: int, offset: int) -> bytes:
+        """``pread`` on an open file: up to ``size`` bytes at ``offset``, the file position
+        untouched."""
         ...
 
     def set_blocking(self, handle: BinaryIO) -> None:
@@ -1082,6 +1089,9 @@ class SystemGateway:
 
     def fstat(self, handle: BinaryIO) -> os.stat_result:
         return os.fstat(handle.fileno())
+
+    def pread(self, handle: BinaryIO, size: int, offset: int) -> bytes:
+        return os.pread(handle.fileno(), size, offset)
 
     def set_blocking(self, handle: BinaryIO) -> None:
         os.set_blocking(handle.fileno(), True)

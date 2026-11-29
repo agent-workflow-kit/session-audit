@@ -357,6 +357,9 @@ class FakeGateway:
     def fstat(self, handle: BinaryIO) -> os.stat_result:
         return handle.fake_stat  # type: ignore[attr-defined, no-any-return]
 
+    def pread(self, handle: BinaryIO, size: int, offset: int) -> bytes:
+        raise NotImplementedError("state directory access is tested against real directories")
+
     def set_blocking(self, handle: BinaryIO) -> None:
         handle.fake_blocking = True  # type: ignore[attr-defined]
 

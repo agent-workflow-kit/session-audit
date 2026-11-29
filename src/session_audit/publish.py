@@ -460,11 +460,29 @@ def _already_running(row: Publication, retro_id: str) -> CliError:
 
 
 class AlreadyPublished(Exception):
-    """The claim found the pair published meanwhile (exit 0 ``already``); nothing was stored."""
+    """The claim found the pair published (exit 0 ``already``); no row was inserted. The dead
+    ``sending`` rows it resolved on the way are committed (``resolved``: the caller appends their
+    ``auto:recover`` records)."""
 
-    def __init__(self, row: Publication) -> None:
+    def __init__(self, row: Publication, resolved: tuple[Resolution, ...] = ()) -> None:
         super().__init__(row.id)
         self.row = row
+        self.resolved = resolved
+
+
+class ClaimRefused(Exception):
+    """The claim refused for ``previous_unknown`` or ``publish_limit`` (``error``); no row was
+    inserted. The dead ``sending`` rows it resolved on the way are committed (``resolved``)."""
+
+    def __init__(self, error: CliError, resolved: tuple[Resolution, ...]) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.resolved = resolved
+
+
+# What the decision ends without a claim although the dead rows were looked at: their resolutions
+# are facts about those rows and are committed (interface, Idempotency).
+PERSISTING = ("already", "previous_unknown", "publish_limit")
 
 
 def _pid(held: lease.Lease) -> str:
@@ -486,6 +504,58 @@ class Claimed:
     created_at: int
     again_of: str | None
     resolved: tuple[Resolution, ...]
+
+
+def _resolve_rows(
+    conn: sqlite3.Connection,
+    gateway: Gateway,
+    pair: Pair,
+    resolutions: Mapping[str, Resolution],
+    now: int,
+    retro_id: str,
+) -> list[Resolution]:
+    """Move every dead ``sending`` row of ``pair`` by compare-and-set to the state decided outside
+    the lock (inside the caller's transaction). A row with no resolution, or one that changed since
+    it was inspected, is ``already_running`` (the caller's transaction rolls back)."""
+    applied: list[Resolution] = []
+    for row in dead_rows(gateway, pair):
+        found = resolutions.get(row.id)
+        if (
+            found is None
+            or found.row.lease != row.lease
+            or (found.row.send_started_at != row.send_started_at)
+        ):
+            raise _already_running(row, retro_id)
+        moved = conn.execute(
+            "UPDATE retro_publications SET state = ?, reason = ?, finished_at = ?, "
+            "lease_pid = NULL, lease_start = NULL, lease_expires_at = NULL "
+            "WHERE id = ? AND state = 'sending' AND lease_pid IS ? AND lease_start IS ? "
+            "AND lease_expires_at IS ? AND send_started_at IS ?",
+            (found.state, found.reason, now, row.id, row.lease.pid, row.lease.start,
+             row.lease.expires_ms, row.send_started_at),
+        )  # fmt: skip
+        if moved.rowcount != 1:
+            raise _already_running(row, retro_id)
+        applied.append(found)
+    return applied
+
+
+def persist_resolutions(
+    store: Store,
+    *,
+    retro_id: str,
+    name: str,
+    day: str,
+    resolutions: Mapping[str, Resolution],
+) -> tuple[Resolution, ...]:
+    """Commit the resolutions of the dead ``sending`` rows of a pair when the run ends without a
+    claim (``already``, ``previous_unknown`` or ``publish_limit``): one ``BEGIN IMMEDIATE``
+    transaction, compare-and-set per row; a row that changed since it was inspected is
+    ``already_running`` and nothing is stored. Returns what was moved."""
+    gateway = store.gateway
+    with _busy(store.conn, CLAIM_BUSY_MS), store.transaction() as conn:
+        pair = pair_state(conn, retro_id, name, day)
+        return tuple(_resolve_rows(conn, gateway, pair, resolutions, _now_ms(gateway), retro_id))
 
 
 def claim(
@@ -510,63 +580,53 @@ def claim(
     error ``store_unwritable`` with nothing stored). ``rebuild`` reads the retro again and builds
     the payload (its errors leave nothing stored); the pair is read again; every dead ``sending``
     row is moved by compare-and-set to the state P11 decided (a row P11 did not see, or one that
-    changed since, is ``already_running``); ``refuse`` turns the decision into a refusal (nothing
-    stored: the transaction rolls back, resolutions included); else the row is inserted with a
-    lease. Nothing is sent here."""
+    changed since, is ``already_running`` and everything rolls back). When the decision is
+    ``already``, ``previous_unknown`` or ``publish_limit`` no row is claimed but the resolutions
+    are committed (``AlreadyPublished`` and ``ClaimRefused`` carry them); ``already_running``
+    rolls back; else the row is inserted with a lease. Nothing is sent here."""
     gateway = store.gateway
     holder = lease.identity(gateway)
+    ended: Decision | None = None
+    applied: list[Resolution] = []
+    pid, expires = "", 0  # set when a row is inserted
     with _busy(store.conn, CLAIM_BUSY_MS), store.transaction() as conn:
         basis = rebuild(conn)
         now = _now_ms(gateway)
         pair = pair_state(conn, basis.retro_id, name, day)
-        applied: list[Resolution] = []
-        for row in dead_rows(gateway, pair):
-            found = resolutions.get(row.id)
-            if (
-                found is None
-                or found.row.lease != row.lease
-                or (found.row.send_started_at != row.send_started_at)
-            ):
-                raise _already_running(row, basis.retro_id)
-            moved = conn.execute(
-                "UPDATE retro_publications SET state = ?, reason = ?, finished_at = ?, "
-                "lease_pid = NULL, lease_start = NULL, lease_expires_at = NULL "
-                "WHERE id = ? AND state = 'sending' AND lease_pid IS ? AND lease_start IS ? "
-                "AND lease_expires_at IS ? AND send_started_at IS ?",
-                (found.state, found.reason, now, row.id, row.lease.pid, row.lease.start,
-                 row.lease.expires_ms, row.send_started_at),
-            )  # fmt: skip
-            if moved.rowcount != 1:
-                raise _already_running(row, basis.retro_id)
-            applied.append(found)
+        applied = _resolve_rows(conn, gateway, pair, resolutions, now, basis.retro_id)
         pair = settle(pair, {r.row.id: r for r in applied}, now)
         decision = decide(gateway, pair, again=again, per_day=per_day)
-        if decision.kind == "already" and decision.row is not None:
-            raise AlreadyPublished(decision.row)  # rolls back: nothing is stored or resolved
-        if decision.kind is not None:
-            raise refuse(decision, basis.retro_id)
-        pid = new_id(gateway)
-        expires = now + int(ttl * 1000)
-        try:
-            conn.execute(
-                "INSERT INTO retro_publications (id, retro_id, retro_key, digest_sha256, target, "
-                "target_type, state, reason, payload_sha256, payload_bytes, payload_format, "
-                "target_sha256, include, actor, confirmed, again_of, ref, day, lease_pid, "
-                "lease_start, lease_expires_at, send_started_at, created_at, finished_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'sending', NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, "
-                "?, ?, NULL, ?, NULL)",
-                (pid, basis.retro_id, basis.retro_key, basis.digest_sha256, name, target_type,
-                 basis.payload_sha256, len(basis.payload), PAYLOAD_FORMAT_NUMBER, target_hash,
-                 json.dumps(list(basis.include), separators=(",", ":")), actor, confirmed,
-                 decision.again_of, day, holder.pid, holder.start, expires, now),
-            )  # fmt: skip
-        except sqlite3.IntegrityError:
-            # The unique partial index (the second wall) or a colliding id: never a second send.
-            raise CliError(
-                "refused",
-                "another publication of this retro to this target is in progress",
-                details={"reason": "already_running", "retro_id": basis.retro_id},
-            ) from None
+        if decision.kind in PERSISTING:
+            ended = decision  # leaving the block commits the resolutions
+        elif decision.kind is not None:
+            raise refuse(decision, basis.retro_id)  # already_running: rolls everything back
+        else:
+            pid = new_id(gateway)
+            expires = now + int(ttl * 1000)
+            try:
+                conn.execute(
+                    "INSERT INTO retro_publications (id, retro_id, retro_key, digest_sha256, "
+                    "target, target_type, state, reason, payload_sha256, payload_bytes, "
+                    "payload_format, target_sha256, include, actor, confirmed, again_of, ref, "
+                    "day, lease_pid, lease_start, lease_expires_at, send_started_at, created_at, "
+                    "finished_at) VALUES (?, ?, ?, ?, ?, ?, 'sending', NULL, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, NULL, ?, ?, ?, ?, NULL, ?, NULL)",
+                    (pid, basis.retro_id, basis.retro_key, basis.digest_sha256, name, target_type,
+                     basis.payload_sha256, len(basis.payload), PAYLOAD_FORMAT_NUMBER, target_hash,
+                     json.dumps(list(basis.include), separators=(",", ":")), actor, confirmed,
+                     decision.again_of, day, holder.pid, holder.start, expires, now),
+                )  # fmt: skip
+            except sqlite3.IntegrityError:
+                # The unique partial index (the second wall) or a colliding id: never a second send.
+                raise CliError(
+                    "refused",
+                    "another publication of this retro to this target is in progress",
+                    details={"reason": "already_running", "retro_id": basis.retro_id},
+                ) from None
+    if ended is not None:
+        if ended.kind == "already" and ended.row is not None:
+            raise AlreadyPublished(ended.row, tuple(applied))
+        raise ClaimRefused(refuse(ended, basis.retro_id), tuple(applied))
     held = lease.Lease(
         store,
         lease.PublicationTarget(pid),

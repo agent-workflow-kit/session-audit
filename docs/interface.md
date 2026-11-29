@@ -2191,6 +2191,8 @@ cwd       /
 group     its own process group; ended (SIGTERM, 5 s, SIGKILL) at the timeout, when stdout passes 64 KiB, on a signal,
           and also after the leader exits: members still in the group get SIGTERM (SIGKILL after 5 s); when the leader
           exited 0 the outcome stays published, with a stderr note naming how many members were ended
+          (the count comes from the member list under /proc; where that is unavailable, as on macOS, the group is
+          still ended but the count is 0 and the note is omitted)
 stdout    at most 64 KiB; stderr at most 64 KiB, never printed (with --verbose its first 4 KiB is printed sanitized,
           after the line "command stderr (untrusted):")
 exit 0    with the payload fully written and stdin closed cleanly: published; exit 0 otherwise (a broken pipe, a short
@@ -2267,7 +2269,10 @@ it never sent anything, and a canceled row never carries it (a failed compare-an
 
 the pair is (retro_id, target name); for a pair, at P11 and again inside the claim transaction (P14):
   a sending row whose lease is not live is resolved first and recovery ALWAYS appends an outcome record (actor auto:recover; P11 inspects and hashes outside the write
-  lock, P14 only moves the row by compare-and-set to the state P11 decided):
+  lock, P14 only moves the row by compare-and-set to the state P11 decided). The resolution is committed whenever the decision is
+  already, previous_unknown or publish_limit too, in its own compare-and-set transaction, and the outcome records are appended after
+  that commit (a dead row never stays sending because the run ended without a claim); only already_running, a payload that
+  changed and a store error leave it as it was:
       no send_started_at          -> canceled/runner_lost, and a failed outcome record with reason runner_lost is
                                      appended (the attempted record may be missing: a crash before P16, or between P16
                                      and the compare-and-set of P17)
@@ -2296,9 +2301,9 @@ one BEGIN IMMEDIATE transaction (busy timeout 5 s, else exit 12 store_unwritable
   a unique partial index on (retro_id, target) WHERE state = 'sending' is the second wall
 ```
 
-The audit outcome of a row (Audit) follows its state: `published` is `ok`, `failed` is `failed`, `unknown` is `unknown`. A `canceled` row that has an `attempted` record (interrupted after P16, `target_unsafe` at P17, `lease_lost`) gets a `failed` outcome record with the canceled reason; a `canceled` row with no `attempted` record (a hook veto or escalation, `audit_failed`, an interrupt before P16) gets no audit record. A dead row without `send_started_at` is the one exception: it ends `canceled/runner_lost` and recovery appends a `failed` outcome record with reason `runner_lost` even though an `attempted` record may not precede it (a crash before P16 leaves none, one between P16 and the compare-and-set of P17 leaves one with no outcome). A consumer pairs records by `attempt_id` and ignores an outcome that has no `attempted` record. A recovery record (actor `auto:recover`) carries only the inputs the row stores: `expect_payload`, `pipeline`, `stdin_tty` and `actor_source` are null and `decision_id` is `[]`.
+The audit outcome of a row (Audit) follows its state: `published` is `ok`, `failed` is `failed`, `unknown` is `unknown`. A `canceled` row that has an `attempted` record (interrupted after P16, `target_unsafe` at P17, `lease_lost`) gets a `failed` outcome record with the canceled reason; a `canceled` row with no `attempted` record (a hook veto or escalation, an interrupt before P16) gets no audit record. A row canceled for `audit_failed` gets a `failed` outcome record only as a best effort, when the line of the `attempted` record was written before its sync failed (it closes the pair; if that append fails too nothing more is done). A dead row without `send_started_at` is the one exception: it ends `canceled/runner_lost` and recovery appends a `failed` outcome record with reason `runner_lost` even though an `attempted` record may not precede it (a crash before P16 leaves none, one between P16 and the compare-and-set of P17 leaves one with no outcome). A consumer pairs records by `attempt_id` and ignores an outcome that has no `attempted` record. A recovery record (actor `auto:recover`) carries only the inputs the row stores: `expect_payload`, `pipeline`, `stdin_tty` and `actor_source` are null and `decision_id` is `[]`.
 
-The lease is renewed in the background while the row is `sending`; the renewal stops after `timeout` + 600 s plus the timeouts of the `pre-publish` hooks since the claim, so a wedged process cannot hold a pair forever (the lease is granted for `timeout` + 60 s, at least 120 s; a file send counts 30 s as its timeout; the payload is at most 1 MB). Exit 75 is the command's own word (Targets): a command that exits 75 after it delivered produces duplicates the tool cannot detect, because the `failed` row blocks nothing.
+The lease is renewed in the background while the row is `sending`; the renewal stops after `timeout` + 600 s plus the timeouts of the `pre-publish` hooks since the claim, so a wedged process cannot hold a pair forever (the lease is granted for `timeout` + 60 s, at least 120 s; a file send counts 30 s as its timeout only to size the lease: nothing bounds or interrupts the write, so a write that outlives `timeout` + 600 s loses its lease and the later compare-and-set failure is exit 12 `publish_unknown` with the note named on stderr; the payload is at most 1 MB). There is no heartbeat bound: a wedged holder that keeps its renewal thread alive can block its pair for about 11 to 15 minutes (the renewal bound, then the lease) before the next run resolves the row. Exit 75 is the command's own word (Targets): a command that exits 75 after it delivered produces duplicates the tool cannot detect, because the `failed` row blocks nothing.
 
 The daily limit is by the local calendar day of the claim (`time_zone`): the cap can be used twice around midnight or after a `time_zone` change, so it is a burst bound, not a rate limit.
 
@@ -2325,9 +2330,13 @@ retro publish:
  P10 --expect-payload given and != payload_sha256 -> 20 payload_changed
  P11 the pair and the daily limit as in Idempotency (read-only; a dead sending row is only reported here, and a dead file
      row's note is inspected and hashed here, outside the write lock); already published and no --again -> print it,
-     already: true, exit 0
+     already: true, exit 0 (the resolutions of the dead rows are committed first, by compare-and-set, for already,
+     previous_unknown and publish_limit, and their auto:recover records appended)
  P12 --dry-run -> print the plan (with would_refuse: already_running, previous_unknown, publish_limit or null) and exit 0
- P13 interactive confirmation (Confirmation) -> anything but yes: 2 confirmation_required
+ P13 interactive confirmation (Confirmation) -> anything but yes: 2 confirmation_required. After it, outside the lock, the
+     pair is read again and the dead rows are inspected again (a holder whose lease ran out may have linked its note
+     meanwhile); the fresh resolutions are the ones P14 applies, and a decision that is no longer "go on" ends the run
+     through the decision path of P11 (never a send on a changed decision)
  P14 BEGIN IMMEDIATE (busy timeout 5 s, else 12 store_unwritable, nothing stored): read the retro again (gone or not loadable -> 10;
      not done -> 20 not_publishable); rebuild the payload; its payload_sha256 != the one built at P9 -> 20 payload_changed;
      repeat the checks of P11 (same outcomes; a pair published meanwhile is exit 0 already); a dead sending row is moved
@@ -2344,8 +2353,10 @@ retro publish:
      is canceled/lease_lost as in P16) and, with no step in between, spawn the command or link the file, sending the
      bytes built at P14 (equal by hash to the confirmed ones)
  P18 one compare-and-set write of the final state (published, failed or unknown, with ref and finished_at); append the outcome
-     audit record (a failure is the warning audit_incomplete on stderr and in warnings; the exit code is unchanged); a file send whose compare-and-set fails
-     after the link prints an error naming the note and leaves the row sending
+     audit record (a failure is the warning audit_incomplete on stderr, whatever --quiet says, and in warnings; the exit code is unchanged); a file send whose compare-and-set fails
+     after the link prints an error naming the note and leaves the row sending (exit 12 publish_unknown, no outcome record);
+     a store error at that write is retried a few times (short, bounded) and then ends the same way, not as a retryable
+     store_unwritable, with the outcome record unknown/runner_lost still attempted
  P19 post-publish hook; print the result; exit 0 (published), 12 publish_failed (failed), 12 publish_unknown (unknown);
      write errors on stdout or stderr (EPIPE) after P18 are ignored: neither the state nor the exit code changes
 ```
@@ -2622,7 +2633,7 @@ A `file` publish target writes its notes outside the state directory, in the dir
 
 ## Audit
 
-From the release that adds `retro publish`, `audit.jsonl` in the state directory records every publication (design guide §6): one `attempted` record before the send (P16, synced with `fsync` before the send starts; when it cannot be written nothing is sent) and one outcome record after it (P18; when it cannot be written the run warns `audit_incomplete` and keeps its exit code). Records are paired by `attempt_id`, the publication id. A row resolved after a crash (Retro publish, Idempotency) always gets an outcome record then, with actor `auto:recover`, also when the row never reached the send: a dead row without `send_started_at` gets a `failed` outcome with reason `runner_lost`, which may have no `attempted` record before it. A consumer pairs records by `attempt_id` and ignores an outcome that has no `attempted` record. `audit.jsonl` and `audit.lock` are opened with `O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC` (read-write because the writer reads the last record's `seq`) and mode 0600 and checked with `fstat`: a regular file owned by the user with `st_nlink == 1`, else `audit_failed`; the first creation of `audit.jsonl` fsyncs the state directory. Appends take `audit.lock` (an exclusive `flock`, waited for at most 5 s), write one whole line with `ensure_ascii=True` (a missing final newline of the file is written first) and are never rewritten or pruned. Fields (copy):
+From the release that adds `retro publish`, `audit.jsonl` in the state directory records every publication (design guide §6): one `attempted` record before the send (P16, synced with `fsync` before the send starts; when it cannot be written nothing is sent) and one outcome record after it (P18; when it cannot be written the run warns `audit_incomplete` and keeps its exit code). Records are paired by `attempt_id`, the publication id. A row resolved after a crash (Retro publish, Idempotency) always gets an outcome record then, with actor `auto:recover`, also when the row never reached the send: a dead row without `send_started_at` gets a `failed` outcome with reason `runner_lost`, which may have no `attempted` record before it. A consumer pairs records by `attempt_id` and ignores an outcome that has no `attempted` record. A crash after the claim commits but before the `auto:recover` record is appended loses that recovery record for good (the row is no longer `sending`, so no later run resolves it again). `audit.jsonl` and `audit.lock` are opened with `O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC` (read-write because the writer reads the last record's `seq`) and mode 0600 and checked with `fstat`: a regular file owned by the user with `st_nlink == 1`, else `audit_failed`; the first creation of `audit.jsonl` fsyncs the state directory. Appends take `audit.lock` (an exclusive `flock`, waited for at most 5 s), write one whole line with `ensure_ascii=True` (a missing final newline of the file is written first) and are never rewritten or pruned. Fields (copy):
 
 ```text
 v             1

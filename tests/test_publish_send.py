@@ -456,6 +456,113 @@ def test_a_failed_create_is_write_failed_for_a_hostile_id() -> None:
         pt.send_file(gateway, handle, RETRO, "pb-../../x", b"x")
 
 
+class Crashed(BaseException):
+    """What a signal does to the sender: a ``BaseException`` out of the middle of a write."""
+
+
+def real_notes(tmp_path: Path) -> tuple[Path, SystemGateway, Any]:
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    gateway = real()
+    return notes, gateway, gateway.open_root(str(notes))
+
+
+class Dying(Shortening):
+    """A directory whose created file raises ``Crashed`` on its first write."""
+
+    def create_exclusive(self, name: bytes, mode: int) -> Any:
+        inner = self._inner.create_exclusive(name, mode)
+
+        class Writer:
+            def write(self, data: Any) -> int:
+                raise Crashed
+
+            def __getattr__(self, attr: str) -> Any:
+                return getattr(inner, attr)
+
+        return Writer()
+
+
+def test_a_signal_during_the_write_removes_the_temp_note_it_created(tmp_path: Path) -> None:
+    notes, gateway, handle = real_notes(tmp_path)
+    try:
+        with pytest.raises(Crashed):
+            pt.send_file(gateway, cast(Any, Dying(handle, None)), RETRO, PUB, b"secret payload")
+    finally:
+        handle.close()
+    assert list(notes.iterdir()) == []
+
+
+def test_a_signal_during_the_sync_removes_the_temp_note(tmp_path: Path) -> None:
+    class Syncing(SystemGateway):
+        def fsync_file(self, handle: Any) -> None:
+            raise Crashed
+
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    gateway = Syncing(kill_grace=1.0)
+    handle = gateway.open_root(str(notes))
+    try:
+        with pytest.raises(Crashed):
+            pt.send_file(gateway, handle, RETRO, PUB, b"secret payload")
+    finally:
+        handle.close()
+    assert list(notes.iterdir()) == []
+
+
+def test_a_signal_during_the_link_removes_the_temp_note(tmp_path: Path) -> None:
+    class Linking(Shortening):
+        def link(self, src: bytes, dst: bytes) -> None:
+            raise Crashed
+
+    notes, gateway, handle = real_notes(tmp_path)
+    try:
+        with pytest.raises(Crashed):
+            pt.send_file(gateway, cast(Any, Linking(handle, None)), RETRO, PUB, b"secret payload")
+    finally:
+        handle.close()
+    assert list(notes.iterdir()) == []
+
+
+def test_a_signal_after_the_link_keeps_the_note(tmp_path: Path) -> None:
+    class Syncing(Shortening):
+        def fsync(self) -> None:
+            raise Crashed
+
+    notes, gateway, handle = real_notes(tmp_path)
+    try:
+        with pytest.raises(Crashed):
+            pt.send_file(gateway, cast(Any, Syncing(handle, None)), RETRO, PUB, b"payload")
+    finally:
+        handle.close()
+    assert [p.name for p in notes.iterdir()] == [f"{RETRO}-{PUB}.md"]
+    assert (notes / f"{RETRO}-{PUB}.md").read_bytes() == b"payload"
+
+
+def test_a_signal_never_removes_a_temp_name_it_did_not_create(tmp_path: Path) -> None:
+    notes, gateway, handle = real_notes(tmp_path)
+    planted = notes / f".{PUB}.tmp"
+    planted.write_text("planted")
+    try:
+        result = pt.send_file(gateway, cast(Any, Dying(handle, None)), RETRO, PUB, b"payload")
+    finally:
+        handle.close()
+    assert (result.state, result.reason) == ("failed", "write_failed")
+    assert planted.read_text() == "planted"
+
+
+def test_a_regular_file_at_the_temp_name_is_write_failed_and_unchanged(tmp_path: Path) -> None:
+    notes, gateway, handle = real_notes(tmp_path)
+    planted = notes / f".{PUB}.tmp"
+    planted.write_text("planted")
+    try:
+        result = pt.send_file(gateway, handle, RETRO, PUB, b"overwrite")
+    finally:
+        handle.close()
+    assert (result.state, result.reason) == ("failed", "write_failed")
+    assert planted.read_text() == "planted" and [p.name for p in notes.iterdir()] == [planted.name]
+
+
 # --- resolving a dead file row -------------------------------------------------------------------
 
 
