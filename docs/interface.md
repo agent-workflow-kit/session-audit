@@ -13,7 +13,7 @@ session-audit analyzes Claude Code sessions after the fact. It has two halves th
 
 The tool takes no external action: it does not post, push, merge, create tickets or write notes. Another tool (self-improve, later) may read a stored retro through `retro show --json`; session-audit does not know that tool exists.
 
-Dependencies: claude-session (binding A; optional for the deterministic half, required for `retro run`). Nothing else. Third-party Python packages: `pyyaml` and `pydantic` only.
+Dependencies: claude-session (binding A; optional for the deterministic half, required for `retro run`) and agent-spawn (binding A; only for `retro run --mode interactive`, see Interactive retro; a missing agent-spawn is a reported state). Nothing else. Third-party Python packages: `pyyaml` and `pydantic` only.
 
 ## Concepts
 
@@ -41,10 +41,10 @@ Errors go to stderr. With `--json` they are also printed on stdout as `{"error":
 |---|---|
 | 0 | Success. `ingest` also exits 0 for a partial run that hit its budget (`complete: false`) and for "already running" |
 | 1 | Unexpected internal error |
-| 2 | Usage error or invalid config. Reasons with a name: `retro run --mode interactive` in 0.x (`details.reason: mode_unsupported`), `ingest --rebuild` or `retro delete` without a terminal and without `--yes` (`details.reason: confirmation_required`). Also a malformed skill (a bare name, a value longer than 128 characters, a plugin part outside `defs.json#/$defs/skill` or a name part after the colon outside `^[a-z0-9][a-z0-9-]{0,63}$`; `details.field`: `--skill`), a session prefix shorter than 8 characters, a retro prefix shorter than 4 characters after `ra-`, `--limit` outside 1 to 1000, a flag out of range (`details.field` names it), `--rebuild` combined with `--path`, `--since` or `--session`, `ingest --dry-run` combined with `--session`, `ingest --session` combined with `--no-harness` (`details.field`: `--no-harness`) or with `harness.enabled: off` (`details.field`: `harness.enabled`), an `ingest --session` value that is not a claude-session id (`^cs-[a-z2-7]{8}$`; the hint says the flag takes a claude-session id when the value looks like a Claude Code session id), a `retro run --session` value that is a claude-session id (the hint says the flag takes a Claude Code session id), more than 1000 `--session` flags on `retro run` and a `cron install` input that cannot be written into a cron line: a scope that does not match the `WHEN` duration grammar, a `%`, control or unsafe character (C1, U+2028/2029, bidirectional control, lone surrogate) or a leading `-` in a scope value (`details.field`: `schedule.retro.scope`), the same characters in PATH (`details.field`: `PATH`) or in `--env-file`, an `--env-file` that fails its checks (not absolute, not a regular file, a symlink, not owned by the user, group or other writable, or in an unsafe directory; `details.field`: `--env-file`), and a cron line over 1000 bytes (field: the largest of `PATH`, `--env-file`, `schedule.retro.scope`) |
+| 2 | Usage error or invalid config. Reasons with a name: `retro run --mode interactive` when the interactive mode cannot be offered (a build with no qualifying agent-spawn release, or stdin not a terminal; see Interactive retro, Availability) (`details.reason: mode_unsupported`), `ingest --rebuild` or `retro delete` without a terminal and without `--yes` (`details.reason: confirmation_required`). Also a malformed skill (a bare name, a value longer than 128 characters, a plugin part outside `defs.json#/$defs/skill` or a name part after the colon outside `^[a-z0-9][a-z0-9-]{0,63}$`; `details.field`: `--skill`), a session prefix shorter than 8 characters, a retro prefix shorter than 4 characters after `ra-`, `--limit` outside 1 to 1000, a flag out of range (`details.field` names it), `--rebuild` combined with `--path`, `--since` or `--session`, `ingest --dry-run` combined with `--session`, `ingest --session` combined with `--no-harness` (`details.field`: `--no-harness`) or with `harness.enabled: off` (`details.field`: `harness.enabled`), an `ingest --session` value that is not a claude-session id (`^cs-[a-z2-7]{8}$`; the hint says the flag takes a claude-session id when the value looks like a Claude Code session id), a `retro run --session` value that is a claude-session id (the hint says the flag takes a Claude Code session id), more than 1000 `--session` flags on `retro run`, `--max-turns` combined with `--mode interactive` (`details.field`: `--max-turns`) and a `cron install` input that cannot be written into a cron line: a scope that does not match the `WHEN` duration grammar, a `%`, control or unsafe character (C1, U+2028/2029, bidirectional control, lone surrogate) or a leading `-` in a scope value (`details.field`: `schedule.retro.scope`), the same characters in PATH (`details.field`: `PATH`) or in `--env-file`, an `--env-file` that fails its checks (not absolute, not a regular file, a symlink, not owned by the user, group or other writable, or in an unsafe directory; `details.field`: `--env-file`), and a cron line over 1000 bytes (field: the largest of `PATH`, `--env-file`, `schedule.retro.scope`) |
 | 10 | Not found: a session, retro or artifact id |
 | 11 | A `pre-retro` hook vetoed the run (retro `canceled`, reason `hook_vetoed`; `details.retro_id` names it) |
-| 12 | The requested operation failed for a reportable reason. `details.reason` is one of `claude_session_missing`, `claude_session_too_old`, `store_unwritable` (the state directory or `state.db` cannot be created or written: `ingest`, `retro run`, `prune`), `no_readable_roots` (every transcript root unreadable), `skill_not_found`, `unsafe_plugin_dir` (a configured plugin directory failed the preflight, see Retro launch item 0), `launch_settings_mismatch` (the launch plan differs from the required settings, see Retro launch item 1), `session_not_started` (a retro session that never started; `details.end_reason` is claude-session's token, `sandbox_unavailable` among them), `claude_session_error` (any claude-session result outside the Outcome mapping table, and the tool's own deadline), `crontab_unavailable` or `ingest_busy` (`retro run --session` named a full session id that is on disk but not in the store, and the refresh that would ingest it did not run: the ingest lease stayed busy for the 60 s wait or the budget ended; `retryable` is true; an id on no disk is exit 10); `details.retryable` says whether trying again can help. A retro row exists only when the failure happened after step 13 of the Order of checks; for the reasons that come from a retro that exists (`session_not_started`, `claude_session_error`, and `store_unwritable` for the retro's files) `details.retro_id` names it |
+| 12 | The requested operation failed for a reportable reason. `details.reason` is one of `claude_session_missing`, `claude_session_too_old`, `store_unwritable` (the state directory or `state.db` cannot be created or written: `ingest`, `retro run`, `prune`), `no_readable_roots` (every transcript root unreadable), `skill_not_found`, `unsafe_plugin_dir` (a configured plugin directory failed the preflight, see Retro launch item 0), `launch_settings_mismatch` (the launch plan differs from the required settings, see Retro launch item 1), `session_not_started` (a retro session that never started; `details.end_reason` is claude-session's token, `sandbox_unavailable` among them), `claude_session_error` (any claude-session result outside the Outcome mapping table, and the tool's own deadline), `agent_spawn_missing` and `agent_spawn_too_old` (`retro run --mode interactive` only, see Interactive retro), `agent_spawn_error` (any agent-spawn result outside the interactive mapping, see Interactive retro), `crontab_unavailable` or `ingest_busy` (`retro run --session` named a full session id that is on disk but not in the store, and the refresh that would ingest it did not run: the ingest lease stayed busy for the 60 s wait or the budget ended; `retryable` is true; an id on no disk is exit 10); `details.retryable` says whether trying again can help. A retro row exists only when the failure happened after step 13 of the Order of checks; for the reasons that come from a retro that exists (`session_not_started`, `claude_session_error`, `agent_spawn_error` after step 13, and `store_unwritable` for the retro's files) `details.retro_id` names it |
 | 13 | Needs a human: a `pre-retro` hook escalated (reason `hook_escalated`), or the retro session reported blocked or needs-input (reasons `session_blocked`, `session_needs_input`); retro state `escalated` |
 | 14 to 18 | The retro session's outcome passed through unchanged from claude-session: 14 exited-unreported, 15 killed, 16 timeout, 17 lost, 18 reported failed. `details.outcome` is the outcome token and `details.retro_id` names the retro |
 | 20 | Refused, with `details.reason` (see Refusal reasons). Housekeeping (Order of checks step 5) may have recovered other retros before a refusal; their results are in the log |
@@ -171,16 +171,16 @@ One stored session: the Session object, its agents and its usage rows. An agent 
 
 ### `retro run`
 
-`session-audit retro run SCOPE [--include-self-improve] [--skill NAME] [--mode headless] [--model M] [--timeout DURATION] [--max-turns N] [--again] [--decision-id ID]... [--dry-run] [--actor ACTOR] [--json]`
+`session-audit retro run SCOPE [--include-self-improve] [--skill NAME] [--mode headless|interactive] [--model M] [--timeout DURATION] [--max-turns N] [--again] [--decision-id ID]... [--dry-run] [--actor ACTOR] [--json]`
 
 Runs one retro. Blocks until the retro is final. `SCOPE` is one or more of `--session ID` (a Claude Code session id or prefix; repeatable, at most 1000), `--label K=V` (repeatable), `--project PATH`, `--since WHEN`, `--until WHEN`, `--kind K`, `--outcome O`, filtered as in Session filters. At least one scope flag is required (exit 2 otherwise). The flow is the Order of checks under Retro lifecycle, Retro launch and Retro validation. Before launch it prints to stderr (unless `--quiet`) the kept and skipped session counts and the number of distinct projects.
 
 - `--skill`: a plugin skill `plugin:skill` from the bundled plugin or from `retro.plugin_dirs`; default `retro.skill` (`session-audit:audit`). Bare names exit 2 (see Deviations).
-- `--mode`: only `headless` is accepted in 0.x. `interactive` exits 2 with `details.reason: mode_unsupported`.
+- `--mode`: `headless` (the default) runs the retro as in Retro launch. `interactive` runs the same retro in a terminal window through agent-spawn, where a human can follow and steer the session before it reports (see Interactive retro); it exits 2 with `details.reason: mode_unsupported` while the build has no qualifying agent-spawn release or when stdin is not a terminal, and `--max-turns` with it exits 2 (no turn bound applies to an interactive session).
 - `--model`: the model for the retro session. 1 to 128 characters without control characters, DEL or surrogates (as `defs.json#/$defs/model`), and, deliberately narrower, not starting with `-` because the value reaches claude-session; otherwise exit 2 (`details.field`: `--model`).
 - `--again`: run the model even when a stored retro has the same key; the new retro records `again_of`: the newest retro with that key in any final state (`done`, `failed`, `escalated` or `canceled`), not only a `done` one. A live run of the same key still refuses (`already_running`).
 - `--max-turns` is bounded like `retro.max_turns` (1 to 1000) and `--timeout` like `retro.timeout` (1 s to 2 h); out of range is exit 2 naming the flag.
-- `--dry-run`: applies steps 1 to 4 and 6 to 12 of the Order of checks; it never recovers, writes, runs hooks or launches (step 11 runs `claude-session start --dry-run`, which allocates nothing), except the placeholder directory of step 11 (and `<state>/tmp` when absent), removed again before the plan prints. It prints the plan and exits 0, and never prints digest text. The plan is `{dry_run: true, scope, matched, matched_total, skipped, over_cap, items, items_by_kind, digest_bytes, key, skill, model, launch_flags, reused_retro, running_retro, daily_remaining}`: `matched` lists the full ids of the sessions that would be digested (at most 1000; `matched_total` counts them all), `skipped` has the `{session_id, reason}` rows (at most 1000), `over_cap` counts the candidates never reached, `items_by_kind` counts items per item kind, `launch_flags` is the list of claude-session flags without the prompt and input files (`<retro_id>` stands for the id of the label; a flag with an empty value is written `--flag=`), `reused_retro` and `running_retro` are retro ids or null (what a real run would return or refuse with) and `daily_remaining` is `max(0, limits.retros_per_day - reserved(today))`. The dry-run key equals the key a real run computes over the same transcript bytes (see Freshness).
+- `--dry-run`: applies steps 1 to 4 and 6 to 12 of the Order of checks; it never recovers, writes, runs hooks or launches (step 11 runs `claude-session start --dry-run`, which allocates nothing), except the placeholder directory of step 11 (and `<state>/tmp` when absent), removed again before the plan prints. It prints the plan and exits 0, and never prints digest text. The plan is `{dry_run: true, scope, matched, matched_total, skipped, over_cap, items, items_by_kind, digest_bytes, key, skill, model, launch_flags, reused_retro, running_retro, daily_remaining}`: `matched` lists the full ids of the sessions that would be digested (at most 1000; `matched_total` counts them all), `skipped` has the `{session_id, reason}` rows (at most 1000), `over_cap` counts the candidates never reached, `items_by_kind` counts items per item kind, `launch_flags` is the list of claude-session flags without the prompt and input files (`<retro_id>` stands for the id of the label; a flag with an empty value is written `--flag=`), `reused_retro` and `running_retro` are retro ids or null (what a real run would return or refuse with) and `daily_remaining` is `max(0, limits.retros_per_day - reserved(today))`. The plan also carries `mode` and `launcher` (`claude-session` for headless, `agent-spawn` for interactive); for an interactive plan `launch_flags` lists the agent-spawn `launch` flags of Interactive retro, Launch flags, under the same rules. The dry-run key equals the key a real run computes over the same transcript bytes (see Freshness).
 - A filter scope (no `--session`) keeps up to `retro.max_sessions` sessions (Order of checks step 8); the candidates never reached are counted in `counts.over_cap` and, in the dry-run plan, `over_cap`; they are not listed. Only an explicit `--session` list over the cap is refused (`scope_too_large`).
 
 Exit codes: see Exit codes. When a stored `done` retro with the same key exists and `--again` is absent, the command exits 0 and prints that retro with `reused: true` (no hook, no limit, no row; a dry run reports it as `reused_retro` and never prints it). A second run whose key matches a non-final retro with a live lease exits 20 `already_running`. Human output of a reused retro prints the summary as one sanitized line. When stored `done` retros with the key exist but none could be reused (a row that does not fit the stored layout or the schema is never reused), a stderr note says how many (`N stored retro(s) with this key did not fit and were not reused`; a count only, no row text, no warning token) and the run goes on to a model run.
@@ -234,7 +234,7 @@ How each check decides (`validate` never writes, migrates, recovers, prompts or 
 - `plugin` runs `skill_preflight` for `retro.skill` (`unsafe_plugin_dir`; any other failure, and a missing bundled plugin, is `plugin_missing`). When the skill is the bundled one, the marker is recomputed (`audit-` and the first 24 hex digits of the SHA-256 of `skills/audit/SKILL.md`) and compared with `references/marker.txt`; a difference is `plugin_missing`.
 - `claude_session` runs `claude-session --version` as `retro run` does: a missing program passes unless `harness.enabled` is `on` (`claude_session_missing`); a version below MIN_CS, a first line that is not `claude-session <version>` and a failed call are `claude_session_too_old`.
 - `ingest_stale` also needs a readable crontab with a well-formed managed block; an unreadable crontab, no crontab and a malformed block count as no block. `meta.ingest_interval` that is absent or not an ingest interval counts as absent (the limit is then 24 h). `env_file_unsafe` re-runs the `cron install --env-file` check on the file the managed retro line sources.
-- Under an unsafe config (`config_ownership` failed) the exec-bearing keys (`harness.claude_session_cmd`, `hooks`, `retro.plugin_dirs`, `retro.permission_profile`) are not honored for anything that runs a program: the `claude_session` check runs the default `claude-session`, and `--probe` runs nothing (both probes are `config_unsafe`). Plugin directories and the profile are only read.
+- Under an unsafe config (`config_ownership` failed) the exec-bearing keys (`harness.claude_session_cmd`, `harness.agent_spawn_cmd`, `hooks`, `retro.plugin_dirs`, `retro.permission_profile`) are not honored for anything that runs a program: the `claude_session` check runs the default `claude-session`, and `--probe` runs nothing (both probes are `config_unsafe`). Plugin directories and the profile are only read.
 - `probe_kinds` is `probe_failed` when `claude-session kinds --json` cannot be started, times out (30 s), exits non-zero, prints something other than one strict JSON object, reports no `claude_bin_resolved` or a `claude_version_ok` that is not true, or lists no profile named `audit` that is not a fallback. `claude_bin_resolved` must be a non-empty string. `probe_sandbox` reads `sandbox_available` of the `audit` profile when it is a boolean; when it is null (the stock `audit` kind has its sandbox off, and `retro run` passes `--sandbox` per call), it reads the same field of the built-in `review` profile (a sandbox-capable kind that is not a fallback). The result is `sandbox_unavailable` when it is false and `retro.sandbox` is `required`, `probe_failed` when neither field is a boolean and `retro.sandbox` is `required` or when `kinds` failed, and ok when `retro.sandbox` is `preferred` or `off`. Nothing claude-session prints is shown.
 
 ### `cron`
@@ -629,21 +629,23 @@ Redaction is best effort and documented as such. The retro session is confined (
 | `escalated` | A hook escalated, or the session reported blocked or needs-input |
 | `canceled` | The command was interrupted or a hook vetoed the run |
 
-**Reason.** `reason` is null when `state` is `done` and for non-final states. For `failed` it is one of the nine failure reasons listed once in Retro validation. The other final states carry `hook_escalated`, `session_blocked` or `session_needs_input` (`escalated`) and `interrupted` or `hook_vetoed` (`canceled`).
+**Reason.** `reason` is null when `state` is `done` and for non-final states. For `failed` it is one of the ten failure reasons listed once in Retro validation. The other final states carry `hook_escalated`, `session_blocked` or `session_needs_input` (`escalated`) and `interrupted` or `hook_vetoed` (`canceled`).
 
 **Key.** The key is computed over the digested sessions, never over the scope or the digest bytes (copy):
 
 ```text
 DIGEST_FORMAT = 3                                  # bumped by the tool in every release that changes the digest rendering or the bundled skill
-def retro_key(kept_sessions, skill, model):
+def retro_key(kept_sessions, skill, model, mode="headless"):
     # kept_sessions: the sessions that are digested (after every skip), each with its section_sha256
     parts = sorted((s.session_id, s.section_sha256) for s in kept_sessions)
     doc = {"v": DIGEST_FORMAT, "sessions": [[sid, h] for sid, h in parts],
            "skill": skill, "model": model or ""}
+    if mode == "interactive":                          # headless keys are unchanged (no "mode" member)
+        doc["mode"] = "interactive"
     return sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
 ```
 
-A changed transcript, changed digest settings or a changed redaction list change the key; the scope does not enter it. A custom skill that changes does not change the key: use `--again`. A stored `done` retro with the same key is returned without a model call unless `--again`. The dry-run key and the `pre-retro` payload `key` equal the key a real run computes over the same transcript bytes.
+A changed transcript, changed digest settings or a changed redaction list change the key; the scope does not enter it. The mode enters it only for an interactive run, so a stored headless retro never answers `--mode interactive` and a human-steered retro never answers a headless run, while every existing headless key stays as it was. A custom skill that changes does not change the key: use `--again`. A stored `done` retro with the same key is returned without a model call unless `--again`. The dry-run key and the `pre-retro` payload `key` equal the key a real run computes over the same transcript bytes.
 
 **Leases.** A retro lease is `(holder_pid, holder_start_time, expires_at)` on the retro row; the ingest lease uses the same rule on `meta` (the row `ingest_lease`; design guide §4.3). The holder renews it every 30 s in its own short transaction while it works, including while it waits for `claude-session` and for hooks (a renewal thread), and a process that took a lease over for recovery renews it the same way until the recovery ends; it expires 120 s after the last renewal (copy):
 
@@ -759,11 +761,14 @@ One numbered order for `retro run` (copy as written):
 
 ```text
 retro run:
- 1  parse flags; no scope flag or --mode interactive -> exit 2; more than 1000 --session flags -> exit 2
+ 1  parse flags; no scope flag -> exit 2; more than 1000 --session flags -> exit 2;
+    --mode interactive: no qualifying agent-spawn release in this build (MIN_AS unset), or stdin not a terminal
+    (a --dry-run is exempt from the terminal test) -> exit 2 mode_unsupported; with --max-turns -> exit 2 (field --max-turns)
  2  load config; unsafe config or profile file -> 20 config_unsafe (Config);
     retro.sandbox below required while stdin is not a terminal -> 20 config_unsafe; store newer -> 20 store_newer
     (the store is only read here, also for a real run: nothing is created before step 3 has passed)
- 3  claude-session present and >= MIN_CS -> else 12 claude_session_missing | claude_session_too_old
+ 3  claude-session present and >= MIN_CS -> else 12 claude_session_missing | claude_session_too_old;
+    --mode interactive: agent-spawn present and >= MIN_AS -> else 12 agent_spawn_missing | agent_spawn_too_old
  4  skill preflight -> else 2 (malformed skill) | 12 skill_not_found | 12 unsafe_plugin_dir
  5  housekeeping (not with --dry-run); its results are logged even when a later step refuses
  6  resolve scope from the store (a full session id unknown to the store is first looked up on disk under the roots
@@ -779,14 +784,15 @@ retro run:
  9  build the digest in memory from one read snapshot of the store; compute the key
 10  reuse = a done retro with the key; running = a non-final retro with the key and a live lease;
     without --dry-run: reuse and no --again -> print it, reused: true, exit 0; running -> 20 already_running
-11  launch plan check (Retro launch item 1) -> else 12; nothing is stored
+11  launch plan check (Retro launch item 1; --mode interactive: Interactive retro, Plan check) -> else 12; nothing is stored
 12  --dry-run -> print the plan and exit 0
 13  BEGIN IMMEDIATE: repeat step 10, the key lookup and again_of included (same outcomes); reserved(today) >= limits.retros_per_day -> 20 daily_limit;
     insert the retro row (state digesting, lease, key, coverage); COMMIT
 14  pre-retro hook (lease renewed): veto -> canceled/hook_vetoed, exit 11; escalate -> escalated/hook_escalated, exit 13
 15  BEGIN IMMEDIATE: insert retro_starts row, state running; COMMIT; write digests/<id>/ and the prompt
 16  start, adopting exec, collect, validate, final state, cleanup, post-retro, exit (Retro launch, Outcome mapping,
-    Retro validation, Collect and cleanup)
+    Retro validation, Collect and cleanup); --mode interactive: deferred launch, bind, place and wait instead of
+    start and exec, then the same collect, validate, final state, cleanup and post-retro (Interactive retro)
 ```
 
 ### Freshness
@@ -819,7 +825,7 @@ detection: the head and tail hash checks see changes at the head and tail of the
 
 ## Retro launch
 
-`retro run` launches exactly one headless session through claude-session (binding A) after the `pre-retro` hook allows it. The tool never launches through agent-spawn in 0.x. MIN_CS = 0.45.2 (the first release whose sandboxed `report` works for a default `uv tool install`; 0.45.0 added `--tools`, `--no-implicit-done`, `forget --purge` and `num_turns`). The tool runs `claude-session --version`; the first line must be the text `claude-session`, a space and a `\d+\.\d+\.\d+` version (what argparse prints), and versions compare as integer tuples (`0.100.0` > `0.45.2`). A missing or lower version, or output whose first line is not that, is exit 12 `claude_session_too_old` (retryable false) before anything is stored. `validate` checks the same.
+`retro run` launches exactly one headless session through claude-session (binding A) after the `pre-retro` hook allows it. A headless retro (the default) never launches through agent-spawn; `--mode interactive` launches through agent-spawn as in Interactive retro, which reuses every item of this section it does not replace. MIN_CS = 0.45.2 (the first release whose sandboxed `report` works for a default `uv tool install`; 0.45.0 added `--tools`, `--no-implicit-done`, `forget --purge` and `num_turns`). The tool runs `claude-session --version`; the first line must be the text `claude-session`, a space and a `\d+\.\d+\.\d+` version (what argparse prints), and versions compare as integer tuples (`0.100.0` > `0.45.2`). A missing or lower version, or output whose first line is not that, is exit 12 `claude_session_too_old` (retryable false) before anything is stored. `validate` checks the same.
 
 **0. Skill preflight** (Order of checks step 4; nothing is stored before it passes):
 
@@ -993,6 +999,231 @@ row_binds_its_own_paths(rs) = csession_id and retro_id match their grammars, pro
 
 `pending` and `incomplete` rows are retried by housekeeping (`retro run` step 5 and `prune`), whether or not the retro row still exists; `incomplete` means only claude-session's own copy remains, and turns `done` once claude-session's `reconcile` has removed it. `skipped` means recovery found a session without the tool's labels and touched nothing. `validate` warns `cleanup_incomplete` while a row is `pending` or `incomplete` for more than a day. With `retro.remove_run_transcripts: false` the Retro object's `warnings` includes `transcripts_kept`.
 
+## Interactive retro
+
+`retro run --mode interactive` runs the retro of a headless run in a terminal window that agent-spawn opens, so a human can watch the session, answer it and steer it before it writes and reports the artifact. It is the same retro: the same scope, Order of checks, digest, fence, manifest, key rules (with the mode member, see Retro lifecycle, Key), daily limit, `pre-retro` hook, skill, per-call safety settings, launch plan check, frozen-artifact read, Retro validation, stored Retro object, cleanup, recovery and hooks. Only the launcher changes: agent-spawn runs `claude-session start` and the adopting `exec` for the tool, in a window. Discussing which candidates to apply stays self-improve's role; an interactive retro produces findings and candidates exactly as a headless one, and nothing else.
+
+Status: designed. It needs two agent-spawn capabilities that no agent-spawn release has yet (see agent-spawn requirements below). `MIN_AS` is the first agent-spawn release that ships both; until a session-audit release sets it, `--mode interactive` keeps exiting 2 `mode_unsupported` and nothing below runs.
+
+### Availability
+
+- `MIN_AS` unset in the build: exit 2 `mode_unsupported` at Order of checks step 1 (also with `--dry-run`).
+- stdin is not a terminal (cron, a pipe, a job runner): exit 2 `mode_unsupported` at step 1, so automation never opens an interactive window. A `--dry-run` is exempt (it opens nothing). `schedule.retro` always runs headless.
+- `--max-turns` with `--mode interactive`: exit 2 naming `--max-turns` (claude-session ignores `--max-turns` in interactive mode, so the tool refuses rather than pretend to bound turns); `retro.max_turns` is not passed for an interactive run.
+- agent-spawn is resolved from `harness.agent_spawn_cmd` at step 3, after the claude-session check: missing is exit 12 `agent_spawn_missing` (retryable false, the message names the install command); `agent-spawn --version` (10 s) whose first line is not `agent-spawn X.Y.Z`, a failed call, `0.0.0` (a source tree, unknown) or a version below `MIN_AS` is exit 12 `agent_spawn_too_old` (retryable false). Versions compare as integer tuples, as for claude-session. Nothing is stored before these pass.
+- The window is opened by agent-spawn through termctl and tmux. A machine where agent-spawn cannot open a window fails the plan check (step 11, exit 12 `agent_spawn_error`) before anything is stored; agent-spawn's own requirements (tmux 3.2 or newer through termctl, wtctl or `wtctl_cmd: null` in agent-spawn's config) are agent-spawn's.
+
+### Launch flags
+
+The interactive flags are built by one function shared by the plan check and the launch (as `launchplan.launch_flags` is for headless), from the same settings as Retro launch item 4 (copy):
+
+```text
+agent-spawn launch
+    --mode interactive --placement window --worktree none --cwd session-dir
+    --kind audit --reads-third-party --no-implicit-done
+    --skill <skill> [--plugin-dir <dir>]...
+    --prompt-file <prompt> --input-file <digest.md> --input-file <manifest.json>
+    --permission-profile <profile file> --sandbox <retro.sandbox> --setting-sources=
+    --env-allowlist-only <name>...            # each name of retro.env_allowlist; --env-allowlist-only= when the list is empty
+    --tools <name>...                          # each name of retro.tools (requires agent-spawn ask A1)
+    --timeout <retro.timeout or --timeout, in whole seconds>s
+    [--model <model>]
+    --label owner=session-audit --label retro=<retro_id>
+    --name "session-audit <retro_id>"
+    --actor <actor> [--decision-id <id>]...    # the retro's actor and the merged decision ids (Hooks)
+    --json
+real launch only:   --defer-placement          # requires agent-spawn ask A2
+plan check only:    --dry-run (with placeholder files, as in Retro launch item 1)
+never passed:       --max-turns, --ephemeral, --promote, --wait, --wait-timeout, --result-file, --hook,
+                    --override-escalation, --repo, --term-placement, --prompt
+```
+
+`<prompt>`, `<digest.md>` and `<manifest.json>` are the tool's own files of step 15 (Retro launch item 2); agent-spawn copies them into its private state directory and claude-session stages its own copies, so neither tool reads the tool's files after `launch` returns, and the session reads only its staged copies. Input names (`digest.md`, `manifest.json`) fit agent-spawn's input-name grammar. The prompt file is the headless prompt file unchanged (the inputs are `inputs/1/digest.md` and `inputs/1/manifest.json` in the session directory). Untrusted text never reaches argv: the name is built from the tool's constant and the retro id.
+
+### Plan check
+
+Order of checks step 11 for an interactive run replaces the claude-session dry run of Retro launch item 1 with agent-spawn's, whose `session_plan` is claude-session's `start --dry-run --json` plan verbatim (agent-spawn interface, `launch`, and `schemas/cli/launch-dry-run.json`), and adds the checks of the agent-spawn layer (copy):
+
+```text
+def interactive_plan_check(flags):                 # nothing is allocated or stored
+    tmp = mkdtemp(dir=<state>/tmp, mode 0700) holding empty prompt.md, digest.md and manifest.json
+    plan, rc = as("launch", *flags(prompt=tmp/prompt.md, inputs=[tmp/digest.md, tmp/manifest.json]), "--dry-run", "--json")
+    remove tmp                                     # 120 s call timeout; housekeeping removes <state>/tmp entries older than 1 h
+    rc not in (0, 20) or plan is not one strict JSON object -> exit 12 agent_spawn_error
+        (rc 2 or 12 prints agent-spawn's error envelope: its code, tool and lower_code, each matching ^[a-z][a-z0-9_-]{0,63}$,
+        go to one stderr note; nothing else agent-spawn prints is shown)
+    plan.dry_run is not True or plan.resume is not False -> exit 12 agent_spawn_error
+    sp = plan.session_plan
+    plan.would_refuse is not None and plan.would_refuse != sp.would_refuse
+                                                   -> exit 12 agent_spawn_error   (agent-spawn's own third_party_cwd or third_party_run;
+                                                      a refusal it passes up from claude-session is handled by the rule below)
+    then exactly plan_check's rules of Retro launch item 1 on sp (would_refuse -> claude_session_error,
+        would_fail -> session_not_started with end_reason, the settings list, origins, cwd ASCII, project_dir_name <= 200)
+    plus, each failure -> exit 12 launch_settings_mismatch (retryable false):
+        sp.mode == "interactive"
+        plan.reads_third_party is True
+        plan.tools["claude-session"] is a one-element list whose realpath equals the realpath of the claude-session
+            the tool resolved at step 3 (agent-spawn and the tool must drive the same claude-session and state)
+        plan.tools["termctl"] is not None and plan.term_plan is not None and plan.worktree_plan is None
+        s = plan.agent_settings: s.mode == "interactive", s.placement == "window", s.worktree == "none",
+            s.cwd == "session-dir", s.ephemeral is False, s.wait is False, s.repo is None,
+            sorted(s.labels) == sorted(["owner=session-audit", "retro=<placeholder>"])   # the dry run's own labels
+sessions_root = dirname(dirname(sp.cwd))            # as for headless: sp.cwd is <sessions_root>/<placeholder id>/work
+```
+
+The labels of the dry run use the placeholder `retro=ra-aaaaaaaa` (no retro id exists before step 13); the label check compares that placeholder. The tools list of `sp` must equal `retro.tools` exactly as for headless, so an agent-spawn without ask A1 cannot pass (it refuses the unknown `--tools` flag with exit 2, which is `agent_spawn_error`, and the version gate keeps such releases out before that).
+
+### Launch, bind, place and wait
+
+Step 16 for an interactive run (copy):
+
+```text
+16a deferred launch:                               # 300 s call timeout (agent-spawn's pre-launch hooks, its dry run, start)
+    out, rc = as("launch", *flags(prompt, inputs), "--defer-placement", "--json")
+    rc == 0: agent = out.agent; aid = agent.agent_id; csid = agent.csession_id; run = agent.run
+        must hold: AID.fullmatch(aid) (^ag-[a-z2-7]{8}$), CSID.fullmatch(csid), run is an integer >= 1,
+        agent.status == "launching", agent.labels contains owner=session-audit and retro=<retro_id>;
+        csdir = sessions_root/csid and project_dir as in Retro launch item 3
+    rc == 12 and out.error.code == "launch_failed" and out.error.tool == "claude-session":
+        aid = out.error.agent_id; csid = out.error.lower_error.csession_id (validated as above, else none)
+    rc in (11, 13) with an envelope whose tool is agent-spawn (its own pre-launch hook vetoed or escalated;
+        no agent record exists): nothing to record
+    any other rc, an envelope of another kind, a timeout or a signal: aid = the one distinct token matching AID and
+        csid = the one distinct token matching CSID in its stdout or stderr, else none
+    an id another retro already recorded is refused (as for start); a refused id records nothing
+    one transaction: retros.agent_id = aid (when valid); retros.csession_id = csid and the retro_sessions row of
+        Retro launch item 3 (when csid is valid); a retro_agents row (agent_id, retro_id, csession_id or null,
+        teardown_state = "pending", created_at = now) when aid is valid
+    rc == 0 -> 16b
+    rc == 12 launch_failed (claude-session)  -> final failed/session_not_started, end_reason, retryable(end_reason)
+    rc in (11, 13), tool agent-spawn         -> final failed/session_not_started, no end_reason, retryable false
+    anything else                            -> final failed/agent_spawn_error, retryable false
+    every non-zero path: refund the start (the model never ran), cleanup (below), post-retro, exit 12
+16b bind check (the run is pending; nothing has executed):
+    st, rc = cs("status", csid, "--json")          # 60 s
+    rc == 0 and st.run.run == run and the run is not final (st.run.outcome is null) and st.run.mode == "interactive"
+        and st.run.reads_third_party is True and st.tainted is True
+        and st.labels contain owner=session-audit, retro=<retro_id> and agent=<aid>
+    else: cs("stop", csid, "--grace", "5s", "--json"); final failed/claude_session_error; refund; cleanup; post-retro; exit 12
+16c place and wait:                                # deadline = spawn time + retro.timeout (or --timeout) + 10 min
+    child = spawn as("place", aid, "--wait", "--json")      # requires ask A2; own process group, stdin /dev/null
+    E, R = its exit code and its stdout parsed as one strict JSON object
+    R is a result object (agent-spawn's launch.json shape) with R.agent.agent_id == aid, R.run not null,
+        R.run.csession_id == csid, R.run.run == run and E == R.exit_code == R.run.exit_code:
+        map (E, R.run) by the Outcome mapping table exactly as the adopting exec's (exit, outcome)
+    R is an error envelope whose code is handoff_failed or whose tool is termctl (the window could not be opened;
+        agent-spawn cancels the pending run itself): final failed/session_not_started, no end_reason, retryable false;
+        the start is refunded
+    anything else (another envelope, an unparseable or disagreeing document, E outside 0, 11 to 18): failed/agent_spawn_error
+16d collect, the sandbox rule of Retro launch item 7, Retro validation, final state, cleanup, post-retro: as for headless
+```
+
+`R.run` is claude-session's outcome object (`$defs/outcome`), so the rows of Outcome mapping apply unchanged: `done` is validated, `blocked` and `needs-input` escalate, 14 to 18 pass through, a launch-phase end is `session_not_started`. A refund follows Retro lifecycle, Daily limit: only a run that never reached the model is refunded (16a failures, a failed bind check, a window that never opened, and a launch-phase outcome that agrees with its exit). `cost_usd` and `num_turns` are null for an interactive run (claude-session reports no cost for interactive runs) and are stored as null; `sandbox_active` is collected as for headless.
+
+A human ends the session in the window. What follows is decided by claude-session's outcome: a `claude-session report done` with the artifact is `done` and is validated; quitting without a report is `exited-unreported` (exit 14, `session_failed`); closing the window forwards SIGHUP to the session (`killed`, exit 15 not caused by the tool, `session_failed`); a human who walks away is bounded by `--timeout` (claude-session ends the run `timeout`, exit 16), and the tool's deadline backs it up. A run waiting at Claude Code's trust dialog of the session directory counts as started and is bounded by the same timeout.
+
+### Signals and deadline
+
+The Signals rules of Retro lifecycle apply with these phases (the handlers, deferral, safe points, the 30 s cleanup bound and the second-signal rule are unchanged):
+
+| Phase | First signal |
+|---|---|
+| 16a deferred launch | the call finishes (its 300 s timeout bounds it); its ids are recorded; a recorded pending run is stopped by its id (`claude-session stop --grace 5s`); refunded; `canceled/interrupted`; cleanup |
+| 16b bind check | the call finishes; the pending run is stopped by its id; refunded; `canceled/interrupted`; cleanup |
+| 16c place and wait | SIGTERM, whatever the signal received, is sent once to the exact `place` child (agent-spawn's waiter treats SIGINT and SIGHUP as "stop waiting" and leaves the agent running; SIGTERM is forwarded along its cancellation chain to the supervisor, `exec` and `claude`); 30 s later, if the child still runs, `claude-session stop` by the recorded id; 15 s after that the child's process group is ended (SIGTERM, 5 s, SIGKILL); then collect, `canceled/interrupted` (Outcome mapping row 2 when the outcome agrees), cleanup; not refunded unless the outcome says the launch phase ended it |
+| later phases | as for headless |
+
+The deadline of 16c: SIGTERM to the exact `place` child, 30 s, then `claude-session stop csid --grace 5s --json`, 30 s, then the child's process group is ended; collect; final `failed/claude_session_error` (the first Outcome mapping row); cleanup; post-retro; exit 12. Gateway timeouts: `agent-spawn --version` 10 s; `launch --dry-run` 120 s; `launch --defer-placement` 300 s; `show` 60 s; `teardown` 120 s; `place --wait` has only the deadline. Every agent-spawn child runs in its own process group with the three terminal signals at their default, as every child of the tool.
+
+### Cleanup and recovery
+
+An interactive retro has two cleanup rows: its `retro_sessions` row (Collect and cleanup, unchanged) and its `retro_agents` row (agent-spawn's record of the run). `as_ok` is "agent-spawn is present and at least `MIN_AS`", read the first time an item needs it, like `cs_ok`; `actor` is the run's actor, or `auto:recover` in housekeeping. The `retro_agents` row is cleaned after the session row, because agent-spawn's teardown runs a plain `claude-session forget` and a forgotten session can no longer be purged (copy):
+
+```text
+def cleanup_agent(ra):                            # ra: a retro_agents row; idempotent; housekeeping repeats it
+    if ra.teardown_state != "pending": return
+    if not (AID.fullmatch(ra.agent_id) and RETRO_ID.fullmatch(ra.retro_id)) or
+       (the retro row exists and retros.agent_id != ra.agent_id): ra.teardown_state = "skipped"; return
+    if ra.csession_id is not null and (the retro_sessions row of ra.csession_id exists and its forgotten_at is null):
+        return                                    # the purge comes first; the next pass retries
+    if not as_ok: return                          # agent-spawn missing or older than MIN_AS: deferred (recovery_deferred)
+    if housekeeping:                              # a retry: check the agent is ours before touching it
+        sh, rc = as("show", ra.agent_id, "--no-liveness", "--json")             # 60 s
+        if rc == 10: ra.teardown_state = "done"; ra.torn_down_at = now; return  # unknown or torn down
+        if rc != 0 or "owner=session-audit" not in sh.agent.labels or "retro=" + ra.retro_id not in sh.agent.labels:
+            ra.teardown_state = "skipped" if rc == 0 else ra.teardown_state; return
+    out, rc = as("teardown", ra.agent_id, "--actor", actor, "--json")           # 120 s
+    if rc == 0 or rc == 10: ra.teardown_state = "done"; ra.torn_down_at = now  # 10: torn down or unknown
+    # any other result (a pre-teardown veto 11 or escalation 13, 20 live or tearing_down, 12, a timeout) stays pending
+```
+
+- In a run, `cleanup_agent` runs right after `cleanup` of the session row, under the retro's lease and within the same 30 s bound after a signal; a `retro_agents` row whose teardown is still `pending` makes `validate` warn `cleanup_incomplete` after a day, like a session row.
+- Housekeeping (step 5 and `prune`) retries every `pending` `retro_agents` row after the session rows, whether or not the retro row still exists; it needs agent-spawn and defers (warning `recovery_deferred`) without it. `retro delete` never touches `retro_agents` rows.
+- Recovery of a non-final interactive retro is unchanged (it acts on the recorded csession id, checks its labels and stops a live run with `claude-session stop`; agent-spawn's supervisor then parks its agent); a retro whose 16a never recorded a csession id but recorded an agent id is recovered with no claude-session call and its agent is torn down by the `retro_agents` retry.
+- agent-spawn's `teardown` closes the agent's dead window, deletes agent-spawn's copies of the prompt and inputs (which a launch that failed before a session existed keeps until teardown) and tombstones the agent; agent-spawn's own `pre-teardown` hooks may veto it, which leaves the row `pending`.
+- `prune` removes `retro_agents` rows that are `done` or `skipped`, and `pending` rows older than 400 days, and counts them in `tables.retro_agents`.
+
+### Store and outputs
+
+Migration 4000 (additive; the schema files change in the same PR as the code, because the parity tests pin them to the code):
+
+- `retros.mode` TEXT NOT NULL DEFAULT `'headless'` CHECK `mode IN ('headless', 'interactive')`; `retros.agent_id` TEXT NULL CHECK `agent_id IS NULL OR length(agent_id) = 11`.
+- `retro_agents`: `agent_id` TEXT PRIMARY KEY (length 11), `retro_id` TEXT NOT NULL (length 11), `csession_id` TEXT NULL (at most 128), `teardown_state` TEXT NOT NULL CHECK IN (`pending`, `done`, `skipped`), `torn_down_at` INTEGER NULL, `created_at` INTEGER NOT NULL. No text column; no index beyond the key.
+
+Schema changes (each additive: a new optional property, a new enum value, or a new key; no existing field changes meaning):
+
+```text
+schemas/defs.json   retro: + "mode": {"enum": ["headless", "interactive"]} (optional; always printed; absent means headless)
+                           + "agent_id": {"anyOf": [{"type": "string", "pattern": "^ag-[a-z2-7]{8}$"}, {"type": "null"}]} (optional; always printed)
+                    retro_row: + "mode" (optional, as above)
+                    retro_reason: + "agent_spawn_error" (and in the allOf clause of state failed)
+schemas/cli/error.json      details.reason enum + "agent_spawn_missing", "agent_spawn_too_old", "agent_spawn_error" (code failed)
+schemas/cli/retro-run.json  dry-run plan: + "mode" (as above), + "launcher": {"enum": ["claude-session", "agent-spawn"]} (optional)
+schemas/cli/validate.json   warnings enum + "agent_spawn_too_old"
+schemas/cli/prune.json      tables: + "retro_agents" (integer >= 0, optional)
+schemas/hooks/pre-retro.json, post-retro.json   + "mode" (optional; always sent)
+schemas/hooks/post-attention.json   details.failure_reason enum + "agent_spawn_error"
+schemas/log.json            retro_state entry: + "mode" (optional; always written)
+schemas/config.json         harness: + "agent_spawn_cmd": the shape of claude_session_cmd ({"type": "string", "minLength": 1, "maxLength": 256,
+                                "pattern": "^[A-Za-z0-9._/+-]{1,256}(?![\\s\\S])"}), default "agent-spawn"
+```
+
+Examples (copy):
+
+```json
+{"id": "ra-abcdefgh", "state": "done", "reason": null, "mode": "interactive", "agent_id": "ag-ijklmnop", "csession_id": "cs-qrstuvwx", "cost_usd": null, "num_turns": null, "sandbox_active": true}
+```
+
+```json
+{"tool": "session-audit", "hook": "pre-retro", "object_type": "retro", "object_id": "ra-abcdefgh", "event_id": "ev-abcdefghijklmnopqrstuvwxyz", "labels": [], "scope": {"sessions": [], "labels": [], "project": null, "since": "7d", "until": null, "kind": null, "outcome": null}, "sessions": 3, "digest_bytes": 41200, "items": 180, "skill": "session-audit:audit", "model": null, "key": "0000000000000000000000000000000000000000000000000000000000000000", "max_turns": 12, "timeout_seconds": 1200, "mode": "interactive"}
+```
+
+The first is an excerpt of a Retro object (the other members as today). In the `pre-retro` payload of an interactive run, `max_turns` carries `retro.max_turns` as today, but no turn bound is passed or enforced; a hook that gates spend reads `mode` (see design.md, Escalations). A `validate` warning `agent_spawn_too_old` is printed when agent-spawn is installed and its version is unparseable or below `MIN_AS` (never when it is missing, and never while `MIN_AS` is unset).
+
+### Safety model
+
+- **Same confinement.** The kind, `--reads-third-party`, `--no-implicit-done`, the tools, the profile, the sandbox level, the empty setting sources, the env allowlist and the plugin directories are the headless ones, passed per call, and the plan check verifies them on claude-session's own plan with the same rules (Retro launch item 1); agent-spawn has no config key that adds claude-session launch flags. The bind check verifies on claude-session's record, before anything executes, that the pending run is interactive, third-party-reading and tainted and carries the tool's labels. The sandbox rule of Retro launch item 7 applies to the outcome.
+- **The human.** The human at the window is trusted input to a tainted session: they can steer the retro, but not widen it. The session runs in `dontAsk` (anything not allowed is denied, never prompted for), the network allowlist is strict, and third-party-reading runs lose `TMUX`, `TMUX_PANE` and `SSH_AUTH_SOCK` (claude-session interface, Environment), so the session cannot reach the tmux server it runs in through the environment, and the sandbox confines its Bash. agent-spawn's promotion never applies (the run is interactive from the start), and the tool never resumes the session.
+- **What the human sees.** The model's output in the window may quote digest text, which is already redacted and sanitized; the window shows nothing the stored retro would not hold.
+- **Same artifact path.** The artifact is read from the frozen path `claude-session status --json` reports, after the run ended, with the same checks; nothing the human typed is stored.
+- **Files.** The digest copies exist in the tool's state directory (as for headless), in agent-spawn's private state directory until agent-spawn deletes them (when the session is allocated, or at teardown for a launch that failed before), and in claude-session's session directory until `forget --purge`. All three are private to the user (mode 0700 directories).
+- **Self-exclusion.** The csession id is recorded by 16a while the run is still pending, before `claude` can write a transcript, exactly as for headless (this is why ask A2 is required: agent-spawn's plain `launch` returns only once the run has started).
+- **Hooks.** session-audit fires `pre-retro`, `post-retro` and `post-attention` exactly as for headless. agent-spawn fires its own hooks for the agent (`pre-launch`, `post-launch`, `post-escalate`, `post-park`, `post-state-change`, `pre-teardown`, `post-teardown`) from the user's agent-spawn config; a `post-state-change` recipe wired to `ingest --session` must exclude the kind `audit`, as for claude-session's hook (Hooks).
+
+### Residual risks of the interactive mode
+
+- No turn bound: claude-session ignores `--max-turns` in interactive mode, and reports no cost for an interactive run, so the spend of an interactive retro is bounded only by `--timeout` (at most 2 h) and the human; the Retro object has `cost_usd: null`.
+- A same-user process that can run the command named by `harness.agent_spawn_cmd`, or forge its output, can show the tool a plan that passes; the bind check reads claude-session's own record of the run before it executes, and the outcome and the artifact come from claude-session, so a hostile agent-spawn can fail or cancel a retro but not change its confinement unless it also controls claude-session (the same trust the tool already gives `harness.claude_session_cmd`).
+- A crash between 16a returning and its ids being stored leaves a pending run that is never placed; claude-session ends it `never_adopted` and agent-spawn's liveness parks the agent `launch_failed`; the agent keeps no copy of the inputs (deleted at allocation) and the session keeps its staged copy until claude-session's `reconcile` (as for a crash after `start`, see Residual risks).
+- The trust dialog of an interactive session in the session directory may record that directory in Claude Code's own config when the human accepts it (to verify live).
+
+### agent-spawn requirements
+
+The interactive mode needs these agent-spawn capabilities. They are asks to agent-spawn, not features of this tool; `MIN_AS` is the first agent-spawn release that documents both, and the flag and command names here are the proposed ones (the implementing PR updates this section to agent-spawn's final names).
+
+- **A1, `--tools` pass-through.** `launch` (and its `--dry-run`) passes `--tools <name>...` to `claude-session start` unchanged, like the other claude-session launch flags (agent-spawn interface, Launch flags, lists none for tools; `session_backend.launch_flags` builds none). Without it the session gets the kind's default tools, which the headless guarantee does not allow, and the plan check refuses.
+- **A2, a deferred launch.** `launch --defer-placement` performs Launch order steps 1 to 6 (checks, hooks, allocation, `claude-session start`) and returns with the run still pending, printing `{"agent": <agent object>}` (with `agent_id`, `csession_id`, `run`, `labels`, `status: launching`) on exit 0 and the usual envelope otherwise; nothing is placed and no supervisor exists. `place <agent_id> [--wait] [--json]` performs steps 7 to 9 for that agent (the window, the supervisor, adoption) with the stored settings, printing the result object of `launch --wait`. A deferred agent that is never placed is left to claude-session's pending-run expiry (`never_adopted`) and parked `launch_failed` by liveness. Today a plain `launch` returns only once the run is started, after `claude` was spawned, so a caller cannot record the session before it can write a transcript.
+
 ## Slot contract
 
 The slot is `audit`; the default skill is `session-audit:audit`, bundled in `plugin/`. The bundled plugin is `plugin/` in the repo, installed as package data `session_audit/plugin` (wheel force-include); `plugin/.claude-plugin/plugin.json` is `{"name": "session-audit"}`, so the plugin name does not depend on the installed directory name. A test must check that the built wheel contains `session_audit/plugin/.claude-plugin/plugin.json` (a hidden directory) and that the installed plugin's name is `session-audit`.
@@ -1056,7 +1287,7 @@ every parse of claude-session output uses the same guard: an exception is claude
 
 Check 8: every model string (`summary`, `title`, `detail`, `target_hint`, `proposal`) goes through `fix_surrogates`, NFC, the redactor (see Digest) and, for each literal value v used by the masks, a check for `base64(v)` (three alignments), hex and URL-encoded `v`; each hit becomes `[REDACTED:<kind>]` and counts in the Retro object's `redacted`. The cut comes last: the string is shortened to its cap (`summary` 2000, `title` 120, `detail` 1500, `target_hint` 200, `proposal` 1500 characters) on a code point boundary and never inside a `[REDACTED:<kind>]` marker, so a stored string never exceeds its cap even when NFC or a marker made it longer; check 4 still rejects a string that is over its cap as written. Control, escape and bidi characters are kept as stored text but every display sanitizes them. The stored artifact is the checked, redacted object in `retro_artifacts`; the frozen bytes are never written to disk by the tool.
 
-The failure reasons, listed once, are `runner_lost`, `session_not_started`, `claude_session_error`, `session_failed`, `no_artifact`, `artifact_invalid`, `identity_mismatch`, `marker_mismatch` and `no_valid_findings`; the last five are the validation reasons (exit 22). A failed check 7 drops only the findings (or candidates) with the bad reference and records `dropped` counts; any other failed check discards the whole artifact. `counts.findings` equals the stored findings length (tool-enforced).
+The failure reasons, listed once, are `runner_lost`, `session_not_started`, `claude_session_error`, `agent_spawn_error` (interactive runs only, see Interactive retro), `session_failed`, `no_artifact`, `artifact_invalid`, `identity_mismatch`, `marker_mismatch` and `no_valid_findings`; the last five are the validation reasons (exit 22). A failed check 7 drops only the findings (or candidates) with the bad reference and records `dropped` counts; any other failed check discards the whole artifact. `counts.findings` equals the stored findings length (tool-enforced).
 
 Numbers in the stored retro (`counts`, `metrics`, cost) come from the store and the outcome object. Any number the model writes is not used.
 
@@ -1148,6 +1379,7 @@ Loading rules. `--config PATH` names the one file and reads no drop-ins; the fil
 | `ingest.fail_threshold` | `3` | Consecutive failed full ingests before `ingest_failing` |
 | `harness.enabled` | `auto` | `auto` (use claude-session when installed), `on` (a missing claude-session makes `ingest` exit 12 `claude_session_missing` and `validate` fail the check), `off` |
 | `harness.claude_session_cmd` | `claude-session` | Binding A command name |
+| `harness.agent_spawn_cmd` | `agent-spawn` | Binding A command name of agent-spawn, used only by `retro run --mode interactive` and by the cleanup of its agents (Interactive retro); an exec-bearing key like `harness.claude_session_cmd` |
 | `prices` | bundled, with `as_of` | USD per million tokens per model |
 | `cost.mismatch_margin` | `0.10` | Fraction for the `cost_mismatch` flag |
 | `retention.sessions` | `400d` | Sessions, agents, events, harness runs (also the window of the harness capture) |
@@ -1194,7 +1426,7 @@ Shapes the table leaves out: each `hooks` entry is `{cmd, timeout, async}` (`asy
 
 ## Labels
 
-Retro sessions carry `owner=session-audit`, `retro=<retro_id>` and `kind=audit`. They are checked as a sanity guard before recovery touches a session; the tool never looks a session up by label. The tool filters sessions on harness labels (`--label K=V`) and gives no key a meaning.
+Retro sessions carry `owner=session-audit`, `retro=<retro_id>` and `kind=audit`; an interactive retro session also carries agent-spawn's `agent=<agent_id>`, and its agent-spawn agent carries `owner=session-audit` and `retro=<retro_id>` (which also protects it from agent-spawn's `prune`, whose default `protect_labels` is `[owner]`). They are checked as a sanity guard before recovery touches a session; the tool never looks a session up by label. The tool filters sessions on harness labels (`--label K=V`) and gives no key a meaning.
 
 ## TUI
 
@@ -1304,6 +1536,7 @@ uninstall --dry-run: block lists the lines that would be removed
 - Recovery acts only on the `csession_id` stored before launch, after checking its labels; it never looks a session up by label. The tool never resumes, forks or labels the sessions it audits, and never runs `claude-session forget` on any session but its own retro sessions.
 - Labels are unauthenticated hints: a label scope is not a confidentiality boundary.
 - A retro session is tainted by design (third-party-reading); the tool never resumes it.
+- An interactive retro keeps every confinement of a headless one (the same kind, flags, tools, profile, sandbox and plan check); the human at the window adds trusted input but no permission: the session runs in `dontAsk`, so nothing outside the profile can be approved from the window (see Interactive retro, Safety model).
 
 ## Platform notes
 
@@ -1338,7 +1571,7 @@ Linux and WSL (Ubuntu) are tested. macOS is expected to work: the roots, `flock`
 
 ## Deviations from the design guide
 
-- `--mode interactive` is not offered in 0.x (design guide §11 "must offer `--mode`"); it follows in 1.x through agent-spawn.
+- `--mode interactive` (design guide §11 "must offer `--mode`") is offered through agent-spawn (see Interactive retro) only once a qualifying agent-spawn release exists (MIN_AS); until then it exits 2 `mode_unsupported`, which keeps the 0.x deviation. Even then it opens a terminal window only (`--placement window`), never `--placement here`, and it is refused without a terminal on stdin.
 - The built-in `audit` kind row (trusted, sandbox off, environment inherited, implicit done) is not used by this tool: the retro launch passes stricter per-call settings (design guide §11). The row remains the fallback for a direct `claude-session exec --kind audit` by hand. The tool's guarantee holds for any claude-session config: a config that changes a safety setting of the `audit` kind is refused, not used.
 - `--skill` accepts plugin skills only (`plugin:skill`); bare user or project skill names cannot load in a session with no setting sources (design guide §11).
 - `cron install --ingest-every` is an interval flag with minute and hour units, not a duration key (design guide §5).
