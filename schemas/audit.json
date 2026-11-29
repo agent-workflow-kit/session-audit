@@ -1,0 +1,358 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "session-audit/audit.json",
+  "title": "session-audit audit.jsonl record",
+  "description": "One record of audit.jsonl (1.x, retro publish): an attempted record before a send and an outcome record after it, paired by attempt_id. Hashes, ids and counts only: never payload text, argv, a path, ref or a credential. A recovery record (actor auto:recover) carries nulls for the caller inputs.",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ts": {
+      "$ref": "defs.json#/$defs/timestamp_ms"
+    },
+    "attempt_id": {
+      "$ref": "defs.json#/$defs/publication_id"
+    },
+    "actor": {
+      "$ref": "defs.json#/$defs/actor"
+    },
+    "actor_source": {
+      "enum": [
+        "flag",
+        "tty",
+        "default",
+        null
+      ]
+    },
+    "stdin_tty": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "decision_id": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "defs.json#/$defs/decision_id"
+      }
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "defs.json#/$defs/publish_target_name"
+        },
+        "type": {
+          "enum": [
+            "command",
+            "file"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "action": {
+      "const": "retro_publish"
+    },
+    "inputs": {
+      "type": "object",
+      "properties": {
+        "retro_id": {
+          "$ref": "defs.json#/$defs/retro_id"
+        },
+        "key": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "digest_sha256": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "payload_sha256": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "payload_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "payload_format": {
+          "const": 1
+        },
+        "include": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "summary",
+              "findings",
+              "candidates"
+            ]
+          }
+        },
+        "confirmed": {
+          "enum": [
+            "prompt",
+            "yes"
+          ]
+        },
+        "expect_payload": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "again_of": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_sha256": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "pipeline": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publish_pipeline"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "retro_id",
+        "key",
+        "digest_sha256",
+        "payload_sha256",
+        "payload_bytes",
+        "payload_format",
+        "include",
+        "confirmed",
+        "expect_payload",
+        "again_of",
+        "target_sha256",
+        "pipeline"
+      ],
+      "additionalProperties": false
+    },
+    "result": {
+      "enum": [
+        "attempted",
+        "ok",
+        "failed",
+        "unknown"
+      ]
+    },
+    "changed": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "$ref": "defs.json#/$defs/publication_reason"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "v",
+    "seq",
+    "ts",
+    "attempt_id",
+    "actor",
+    "actor_source",
+    "stdin_tty",
+    "decision_id",
+    "target",
+    "action",
+    "inputs",
+    "result",
+    "changed",
+    "reason"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "result": {
+            "enum": [
+              "attempted",
+              "ok"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "result": {
+            "const": "attempted"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "changed": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "result": {
+            "const": "unknown"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "changed": {
+            "type": "null"
+          },
+          "reason": {
+            "enum": [
+              "command_failed",
+              "command_timeout",
+              "command_signaled",
+              "output_limit",
+              "stdin_incomplete",
+              "interrupted",
+              "runner_lost"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "result": {
+            "const": "ok"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "changed": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "result": {
+            "const": "failed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "changed": {
+            "const": false
+          },
+          "reason": {
+            "enum": [
+              "not_sent",
+              "spawn_failed",
+              "write_failed",
+              "target_exists",
+              "link_unsupported",
+              "runner_lost",
+              "hook_vetoed",
+              "hook_escalated",
+              "interrupted",
+              "audit_failed",
+              "target_unsafe",
+              "lease_lost"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "actor": {
+            "not": {
+              "const": "auto:recover"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "actor_source": {
+            "enum": [
+              "flag",
+              "tty",
+              "default"
+            ]
+          },
+          "stdin_tty": {
+            "type": "boolean"
+          },
+          "inputs": {
+            "properties": {
+              "expect_payload": {
+                "type": "boolean"
+              },
+              "pipeline": {
+                "$ref": "defs.json#/$defs/publish_pipeline"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "actor": {
+            "const": "auto:recover"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "decision_id": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ]
+}
