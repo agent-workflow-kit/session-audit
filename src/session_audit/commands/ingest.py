@@ -83,7 +83,7 @@ from ..reader import (
     store_excluded,
     store_pruned_at,
 )
-from ..store import ReadConnection, Store, read_consistent, state_dir
+from ..store import ReadConnection, Store, has_rollups, read_consistent, state_dir
 from ..textsafe import fix_surrogates, sanitize
 
 # The ``meta.rules_version`` a fresh store is seeded with (migration 800); a dry run with no
@@ -297,6 +297,7 @@ class _Live(_Reader):
         self.store, self.lease, self.rules = store, lease, rules
         self.file_budget, self.deadline = file_budget, deadline
         self.force = False
+        self.rollups_table = has_rollups(store.conn)
 
     def read(
         self,
@@ -315,6 +316,7 @@ class _Live(_Reader):
             run_deadline=self.deadline,
             force=self.force,
             meta=meta,
+            rollups_table=self.rollups_table,
         )
         return _Read(
             result.lines,
@@ -438,6 +440,7 @@ def scan(
     gateway = ctx.gateway
     known: dict[str, bool] = {}
     touched: set[str] = set()
+    rollups_table = conn is not None and has_rollups(conn)
     for index, candidate in enumerate(ordered):
         if gateway.monotonic() >= deadline:
             for rest in ordered[index:]:
@@ -453,7 +456,8 @@ def scan(
         try:
             previous = load_progress(conn, candidate.path) if conn is not None else None
             rolled = (
-                previous is not None
+                rollups_table
+                and previous is not None
                 and conn is not None
                 and file_has_rollups(conn, candidate.session_id, candidate.path)
             )
@@ -532,15 +536,21 @@ def _set_meta(conn: sqlite3.Connection, key: str, value: object) -> None:
     )
 
 
+META_INT_MAX = 2**62
+
+
 def _meta_int(conn: sqlite3.Connection, key: str) -> int | None:
-    """An untyped ``meta`` value as an int (None when missing or not a whole number)."""
+    """An untyped ``meta`` value as an int (None when missing, not a whole number, or outside
+    ``0..META_INT_MAX``: a tampered value near SQLite's int64 limit would overflow the ``+ 1``
+    that follows it)."""
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
     if row is None or row[0] is None:
         return None
     try:
-        return int(row[0])
+        value = int(row[0])
     except (TypeError, ValueError, OverflowError):
         return None
+    return value if 0 <= value <= META_INT_MAX else None
 
 
 def is_clean_full(args: argparse.Namespace, tally: Tally, discovery: Discovery) -> bool:

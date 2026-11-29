@@ -122,7 +122,8 @@ class AgentMeta:
 class ScanStats:
     """Counters of one run. ``seen`` is every file whose name is a transcript name, whatever
     became of it. ``unsafe``, ``excluded`` and ``vanished`` feed the ingest counts of the same
-    names; ``pruned``, ``closed`` and ``unreadable_dirs`` have no ingest count of their own."""
+    names; ``pruned`` and ``closed`` are counted in ``files.unchanged`` only (a skipped file adds
+    no other count); ``unreadable_dirs`` has no ingest count of its own."""
 
     seen: int = 0
     unsafe: int = 0

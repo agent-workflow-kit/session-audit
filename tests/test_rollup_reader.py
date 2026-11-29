@@ -17,6 +17,9 @@ import pytest
 
 from session_audit.commands.ingest import is_clean_full
 from session_audit.eventstore import delete_file_rollups
+from session_audit.lease import IngestTarget, acquire
+from session_audit.migrations.m800_initial_schema import MIGRATION as M800
+from session_audit.store import open_store
 
 from .eventhelp import SESSION_A, Env, make_env
 from .eventhelp import message as env_message
@@ -31,6 +34,7 @@ from .ingesthelp import (
     messages,
     meta,
     scalar,
+    state_dir_of,
 )
 from .rolluphelp import roll_session, roll_up
 
@@ -186,6 +190,24 @@ def test_a_tampered_counter_is_replaced_by_one_more_than_a_sane_value(
     assert seq(_private_environment) == 1  # unreadable counts as 0 (gone_seq compares then wait)
 
 
+@pytest.mark.parametrize("tampered", [9223372036854775807, 1e30, 2**62 + 1, -5])
+def test_a_counter_outside_the_safe_range_counts_as_unreadable_and_ingest_succeeds(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    _private_environment: Path,
+    tampered: float,
+) -> None:
+    corpus.write_main(S1, messages("a", 2))
+    ingest(capsys, gw)
+    conn = connect(_private_environment)
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'clean_ingest_seq'", (tampered,))
+    conn.commit()
+    conn.close()
+    assert ingest(capsys, gw).code == 0  # no OverflowError from the +1
+    assert seq(_private_environment) == 1
+
+
 def test_an_unmounted_root_is_a_clean_empty_ingest_that_touches_no_mark(
     gw: TickGateway, corpus: Corpus, capsys: pytest.CaptureFixture[str], _private_environment: Path
 ) -> None:
@@ -198,6 +220,54 @@ def test_an_unmounted_root_is_a_clean_empty_ingest_that_touches_no_mark(
     assert doc["files"]["seen"] == 0 and doc["complete"] is True
     assert seq(_private_environment) == 2  # the pass (PR 3) is what treats the files as present
     assert list(gone_seqs(_private_environment).values()) == [1]
+
+
+def test_a_live_ingest_while_another_holder_has_the_lease_leaves_the_counter_alone(
+    gw: TickGateway, corpus: Corpus, capsys: pytest.CaptureFixture[str], _private_environment: Path
+) -> None:
+    corpus.write_main(S1, messages("a", 2))
+    ingest(capsys, gw)
+    assert seq(_private_environment) == 1
+    store = open_store(gw, str(state_dir_of(_private_environment)))
+    lease = acquire(store, IngestTarget())
+    assert lease is not None
+    try:
+        doc = ingest(capsys, gw).doc
+    finally:
+        lease.release()
+        store.close()
+    assert doc["already_running"] is True
+    assert seq(_private_environment) == 1
+
+
+def test_a_lease_taken_over_before_the_final_transaction_leaves_counter_and_stamp_alone(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    _private_environment: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit.commands import ingest as ingest_module
+
+    corpus.write_main(S1, messages("a", 2))
+    ingest(capsys, gw)
+    before = meta(_private_environment)
+    assert before["clean_ingest_seq"] == 1
+    real_scan = ingest_module.scan
+
+    def stealing(*args: object, **kwargs: object) -> object:
+        tally = real_scan(*args, **kwargs)  # type: ignore[arg-type]
+        conn = connect(_private_environment)
+        conn.execute("UPDATE meta SET value = '' WHERE key = 'ingest_lease'")
+        conn.commit()
+        conn.close()
+        return tally
+
+    monkeypatch.setattr(ingest_module, "scan", stealing)
+    assert ingest(capsys, gw).code == 1
+    after = meta(_private_environment)
+    assert after["clean_ingest_seq"] == 1
+    assert after["last_ingest_at"] == before["last_ingest_at"]
 
 
 # --- gone_seq ---------------------------------------------------------------------------------
@@ -251,6 +321,50 @@ def test_a_file_that_is_read_loses_its_mark_in_every_chunk_write_and_in_a_reset(
     corpus.append_main(S1, messages("b", 1))
     ingest(capsys, gw)
     assert gone_seqs(_private_environment)[bytes(here)] is None
+
+
+def _marks_after_each_transaction(env: Env, value: int) -> list[object]:
+    """Wrap ``env.store.transaction``: after each commit record ``files.gone_seq``, then mark the
+    file again as a pass running meanwhile would. Returns the list that fills as the run goes."""
+    seen: list[object] = []
+    env.conn.execute("UPDATE files SET gone_seq = ?", (value,))
+    real = env.store.transaction
+
+    @contextlib.contextmanager
+    def watching():  # type: ignore[no-untyped-def]
+        with real() as conn:
+            yield conn
+        seen.append(env.conn.execute("SELECT gone_seq FROM files").fetchone()[0])
+        env.conn.execute("UPDATE files SET gone_seq = ?", (value,))
+
+    env.store.transaction = watching  # type: ignore[method-assign]
+    return seen
+
+
+def test_every_chunk_commit_clears_a_mark_set_since_the_last_one(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    try:
+        env.write("a", _lines("k", 2))
+        env.ingest("a", session=SESSION_A)
+        env.write("a", _lines("k", 2) + _lines("n", 7))
+        seen = _marks_after_each_transaction(env, 9)
+        env.ingest("a", session=SESSION_A, chunk_lines=2)
+        assert len(seen) >= 3
+        assert seen == [None] * len(seen)
+    finally:
+        env.close()
+
+
+def test_a_reset_clears_a_mark_set_before_it(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    try:
+        env.write("a", _lines("k", 3))
+        env.ingest("a", session=SESSION_A)
+        seen = _marks_after_each_transaction(env, 9)
+        env.ingest("a", session=SESSION_A, force=True)
+        assert seen[0] is None  # the first transaction of a reread is the reset
+    finally:
+        env.close()
 
 
 def test_the_clear_covers_every_listed_file_of_a_large_corpus(
@@ -376,6 +490,33 @@ def test_a_rolled_file_that_is_gone_is_left_alone_by_a_rebuild(
     path.unlink()
     ingest(capsys, gw, "--rebuild", "--yes")
     assert rolled_state(_private_environment) == state
+
+
+def test_a_dry_run_on_a_store_without_migration_4500_exits_0(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    _private_environment: Path,
+) -> None:
+    corpus.write_main(S1, messages("a", 2))
+    old = open_store(gw, str(state_dir_of(_private_environment)), migrations=(M800,))
+    old.conn.execute("INSERT INTO files (id, path, dev, inode) VALUES (1, x'01', 1, 1)")
+    old.conn.execute(
+        "INSERT INTO sessions (session_id, project_dir, main_file_id, first_ingest_at, "
+        "last_ingest_at) VALUES (?, 'p', 1, 1, 2)",
+        (S1,),
+    )
+    old.close()
+    run = ingest(capsys, gw, "--dry-run")
+    assert run.code == 0, run.err
+    assert "no such" not in run.err
+    assert run.doc["files"]["new"] == 1  # the corpus file is new to the store
+    conn = connect(_private_environment)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    finally:
+        conn.close()
+    assert "rollups" not in tables  # a dry run migrates nothing
 
 
 # --- a new file of a closed session ---------------------------------------------------------------

@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 from session_audit.eventstore import FileResult, read_file
 from session_audit.incremental import load_progress
@@ -87,7 +88,7 @@ class Env:
         force: bool = False,
         run_deadline: float | None = None,
         file_budget: timedelta = BUDGET,
-        **limits: int,
+        **limits: Any,
     ) -> FileResult:
         path = self.path(name)
         handle = open(path, "rb")  # noqa: SIM115 - closed below

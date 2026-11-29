@@ -330,12 +330,8 @@ def load_progress(conn: sqlite3.Connection, path: bytes) -> Progress | None:
 
 def file_has_rollups(conn: sqlite3.Connection, session_id: str, path: bytes) -> bool:
     """Whether the stored file at ``path`` has rolled-up rows (``rollups``, migration 4500). The
-    lookup goes through the ``(session_id, file_id)`` index; a store without the table has none."""
-    has = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rollups'"
-    ).fetchone()
-    if has is None:
-        return False
+    lookup goes through the ``(session_id, file_id)`` index. The caller has checked once that the
+    table exists (``store.has_rollups``); a store without it has no rolled-up rows."""
     row = conn.execute(
         "SELECT 1 FROM rollups WHERE session_id = ? "
         "AND file_id = (SELECT id FROM files WHERE path = ?) LIMIT 1",

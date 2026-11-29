@@ -539,11 +539,11 @@ def delete_old_events(
     path: bytes,
     clock: Budget,
     *,
+    session_id: str,
     batch: int = DELETE_BATCH,
-    session_id: str | None = None,
 ) -> tuple[bool, int]:
     """Finish a pending deletion for the file at ``path`` (its ``rereading`` is set): batches of at
-    most ``batch`` rows (a file's events, then its rolled-up rows when ``session_id`` is given),
+    most ``batch`` rows (a file's events, then its rolled-up rows of ``session_id``),
     each its own short transaction with the lease checked, the lease margin
     ensured before it and the budget checked after it. The last batch clears ``rereading``.
     Returns ``(finished, deleted rows)``; not finished means a budget ended the run, and the next
@@ -556,10 +556,7 @@ def delete_old_events(
             row = conn.execute("SELECT id FROM files WHERE path = ?", (path,)).fetchone()
             if row is None:
                 return True, deleted
-            if session_id is None:
-                count, done = delete_batch(conn, row[0], batch)
-            else:
-                count, done = delete_file_batch(conn, session_id, row[0], batch)
+            count, done = delete_file_batch(conn, session_id, row[0], batch)
             deleted += count
             if done:
                 conn.execute("UPDATE files SET rereading = 0 WHERE id = ?", (row[0],))
@@ -661,6 +658,7 @@ def read_file(
     chunk_lines: int = CHUNK_LINES,
     chunk_events: int = CHUNK_EVENTS,
     delete_batch_size: int = DELETE_BATCH,
+    rollups_table: bool | None = None,
 ) -> FileResult:
     """Read one opened transcript into the store, under the ingest ``lease``.
 
@@ -671,8 +669,11 @@ def read_file(
     most ``chunk_lines`` lines or ``chunk_events`` events (a single line's events are never split)
     is then committed with the offset. A budget stops the run at a line boundary and the next run
     resumes. The ``chunk_*`` and ``delete_batch_size`` parameters exist so tests can scale the
-    limits down; production uses the defaults."""
+    limits down; production uses the defaults. ``rollups_table`` is whether the store has the
+    ``rollups`` table (None: asked here); a scan asks once and passes it for every file."""
     gateway = store.gateway
+    if rollups_table is None:
+        rollups_table = has_rollups(store.conn)
     clock = Budget(store, run_deadline, gateway.monotonic() + file_budget.total_seconds())
     run = IncrementalRead(
         opened,
@@ -682,7 +683,8 @@ def read_file(
         file_budget=file_budget,
         run_deadline=run_deadline,
         force=force,
-        rolled=file_has_rollups(store.conn, opened.candidate.session_id, opened.candidate.path),
+        rolled=rollups_table
+        and file_has_rollups(store.conn, opened.candidate.session_id, opened.candidate.path),
     )
     candidate = opened.candidate
     result = FileResult(run.reason, None)
