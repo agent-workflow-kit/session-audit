@@ -28,7 +28,7 @@ OWN_SCHEMA_ROOT = TESTS_ROOT.parent / "schemas"
 PINNED_SCHEMA_ROOT = TESTS_ROOT / "schemas" / "claude-session"
 AGENT_SPAWN_SCHEMA_ROOT = TESTS_ROOT / "schemas" / "agent-spawn"
 PINNED_VERSION = "0.45.3"
-AGENT_SPAWN_PINNED_VERSION = "0.38.2"
+AGENT_SPAWN_PINNED_VERSION = "0.38.3"
 MIN_CLAUDE_SESSION_VERSION = "0.45.2"  # design.md, Uses: the first release the retro can use
 
 

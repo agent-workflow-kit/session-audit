@@ -20,6 +20,10 @@ from .csversion import VERSION_OUTPUT_LIMIT, VERSION_TIMEOUT, Presence, VersionC
 from .gateway import CallStatus, Gateway
 
 MIN_AS: tuple[int, int, int] | None = None
+# The first agent-spawn release with ``list --no-liveness`` and ``show --no-liveness`` (0.38.0): the
+# floor of the opt-in record collection (``records``), separate from ``MIN_AS`` (interface, Record
+# enrichment, Sources).
+MIN_AS_RECORDS = (0, 38, 0)
 UNKNOWN = (0, 0, 0)  # a source tree
 _FIRST_LINE_MAX = 512
 _PREFIX = "agent-spawn "
@@ -32,6 +36,7 @@ INSTALL_HINT = (
 
 __all__ = [
     "MIN_AS",
+    "MIN_AS_RECORDS",
     "VERSION_TIMEOUT",
     "available",
     "check_version",
@@ -57,9 +62,14 @@ def parse_version(text: str) -> tuple[int, int, int] | None:
     return (int(found.group(1)), int(found.group(2)), int(found.group(3)))
 
 
-def check_version(gateway: Gateway, command: str) -> VersionCheck:
-    """Run ``<command> --version`` and classify what came back (only when ``MIN_AS`` is set)."""
-    minimum = MIN_AS
+def check_version(
+    gateway: Gateway, command: str, minimum: tuple[int, int, int] | None = None
+) -> VersionCheck:
+    """Run ``<command> --version`` and classify what came back against ``minimum``, which defaults
+    to ``MIN_AS`` (and is then required to be set); the record collection passes
+    ``MIN_AS_RECORDS``."""
+    if minimum is None:
+        minimum = MIN_AS
     if minimum is None:
         raise ValueError("MIN_AS is not set: the interactive mode is not offered")
     result = gateway.run(
