@@ -880,3 +880,82 @@ def test_a_real_run_checks_expect_payload_before_the_seam(
 ) -> None:
     prepare(home, config() + "  allow_yes: true\n")
     refused(run(capsys, gw, RETRO, "--yes", "--expect-payload", "0" * 64), "payload_changed")
+
+
+# --- review round 1 ------------------------------------------------------------------------------
+
+
+def test_a_dead_sending_row_that_never_started_the_send_does_not_count_against_the_limit(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    prepare(home, config() + "  per_day: 1\n")
+    day = gw.now().strftime("%Y-%m-%d")
+    sending(home, gw, live=False, id="pb-aaaaaaa7", retro_id=OTHER, day=day, send_started_at=None)
+    out = doc(run(capsys, gw, RETRO, "--dry-run"))
+    assert out["would_refuse"] is None and out["publish_remaining"] == 1
+
+
+def test_a_live_sending_row_counts_against_the_limit(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    prepare(home, config() + "  per_day: 1\n")
+    day = gw.now().strftime("%Y-%m-%d")
+    sending(home, gw, live=True, id="pb-aaaaaaa7", retro_id=OTHER, day=day, send_started_at=None)
+    out = doc(run(capsys, gw, RETRO, "--dry-run"))
+    assert out["would_refuse"] == "publish_limit" and out["publish_remaining"] == 0
+
+
+def test_a_dead_command_row_with_send_started_at_counts_against_the_limit(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    prepare(home, config() + "  per_day: 1\n")
+    day = gw.now().strftime("%Y-%m-%d")
+    sending(home, gw, live=False, id="pb-aaaaaaa7", retro_id=OTHER, day=day, send_started_at=1_000)
+    out = doc(run(capsys, gw, RETRO, "--dry-run"))
+    assert out["would_refuse"] == "publish_limit" and out["publish_remaining"] == 0
+
+
+def test_an_unknown_row_newer_than_a_published_row_blocks_until_again(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    prepare(home)
+    add_publication(home)  # published, pb-aaaaaaaa
+    add_publication(
+        home,
+        id="pb-bbbbbbbb",
+        state="unknown",
+        reason="command_timeout",
+        created_at=1_767_225_700_000,
+    )
+    dry = doc(run(capsys, gw, RETRO, "--dry-run"))
+    assert dry["would_refuse"] == "previous_unknown" and dry["already"] is False
+    details = refused(run(capsys, gw, RETRO, tty=True), "previous_unknown")
+    assert details["publication_id"] == "pb-bbbbbbbb"
+    again = doc(run(capsys, gw, RETRO, "--dry-run", "--again"))
+    assert again["would_refuse"] is None and again["publication"]["again_of"] == "pb-bbbbbbbb"
+
+
+def test_a_published_row_newer_than_an_unknown_row_is_already_not_previous_unknown(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    prepare(home)
+    add_publication(home, state="unknown", reason="command_failed")
+    add_publication(home, id="pb-bbbbbbbb", created_at=1_767_225_700_000)
+    out = doc(run(capsys, gw, RETRO, "--dry-run"))
+    assert out["already"] is True and out["would_refuse"] is None
+    again = doc(run(capsys, gw, RETRO, "--dry-run", "--again"))
+    assert again["publication"]["again_of"] == "pb-bbbbbbbb"
+
+
+def test_the_error_details_name_the_target_and_the_limit(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    prepare(home, config(argv="[/usr/bin/no-such-program-x]"))
+    unsafe = refused(run(capsys, gw, RETRO, "--dry-run"), "target_unsafe")
+    assert unsafe["field"] == f"publish.targets.{TARGET}"
+    prepare_limit = config() + "  per_day: 1\n"
+    write_config(home, prepare_limit)
+    day = gw.now().strftime("%Y-%m-%d")
+    add_publication(home, id="pb-aaaaaaa7", retro_id=OTHER, day=day)
+    limited = refused(run(capsys, gw, RETRO, tty=True), "publish_limit")
+    assert limited["limit"] == 1

@@ -413,3 +413,51 @@ def test_another_link_error_is_unsafe() -> None:
     gw.link_errors = [errno.EIO]
     assert probe(gw) == "target_unsafe"
     assert names(gw, "/home/me/notes/retros") == []
+
+
+# --- review round 1 ------------------------------------------------------------------------------
+
+
+def test_a_failed_unlink_of_a_probe_name_is_unsafe_even_after_a_refused_link() -> None:
+    gw = tree()
+    gw.link_errors = [errno.EPERM]
+    gw.unlink_errors = [errno.EIO]
+    assert probe(gw) == "target_unsafe"
+
+
+def test_a_failed_unlink_after_a_good_link_is_unsafe() -> None:
+    gw = tree()
+    gw.unlink_errors = [errno.EIO]
+    assert probe(gw) == "target_unsafe"
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o1777])
+def test_a_root_owned_group_or_world_writable_ancestor_is_unsafe(mode: int) -> None:
+    gw = tree()
+    gw.add_dir("/srv", uid=ROOT, mode=mode)
+    gw.add_dir("/srv/notes", uid=ME, mode=0o700)
+    assert directory(gw, "/srv/notes") == "target_unsafe"
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o1777])
+def test_a_writable_filesystem_root_is_unsafe(mode: int) -> None:
+    gw = tree()
+    gw.files["/"].mode = mode
+    assert directory(gw, "/home/me/notes/retros") == "target_unsafe"
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o1770, 0o707])
+def test_a_group_writable_target_is_unsafe_with_or_without_the_sticky_bit(mode: int) -> None:
+    gw = tree()
+    gw.files["/home/me/notes/retros"].mode = mode
+    assert directory(gw, "/home/me/notes/retros") == "target_unsafe"
+
+
+def test_a_mid_chain_ancestor_that_is_group_writable_is_unsafe_deep_in_the_path() -> None:
+    gw = tree()
+    gw.add_dir("/home/me/notes/a", uid=ME, mode=0o700)
+    gw.add_dir("/home/me/notes/a/b", uid=ME, mode=0o770)
+    gw.add_dir("/home/me/notes/a/b/c", uid=ME, mode=0o700)
+    assert directory(gw, "/home/me/notes/a/b/c") == "target_unsafe"
+    gw.files["/home/me/notes/a/b"].mode = 0o700
+    assert directory(gw, "/home/me/notes/a/b/c") is None

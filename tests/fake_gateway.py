@@ -134,6 +134,8 @@ class FakeGateway:
         self.pid_value = 4242
         # errnos the next ``FakeDir.link`` calls raise, in order (a file system that refuses links).
         self.link_errors: list[int] = []
+        # errnos raised (one per call, in order) by ``DirHandle.unlink`` instead of removing a name
+        self.unlink_errors: list[int] = []
         self.process_starts: dict[int, str] = {4242: "boot-4242"}  # pid -> start token (running)
         self._rules: list[tuple[tuple[str, ...], list[CallResult]]] = []
 
@@ -555,6 +557,8 @@ class FakeDir:
 
     def unlink(self, name: bytes) -> None:
         path = self._child(name)
+        if self._gateway.unlink_errors:
+            raise OSError(self._gateway.unlink_errors.pop(0), "scripted unlink error", path)
         if self._gateway._entry(path).kind == "dir":
             raise IsADirectoryError(errno.EISDIR, "is a directory", path)
         entry = self._gateway.files.pop(path)

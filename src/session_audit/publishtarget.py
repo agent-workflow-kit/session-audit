@@ -244,7 +244,8 @@ def check_directory(gateway: Gateway, path: str, refused: Sequence[str], home: s
 def probe_directory(gateway: Gateway, path: str, refused: Sequence[str], home: str) -> str | None:
     """``check_directory``, then the one write ``validate`` makes: a temporary file is created, a
     second name is linked to it, and both names are removed. ``link_unsupported`` when the link is
-    refused (EPERM, ENOTSUP, ENOSYS, EXDEV), ``target_unsafe`` for any other failure."""
+    refused (EPERM, ENOTSUP, ENOSYS, EXDEV), ``target_unsafe`` for any other failure, a failed
+    removal of either name included (it leaves a stray file, whatever came before)."""
     handle, reason = open_directory(gateway, path, refused, home)
     if handle is None:
         return reason
@@ -269,6 +270,6 @@ def probe_directory(gateway: Gateway, path: str, refused: Sequence[str], home: s
             try:
                 handle.unlink(name)
             except OSError:
-                outcome = outcome or TARGET_UNSAFE
+                outcome = TARGET_UNSAFE  # a stray probe file is a hazard, whatever came before
         handle.close()
     return outcome

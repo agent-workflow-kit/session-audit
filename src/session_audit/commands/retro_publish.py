@@ -139,11 +139,11 @@ def choose_target(ctx: Context, args: argparse.Namespace) -> str:
     return args.target
 
 
-def target_unsafe() -> errors.CliError:
+def target_unsafe(name: str) -> errors.CliError:
     return errors.CliError(
         "refused",
         "the publish target failed its safety check",
-        details={"reason": "target_unsafe"},
+        details={"reason": "target_unsafe", "field": f"publish.targets.{name}"},
         hint="Run session-audit validate; the program or directory must be owned by you or "
         "root and not writable by others (see the interface, Retro publish, Targets).",
     )
@@ -260,7 +260,7 @@ def build_plan(
     )
 
 
-def refusal(plan: Plan) -> errors.CliError | None:
+def refusal(plan: Plan, limit: int) -> errors.CliError | None:
     """The refusal of P11 for a real run (a dry run reports it as ``would_refuse``)."""
     kind, row = plan.decision.kind, plan.decision.row
     if kind in ("already_running", "previous_unknown"):
@@ -280,7 +280,11 @@ def refusal(plan: Plan) -> errors.CliError | None:
         return errors.CliError(
             "refused",
             "the daily publication limit is reached",
-            details={"reason": "publish_limit", "retro_id": plan.retro_id},
+            details={
+                "reason": "publish_limit",
+                "retro_id": plan.retro_id,
+                "limit": limit,
+            },
             hint="Raise publish.per_day or try again tomorrow.",
         )
     return None
@@ -309,7 +313,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         raise confirmation_required()
     # P6
     if target_reason(ctx, target) is not None:
-        raise target_unsafe()
+        raise target_unsafe(name)
     # P7 to P11, one consistent read of the store.
     plan = read_store(ctx, lambda conn: build_plan(ctx, args, name, target, conn))
     sha = hashlib.sha256(plan.payload).hexdigest()
@@ -324,7 +328,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         return dry_run(ctx, name, target, plan, sha, warnings)
     if already:
         return print_already(ctx, plan, name, target, sha, warnings)
-    refused_run = refusal(plan)
+    refused_run = refusal(plan, ctx.settings.publish.per_day)
     if refused_run is not None:
         raise refused_run
     # todo(#42): P13 to P19 (the confirmation, the claim, the hooks, the audit record, the send):

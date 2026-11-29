@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from .gateway import Gateway, discard_stream
 from .publishtext import display_safe
-from .textsafe import dumps_json, show, write_stderr
+from .textsafe import dumps_json, show, write_exact, write_stderr
 
 if TYPE_CHECKING:
     from .config import ConfigIssue, Settings
@@ -48,6 +48,18 @@ class Output:
 
     def stream(self) -> Any:
         return self._stream()
+
+    def write_raw(self, text: str) -> None:
+        """Write ``text`` as its exact UTF-8 bytes (see ``textsafe.write_exact``): never
+        re-encoded with replacement, so a body line shows what the hash covers."""
+        stream = self._stream()
+        if stream is None:
+            raise StdoutFailed("standard output is closed")
+        try:
+            write_exact(stream, text)
+            stream.flush()
+        except (OSError, ValueError) as exc:
+            raise StdoutFailed(type(exc).__name__) from None
 
     def write(self, text: str) -> None:
         stream = self._stream()
@@ -172,7 +184,7 @@ class Context:
         as it is sent); refused like ``stderr_raw`` with ``ValueError``, nothing written."""
         if not display_safe(line):
             raise ValueError("a line of raw output is not safe to display as it is")
-        self.out.write(line + "\n")
+        self.out.write_raw(line + "\n")
 
 
 @dataclass(frozen=True)

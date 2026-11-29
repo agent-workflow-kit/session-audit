@@ -100,6 +100,12 @@ def _text(pattern: re.Pattern[str], value: object) -> str:
     return value
 
 
+def _lease(pid: object, start: object, expires: object) -> lease.LeaseState:
+    if isinstance(pid, int) and isinstance(start, str) and isinstance(expires, int):
+        return lease.LeaseState(pid, start, expires)
+    return lease.LeaseState()
+
+
 def _row(raw: tuple[Any, ...]) -> Publication:
     (
         pid, retro_id, target, target_type, state, reason, sha, size, fmt, include, actor,
@@ -128,13 +134,7 @@ def _row(raw: tuple[Any, ...]) -> Publication:
         or len(set(parts)) != len(parts)
     ):
         raise _unfit()
-    held = (
-        lease.LeaseState(lease_pid, lease_start, lease_expires)
-        if isinstance(lease_pid, int)
-        and isinstance(lease_start, str)
-        and isinstance(lease_expires, int)
-        else lease.LeaseState()
-    )
+    held = _lease(lease_pid, lease_start, lease_expires)
     return Publication(
         id=pid,
         retro_id=_text(_RETRO_ID, retro_id),
@@ -170,12 +170,15 @@ class Pair:
 
     rows: tuple[Publication, ...]
     sent_today: int
+    # The leases of today's ``sending`` rows without ``send_started_at``: such a row counts only
+    # while its lease is live (a dead one is resolved to ``canceled`` and never counts).
+    unstarted: tuple[lease.LeaseState, ...] = ()
 
 
 def pair_state(conn: sqlite3.Connection | None, retro_id: str, target: str, day: str) -> Pair:
     """Read-only: the rows of the pair (a store without migration 4200 has none) and the daily
-    count (rows of ``day`` with ``send_started_at`` set, any state, plus ``sending`` rows, over all
-    targets)."""
+    count (rows of ``day`` with ``send_started_at`` set, any state, over all targets, plus the
+    leases of today's ``sending`` rows without it, which ``decide`` counts when live)."""
     if conn is None or not _has_table(conn):
         return Pair((), 0)
     found = conn.execute(
@@ -184,18 +187,27 @@ def pair_state(conn: sqlite3.Connection | None, retro_id: str, target: str, day:
         (retro_id, target),
     ).fetchall()
     sent = conn.execute(
-        "SELECT COUNT(*) FROM retro_publications WHERE day = ? "
-        "AND (send_started_at IS NOT NULL OR state = 'sending')",
+        "SELECT COUNT(*) FROM retro_publications WHERE day = ? AND send_started_at IS NOT NULL",
         (day,),
     ).fetchone()[0]
-    return Pair(tuple(_row(tuple(r)) for r in found), _int(sent))
+    unstarted = conn.execute(
+        "SELECT lease_pid, lease_start, lease_expires_at FROM retro_publications "
+        "WHERE day = ? AND state = 'sending' AND send_started_at IS NULL",
+        (day,),
+    ).fetchall()
+    return Pair(
+        tuple(_row(tuple(r)) for r in found),
+        _int(sent),
+        tuple(_lease(*tuple(r)) for r in unstarted),
+    )
 
 
 @dataclass(frozen=True)
 class Decision:
     """The outcome of P11: ``kind`` is None (nothing in the way), ``already`` (a published row and
-    no ``--again``: ``row`` is the newest published one), ``already_running`` (a live ``sending``
-    row), ``previous_unknown`` (an unknown row newer than every published one) or
+    no ``--again`` and no unknown row newer than it: ``row`` is the newest published one),
+    ``already_running`` (a live ``sending`` row), ``previous_unknown`` (an unknown row newer than
+    every published one, checked before ``already``, by ``(created_at, id)`` as ``validate``) or
     ``publish_limit``; ``row`` is the row it is about, ``again_of`` the id a new publication would
     record (``--again`` only)."""
 
@@ -213,9 +225,9 @@ def decide(gateway: Gateway, pair: Pair, *, again: bool, per_day: int) -> Decisi
     """Idempotency (interface): a ``sending`` row whose lease is live is ``already_running``; a
     dead one is resolved by the claim of a real run (a dead row without ``send_started_at`` ends
     ``canceled``, a dead command row with it ``unknown``; a dead file row is resolved by looking at
-    the note, which only a real run does, so it is ignored here). A published row without
-    ``--again`` is ``already``; an unknown row newer than every published row, without ``--again``,
-    is ``previous_unknown``; failed and canceled rows never block. The daily limit comes last."""
+    the note, which only a real run does, so it is ignored here). Without ``--again``, an unknown
+    row newer than every published row is ``previous_unknown`` (checked first), else a published
+    row is ``already``; failed and canceled rows never block. The daily limit comes last."""
     published = _newest([r for r in pair.rows if r.state == "published"])
     unknown = [r for r in pair.rows if r.state == "unknown"]
     unknown += [
@@ -227,7 +239,8 @@ def decide(gateway: Gateway, pair: Pair, *, again: bool, per_day: int) -> Decisi
         and not lease.is_live(gateway, r.lease)
     ]
     newest_unknown = _newest(unknown)
-    remaining = max(0, per_day - pair.sent_today)
+    sent_today = pair.sent_today + sum(1 for held in pair.unstarted if lease.is_live(gateway, held))
+    remaining = max(0, per_day - sent_today)
     again_of = None
     if again:
         previous = _newest([r for r in (published, newest_unknown) if r is not None])
@@ -236,14 +249,14 @@ def decide(gateway: Gateway, pair: Pair, *, again: bool, per_day: int) -> Decisi
         if row.state == "sending" and lease.is_live(gateway, row.lease):
             return Decision("already_running", row, again_of, remaining)
     if not again:
-        if published is not None:
-            return Decision("already", published, None, remaining)
         if newest_unknown is not None and (
             published is None
             or (newest_unknown.created_at, newest_unknown.id) > (published.created_at, published.id)
         ):
             return Decision("previous_unknown", newest_unknown, None, remaining)
-    if pair.sent_today >= per_day:
+        if published is not None:
+            return Decision("already", published, None, remaining)
+    if sent_today >= per_day:
         return Decision("publish_limit", None, again_of, remaining)
     return Decision(None, None, again_of, remaining)
 

@@ -43,7 +43,7 @@ session-audit retro run --since 7d --project ~/dev/my-project --dry-run
 session-audit cron install --ingest-every 1h
 ```
 
-`validate` checks the config, the transcript roots, the store and claude-session without writing anything. A dry-run retro prints the plan (which sessions, how many digest bytes, the content key) and spends nothing.
+`validate` checks the config, the transcript roots, the store and claude-session without writing anything (the one exception: with a `file` publish target configured it creates and removes two temporary dotfiles in that target's directory to test hard links). A dry-run retro prints the plan (which sessions, how many digest bytes, the content key) and spends nothing.
 
 ## Reading your usage
 
@@ -105,7 +105,7 @@ session-audit validate --probe
 session-audit validate --json
 ```
 
-`validate` is offline and read-only: it never writes, migrates, recovers or runs a hook. It prints one `name: ok` or `name: failed (reason)` line per check (`config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and with `--probe` also `probe_kinds` and `probe_sandbox`) and one `warning: NAME` line per warning. It exits 0 when everything passes, 2 for an invalid config and 12 for a failed check.
+`validate` is offline and read-only: it never writes (one exception: with a `file` publish target configured it creates and removes two temporary `.session-audit-validate-*` files in that target's directory to test hard links; a hard kill in between can leave one, which you may delete), migrates, recovers or runs a hook. It prints one `name: ok` or `name: failed (reason)` line per check (`config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and with `--probe` also `probe_kinds` and `probe_sandbox`) and one `warning: NAME` line per warning. It exits 0 when everything passes, 2 for an invalid config and 12 for a failed check.
 
 Besides `claude-session --version` and reading the crontab, only `--probe` runs programs: it asks claude-session (`kinds --json`) whether the `audit` profile resolves and whether a sandbox is available. Under an unsafe config `--probe` runs nothing and the version check uses the default `claude-session`. Hooks never run. Output carries closed tokens only, never config values or paths.
 

@@ -885,7 +885,7 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 64,
-                      "pattern": "^(?!SESSION_AUDIT_|LD_|DYLD_|PYTHON|GIT_|MALLOC_|(?:BASH_ENV|ENV|IFS|NODE_OPTIONS|PERL5LIB|RUBYOPT|SSH_AUTH_SOCK|GLIBC_TUNABLES|PERL5OPT|PERLLIB|RUBYLIB|NODE_PATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|GCONV_PATH|LOCPATH|NLSPATH|HOSTALIASES)(?![\\s\\S]))(?![\\s\\S]*_(?:PRELOAD|[Pp][Rr][Oo][Xx][Yy])(?![\\s\\S]))[A-Za-z_][A-Za-z0-9_]{0,63}(?![\\s\\S])"
+                      "pattern": "^(?!SESSION_AUDIT_|LD_|DYLD_|PYTHON|GIT_|MALLOC_|LUA_INIT_|(?:BASH_ENV|ENV|IFS|NODE_OPTIONS|PERL5LIB|RUBYOPT|SSH_AUTH_SOCK|GLIBC_TUNABLES|PERL5OPT|PERLLIB|RUBYLIB|NODE_PATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|GCONV_PATH|LOCPATH|NLSPATH|HOSTALIASES|SHELLOPTS|BASHOPTS|PS4|PERL5DB|LUA_INIT)(?![\\s\\S]))(?![\\s\\S]*_(?:PRELOAD|[Pp][Rr][Oo][Xx][Yy])(?![\\s\\S]))[A-Za-z_][A-Za-z0-9_]{0,63}(?![\\s\\S])"
                     },
                     "maxItems": 64,
                     "uniqueItems": true,

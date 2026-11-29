@@ -67,6 +67,8 @@ from pathlib import Path
 from typing import IO, Any, BinaryIO, Protocol
 from zoneinfo import ZoneInfo
 
+from .textsafe import write_exact
+
 DEFAULT_STDOUT_LIMIT = 8 * 1024 * 1024
 KILL_GRACE_SECONDS = 5.0
 HOOK_STDOUT_LIMIT = 64 * 1024 + 1  # a hook's stdout is read to 64 KiB; one byte more marks excess
@@ -998,7 +1000,7 @@ class SystemGateway:
             return ""
 
     def write_stderr(self, text: str) -> None:
-        sys.stderr.write(text)
+        write_exact(sys.stderr, text)
         sys.stderr.flush()
 
     def process_start(self, pid: int) -> str | None:
