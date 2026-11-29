@@ -26,6 +26,20 @@
     "parsed": 0,
     "unknown": 0
   },
+  "records": {
+    "agent_spawn": {
+      "captured": 0,
+      "errors": 0,
+      "listed": 0,
+      "state": "off"
+    },
+    "review_run": {
+      "captured": 0,
+      "errors": 0,
+      "listed": 0,
+      "state": "off"
+    }
+  },
   "sessions": {
     "new": 0,
     "updated": 0
