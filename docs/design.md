@@ -332,7 +332,7 @@ Four points were open in the first draft; they are decided and written into the 
 | `place --wait` exit codes and result for `done`, `exited-unreported`, a closed window (SIGHUP), a timeout and a forwarded SIGTERM; a window that cannot open | Same |
 | `forget --purge` then `agent-spawn teardown` (teardown exit 0 with the session missing); a `pre-teardown` veto leaves the row pending | Same |
 | From the window of the interactive retro, `/permissions`, `/sandbox`, `/add-dir`, `/mcp`, `/plugin`, `/resume`, `!cmd` bash mode and Shift+Tab permission-mode cycling have no effect on the session's permissions, sandbox, tool list, or MCP and plugin set (or claude-session disables them for third-party-reading interactive runs). `MIN_AS` is not set until this passes | Same |
-| A deferred agent (A2) stays placeable and unparked until claude-session's `never_adopted` expiry; `place` adopts it with no live launcher; the bind fields `current_run`, `run.pending`, `run.sandbox`, `run.permission_profile` (equal to the dry run plan's label for a profile file), `run.cwd` and `run.implicit_done` hold on a pending run | Same |
+| A deferred agent (A2) stays placeable and unparked until claude-session's `never_adopted` expiry; `place` adopts it with no live launcher; the bind fields `current_run`, `run.pending`, `run.sandbox`, `run.implicit_done` and the top-level `csession_dir` hold on a pending run (`run.cwd` is null while pending, so cwd is pinned by the plan check and re-checked in collect; `run.permission_profile`, nullable, is covered by the plan check) | Same |
 
 ## Dependencies
 

@@ -211,7 +211,7 @@ Deletes retros, their `retro_artifacts` rows and their digests, in one transacti
 
 `session-audit prune [--dry-run] [--actor ACTOR] [--json]`
 
-Applies the retention rules (see Retention) and runs the housekeeping step of Retro lifecycle (recovery, cleanup retries). It runs without claude-session: retention and local deletes still run, and recovery and cleanup wait with the warning `recovery_deferred`. It calls agent-spawn only for pending `retro_agents` rows (and defers them with `recovery_deferred` without it); each `show` (60 s) and `teardown` (120 s) call is bounded and the whole housekeeping step keeps its total bound. Retention is configured policy, so it does not ask for confirmation; automation may run it. `prune --dry-run` lists planned recoveries and touches nothing. Output `schemas/cli/prune.json`: `{dry_run, tables, recoveries, warnings}`. `tables` counts deleted rows per table (`sessions`, `agents`, `events`, `files`, `harness_runs`, `retros`, `digests`, `log_entries`, `retro_starts`, `retro_sessions`, `retro_agents`, `pruned_sessions`); `recoveries` lists the retro ids recovered (or, with `--dry-run`, to be recovered); `warnings` is a closed set (`ingest_busy`, `recovery_deferred`). Warnings go to stderr in `retro run` and to `warnings` here.
+Applies the retention rules (see Retention) and runs the housekeeping step of Retro lifecycle (recovery, cleanup retries). It runs without claude-session: retention and local deletes still run, and recovery and cleanup wait with the warning `recovery_deferred`. It calls agent-spawn only for pending `retro_agents` rows (and defers them with `recovery_deferred` without it); no further `retro_agents` retry starts after housekeeping's 120 s; a call already started ends within its own timeout (`show` 60 s, `teardown` 120 s). Retention is configured policy, so it does not ask for confirmation; automation may run it. `prune --dry-run` lists planned recoveries and touches nothing. Output `schemas/cli/prune.json`: `{dry_run, tables, recoveries, warnings}`. `tables` counts deleted rows per table (`sessions`, `agents`, `events`, `files`, `harness_runs`, `retros`, `digests`, `log_entries`, `retro_starts`, `retro_sessions`, `retro_agents`, `pruned_sessions`); `recoveries` lists the retro ids recovered (or, with `--dry-run`, to be recovered); `warnings` is a closed set (`ingest_busy`, `recovery_deferred`). Warnings go to stderr in `retro run` and to `warnings` here.
 
 ### `export`
 
@@ -697,7 +697,7 @@ housekeeping (start of retro run, and prune; never ingest or validate; --dry-run
           st, rc = cs("status", r.csid, "--json")                 # 60 s
           if rc not in (0, 10): release(r); warning recovery_deferred; continue      # retried next time
           if rc == 0 and ("owner=session-audit" not in st.labels or "retro=" + r.id not in st.labels):
-              set its retro_sessions cleanup = "skipped"; final(r, "failed", "runner_lost", warning recovery_skipped); continue
+              set its retro_sessions cleanup = "skipped"; skip_agents(r.csid); final(r, "failed", "runner_lost", warning recovery_skipped); continue
           if rc == 0 and st.run is live: cs("stop", r.csid, "--grace", "10s", "--json")
       delete_local(r.id); final(r, "failed", "runner_lost")      # fires post-retro and post-attention retro_failed, actor auto:recover
   if cs_ok: for rs in retro_sessions where cleanup in (pending, incomplete): cleanup(rs)
@@ -964,12 +964,13 @@ The order at the end of a run is: collect, validate (reads the frozen artifact b
 ```text
 def collect(r):                                   # after exec (--mode interactive: the place child) returns; never in recovery
     st, rc = cs("status", r.csid, "--json")        # 60 s; rc != 0 or unparseable -> claude_session_error
+    --mode interactive: realpath(st.run.cwd) == realpath(sessions_root/csid/work) (sp.cwd with the real id), else claude_session_error
     store r.cost_usd, r.num_turns, r.sandbox_active, r.outcome from st.run; return st   # validation reads st.run.report
 def cleanup(rs):                                  # rs: a retro_sessions row; idempotent; housekeeping repeats it
     if rs.cleanup not in ("pending", "incomplete"): return
-    if not row_binds_its_own_paths(rs): rs.cleanup = "skipped"; return          # nothing is touched
+    if not row_binds_its_own_paths(rs): rs.cleanup = "skipped"; skip_agents(rs.csession_id); return   # nothing is touched
     if rs.forgotten_at is null:
-        if housekeeping and cs("status", ...) shows no owner/retro labels of rs.retro_id: rs.cleanup = "skipped"; return
+        if housekeeping and cs("status", ...) shows no owner/retro labels of rs.retro_id: rs.cleanup = "skipped"; skip_agents(rs.csession_id); return
         out, rc = cs("forget", rs.csession_id, "--purge", "--json")
         if rc == 20: cs("stop", rs.csession_id, "--grace", "5s", "--json"); out, rc = cs("forget", rs.csession_id, "--purge", "--json")
         if rc == 10 or (rc in (0, 12) and out is a forget object whose forgotten list holds rs.csession_id):
@@ -986,6 +987,7 @@ def cleanup(rs):                                  # rs: a retro_sessions row; id
             else: files_ok = False
     files_ok &= delete_local(rs.retro_id)
     rs.cleanup = "pending" if not files_ok else ("done" if purged else "incomplete")
+def skip_agents(csid): set ra.teardown_state = "skipped" on every retro_agents row ra with ra.csession_id == csid and ra.teardown_state == "pending"
 def remove_tree(parent, rel):                     # absent: True; fd-based; never follows a symlink
     lstat the last component of rel first: a symlink there is unlinked (never followed) and the result is True
     open parent, then each component of rel, with O_DIRECTORY|O_NOFOLLOW; every directory owned by me, same device
@@ -1124,13 +1126,13 @@ never_reached_model(csid, run):                    # the one refund test of ever
     st, rc = cs("status", csid, "--json")          # 60 s
     rc == 0 and st.current_run == run and st.run.run == run and
         (st.run.pending is True or (st.run.outcome is not null and st.run.phase == "launch" and st.run.session_started_at is null))
-16b bind check (the run is pending; nothing has executed):
+16b bind check (the run is pending; nothing has executed; status.json: run.cwd is null for a pending run and run.permission_profile is nullable,
+        so neither is compared here: the plan check pins sp.cwd and sp.permission_profile, and collect re-checks the cwd after adoption):
     st, rc = cs("status", csid, "--json")          # 60 s
     rc == 0 and st.current_run == run and st.run.run == run and st.run.pending is True and the run is not final (st.run.outcome is null)
         and st.run.mode == "interactive" and st.run.reads_third_party is True and st.tainted is True
         and st.run.implicit_done is False and st.run.sandbox == sp.sandbox.mode ("required")
-        and st.run.permission_profile == sp.permission_profile
-        and realpath(st.run.cwd) == realpath(sessions_root/csid/work)         # sp.cwd has the placeholder id, so the real id is substituted
+        and realpath(st.csession_dir) == realpath(sessions_root/csid)         # top-level, never null; run.cwd is null while pending
         and st.labels contain owner=session-audit, retro=<retro_id> and agent=<aid>
     else: cs("stop", csid, "--grace", "5s", "--json"); final failed/claude_session_error; refund only by never_reached_model;
         cleanup; post-retro; exit 12
@@ -1142,15 +1144,16 @@ never_reached_model(csid, run):                    # the one refund test of ever
         map (E, R.run) by the Outcome mapping table exactly as the adopting exec's (exit, outcome)
     R is an error envelope whose code is handoff_failed or whose tool is termctl (the window could not be opened;
         agent-spawn cancels the pending run itself when no supervisor exists): do not refund blindly:
-        cs("status", csid, "--json"): the run is final with phase "launch" and session_started_at null
+        cs("stop", csid, "--grace", "5s", "--json")              # first; a no-op on an ended run
+        never_reached_model(csid, run) (evaluated after the stop; a pending or launch-ended run)
             -> final failed/session_not_started, no end_reason, retryable false; refunded
-        a live run, or a status that cannot be read or parsed: cs("stop", csid, "--grace", "5s", "--json"), collect as in 16d,
+        else (a started run, or a status that cannot be read or parsed): collect as in 16d when readable,
             final failed/agent_spawn_error, not refunded
     anything else (another envelope, an unparseable or disagreeing document, E outside 0, 11 to 18): failed/agent_spawn_error
 16d collect, the sandbox rule of Retro launch item 7, Retro validation, final state, cleanup, post-retro: as for headless
 ```
 
-`R.run` is claude-session's outcome object (`$defs/outcome`), so the rows of Outcome mapping apply unchanged: `done` is validated, `blocked` and `needs-input` escalate, 14 to 18 pass through, a launch-phase end is `session_not_started`. A refund follows Retro lifecycle, Daily limit, through `never_reached_model` only: a run whose recorded csession id shows it pending, or ended in the launch phase with a null `session_started_at`, is refunded (a failed 16a or bind check once the run is stopped, a window that never opened whose status shows that, and a launch-phase outcome that agrees with its exit). With no valid recorded id there is no refund, and a live run (including one behind a `handoff_failed` envelope) is stopped, collected and not refunded. `cost_usd` and `num_turns` are null for an interactive run (claude-session reports no cost for interactive runs) and are stored as null; `sandbox_active` is collected as for headless.
+`R.run` is claude-session's outcome object (`$defs/outcome`), so the rows of Outcome mapping apply unchanged: `done` is validated, `blocked` and `needs-input` escalate, 14 to 18 pass through, a launch-phase end is `session_not_started`. A refund follows Retro lifecycle, Daily limit, through `never_reached_model` only: a run whose recorded csession id shows it pending, or ended in the launch phase with a null `session_started_at`, is refunded (a failed 16a or bind check once the run is stopped, a window that never opened whose status shows that, and a launch-phase outcome that agrees with its exit). With no valid recorded id there is no refund, and a started or unreadable run (including one behind a `handoff_failed` or termctl envelope, judged by `never_reached_model` after `stop`) is stopped, collected and not refunded. `cost_usd` and `num_turns` are null for an interactive run (claude-session reports no cost for interactive runs) and are stored as null; `sandbox_active` is collected as for headless.
 
 A human ends the session in the window, or `auto_exit` ends `claude` after the report (Launch flags). What follows is decided by claude-session's outcome: a `claude-session report done` with the artifact is `done` and is validated; quitting without a report is `exited-unreported` (exit 14, `session_failed`); closing the window forwards SIGHUP to the session (`killed`, exit 15 not caused by the tool, `session_failed`); a human who walks away is bounded by `--timeout` (claude-session ends the run `timeout`, exit 16), and the tool's deadline backs it up. A run waiting at Claude Code's trust dialog of the session directory counts as started and is bounded by the same timeout.
 
@@ -1199,7 +1202,7 @@ def cleanup_agent(ra):                            # ra: a retro_agents row; idem
 
 - `cleanup` marks the `retro_agents` rows of a csession id it skips as `skipped` in the same step, so a session row that prune later removes never lets agent-spawn's plain forget reach a session without the tool's labels. A torn-down agent shows its tombstone with exit 0 (agent-spawn interface, `show`); exit 10 is an unknown id or a pruned tombstone.
 - In a run, `cleanup_agent` runs right after `cleanup` of the session row, under the retro's lease and within the same 30 s cleanup bound after a signal; a `retro_agents` row whose teardown is still `pending` makes `validate` warn `cleanup_incomplete` after a day, like a session row.
-- Housekeeping (step 5 and `prune`) retries every `pending` `retro_agents` row after the session rows, whether or not the retro row still exists; it needs agent-spawn and defers (warning `recovery_deferred`) without it, and it stays inside housekeeping's total bound of 120 s with each `show` (60 s) and `teardown` (120 s) call bounded. `retro delete` never touches `retro_agents` rows.
+- Housekeeping (step 5 and `prune`) retries every `pending` `retro_agents` row after the session rows, whether or not the retro row still exists; it needs agent-spawn and defers (warning `recovery_deferred`) without it, and no further `retro_agents` retry starts after housekeeping's 120 s; a call already started ends within its own timeout (`show` 60 s, `teardown` 120 s). `retro delete` never touches `retro_agents` rows.
 - Recovery of a non-final interactive retro is unchanged (it acts on the recorded csession id, checks its labels and stops a live run with `claude-session stop`; agent-spawn's supervisor then parks its agent); a retro whose 16a never recorded a csession id but recorded an agent id is recovered with no claude-session call and its agent is torn down by the `retro_agents` retry.
 - agent-spawn's `teardown` closes the agent's dead window, deletes agent-spawn's copies of the prompt and inputs (which a launch that failed before a session existed keeps until teardown) and tombstones the agent; agent-spawn's own `pre-teardown` hooks may veto it, which leaves the row `pending`.
 - `prune` removes `retro_agents` rows that are `done` or `skipped`, and `pending` rows older than 400 days, and counts them in `tables.retro_agents`.
@@ -1252,7 +1255,7 @@ The first is an excerpt of a Retro object (the other members as today). In the `
 
 ### Safety model
 
-- **Same confinement.** The kind, `--reads-third-party`, `--no-implicit-done`, the tools, the profile, the sandbox level, the empty setting sources, the env allowlist and the plugin directories are the headless ones, passed per call, and the plan check verifies them on claude-session's own plan with the same rules (Retro launch item 1); agent-spawn has no config key that adds claude-session launch flags. The bind check verifies on claude-session's record, before anything executes, that the pending run is the current run and is interactive, third-party-reading, tainted, not implicit-done, in the plan's sandbox, permission profile and session directory, and carries the tool's labels (agent-spawn adds `agent=<agent_id>` to `claude-session start`: its interface, Launch order step 6). For the tools, the setting sources and the environment allowlist the claim rests on the dry run plan plus agent-spawn passing the same flags (Plan check). The sandbox rule of Retro launch item 7 applies to the outcome.
+- **Same confinement.** The kind, `--reads-third-party`, `--no-implicit-done`, the tools, the profile, the sandbox level, the empty setting sources, the env allowlist and the plugin directories are the headless ones, passed per call, and the plan check verifies them on claude-session's own plan with the same rules (Retro launch item 1); agent-spawn has no config key that adds claude-session launch flags. The bind check verifies on claude-session's record, before anything executes, that the pending run is the current run and is interactive, third-party-reading, tainted, not implicit-done, in the plan's sandbox and session directory, and carries the tool's labels (agent-spawn adds `agent=<agent_id>` to `claude-session start`: its interface, Launch order step 6). The pending run's `cwd` is null and its permission profile is not guaranteed, so the plan check pins both (`sp.cwd`, `sp.permission_profile`) and collect re-checks the `cwd` after adoption. For the tools, the setting sources and the environment allowlist the claim rests on the dry run plan plus agent-spawn passing the same flags (Plan check). The sandbox rule of Retro launch item 7 applies to the outcome.
 - **The human.** The human at the window is trusted input to a tainted session: they can steer the retro and are expected to be unable to widen it (to verify live: from the window, `/permissions`, `/sandbox`, `/add-dir`, `/mcp`, `/plugin`, `/resume`, `!` bash mode and Shift+Tab permission-mode cycling must not change the session's permissions, sandbox, tool list or MCP and plugin set, or claude-session must disable them for a third-party-reading interactive run; `MIN_AS` stays unset until this passes). The session runs in `dontAsk` (anything not allowed is denied, never prompted for), the network allowlist is strict, and third-party-reading runs lose `TMUX`, `TMUX_PANE` and `SSH_AUTH_SOCK` (claude-session interface, Environment), so the session cannot reach the tmux server it runs in through the environment, and the sandbox confines its Bash. agent-spawn's promotion never applies (the run is interactive from the start), and the tool never resumes the session.
 - **What the human sees.** The model's output in the window may quote digest text, which is already redacted and sanitized; the window shows nothing the stored retro would not hold.
 - **Same artifact path.** The artifact is read from the frozen path `claude-session status --json` reports, after the run ended, with the same checks; nothing the human typed is stored.
@@ -1265,7 +1268,7 @@ The first is an excerpt of a Retro object (the other members as today). In the `
 - No turn bound: claude-session ignores `--max-turns` in interactive mode, and reports no cost for an interactive run, so the spend of an interactive retro is bounded only by `--timeout` (at most 2 h) and the human; the Retro object has `cost_usd: null`.
 - A same-user process that can run the command named by `harness.agent_spawn_cmd`, or forge its output, can show the tool a plan that passes; the bind check reads claude-session's own record of the run before it executes, and the outcome and the artifact come from claude-session, so a hostile agent-spawn can fail or cancel a retro but not change its confinement unless it also controls claude-session (the same trust the tool already gives `harness.claude_session_cmd`).
 - A crash between 16a returning and its ids being stored leaves a pending run that is never placed; claude-session ends it `never_adopted` and agent-spawn's liveness parks the agent `launch_failed`; the agent keeps no copy of the inputs (deleted at allocation) and the session keeps its staged copy until claude-session's `reconcile` (as for a crash after `start`, see Residual risks).
-- agent-spawn's real `launch` output carries no `session_start_argv`, so the flags it passed to `claude-session start` are not re-read; a hostile or buggy agent-spawn that passes different flags than its dry run is caught only by the bind check's fields (mode, taint, sandbox, profile, cwd, labels), not for `--tools`, `--setting-sources` or the environment allowlist, unless ask A2's `session_start_argv` ships.
+- agent-spawn's real `launch` output carries no `session_start_argv`, so the flags it passed to `claude-session start` are not re-read; a hostile or buggy agent-spawn that passes different flags than its dry run is caught only by the bind check's fields (mode, taint, sandbox, session directory, labels) and collect's cwd re-check, not for `--tools`, `--setting-sources` or the environment allowlist, unless ask A2's `session_start_argv` ships.
 - A crash between 16a returning and its transaction leaves an agent-spawn agent record this tool never tears down (it never scans by label). agent-spawn parks it `launch_failed`, and its `prune` never removes it (`prune.protect_labels` defaults to `[owner]`). The user finds it with `agent-spawn list --label owner=session-audit --json` (also `--status parked`), checks it with `agent-spawn show <agent_id>` and runs `agent-spawn teardown <agent_id>` once it is parked (a `launching` agent exits 20).
 - The trust dialog of an interactive session in the session directory may record that directory in Claude Code's own config when the human accepts it (to verify live).
 
@@ -1515,7 +1518,7 @@ pruned_sessions rows older than 2 x retention.sessions are removed
 harness_runs rows with their own updated_at < now - retention.sessions are removed (not the session age)
 prune retros with created_at < now - retention.retros, only in a final state (with their retro_artifacts row and digest)
 retro_sessions rows are removed when cleanup is done, incomplete or skipped AND (no transcript root holds the row's project_dir
-    (lexists, checked at prune) OR created_at < now - 400 days)
+    (lexists, checked at prune) OR created_at < now - 400 days) AND (cleanup is not skipped OR no pending retro_agents row has its csession_id)
 retro_agents rows (after retro_sessions) are removed when teardown_state is done or skipped, or pending and created_at < now - 400 days
 prune digests older than retention.digests; log entries older than retention.log (rewrite under the log lock)
 retro_starts rows older than two days are removed
