@@ -30,9 +30,16 @@ harness:
   enabled: auto
   # Command name of claude-session (binding A).
   claude_session_cmd: claude-session
-  # Command name of agent-spawn (binding A). Used only by `retro run --mode interactive` and by the
-  # cleanup of the agents it created; with no interactive run it is never called.
+  # Command name of agent-spawn (binding A). Used by `retro run --mode interactive`, by the cleanup
+  # of the agents it created and, when `records` lists agent-spawn, by the record collection of
+  # `ingest`; with none of those it is never called.
   agent_spawn_cmd: agent-spawn
+  # Command name of review-run (binding A). Used only by the record collection of `ingest` when
+  # `records` lists review-run, and by `validate --probe`.
+  review_run_cmd: review-run
+  # Record sources `ingest` copies facts from, a subset of agent-spawn and review-run. Empty (the
+  # default) means no program is called for enrichment. A later drop-in's list replaces this one.
+  records: []
 
 # Price table, USD per million tokens per model (exact name, else longest prefix).
 # Extends the bundled table; validate warns when as_of is older than 180 days.
