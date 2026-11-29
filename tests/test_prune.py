@@ -533,6 +533,7 @@ def test_the_dry_run_reports_what_the_real_run_deletes_and_writes_nothing(
         "retro_sessions": 1,
         "retro_agents": 0,
         "pruned_sessions": 1,
+        "rollups": 0,
     }
     assert_golden(dry.doc, "prune-seeded")
 
