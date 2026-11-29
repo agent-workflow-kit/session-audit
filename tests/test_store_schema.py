@@ -481,6 +481,7 @@ def _publication(**change: object) -> dict[str, object]:
 @pytest.mark.parametrize(
     "change",
     [
+        {"id": None},
         {"id": "pb-short"},
         {"id": "pb-aaaaaaaaa"},
         {"retro_id": "ra-short"},

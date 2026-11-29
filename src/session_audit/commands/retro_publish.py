@@ -70,7 +70,7 @@ def check(ctx: Context, args: argparse.Namespace) -> None:
         raise errors.from_grammar(exc) from None
     if args.yes and not args.dry_run and args.expect_payload is None:
         raise errors.usage(
-            "--yes needs --expect-payload",
+            "--yes needs a hash bound to a preview",
             field="--expect-payload",
             hint="Preview with --dry-run, then pass --yes --expect-payload <payload_sha256>.",
         )
@@ -126,8 +126,14 @@ def choose_target(ctx: Context, args: argparse.Namespace) -> str:
 
 def run(ctx: Context, args: argparse.Namespace) -> int:
     # P2: an unsafe or invalid config was refused before ``run``; a store written by a newer
-    # version is refused here. The store is opened read-only (a missing one is not created).
-    read_store(ctx, lambda conn: None)
+    # version is refused here, and only that: any other store error is deferred (publish_disabled
+    # at P3 must stay reachable with a damaged store) and surfaces where the store is first used.
+    # The store is opened read-only (a missing one is not created).
+    try:
+        read_store(ctx, lambda conn: None)
+    except errors.CliError as exc:
+        if exc.details.get("reason") == "store_newer":
+            raise
     # P3
     if not ctx.settings.publish.targets:
         raise publish_disabled()
@@ -138,7 +144,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     # P5: without --yes a human must be able to answer: a terminal on stdin and on stderr.
     if not ctx.yes and not ctx.dry_run and not (ctx.stdin_is_tty and ctx.stderr_is_tty):
         raise confirmation_required()
-    # TODO(#42): P6 to P12 (target checks, the retro lookup, the payload, the dry run), P13 to P19
+    # todo(#42): P6 to P12 (target checks, the retro lookup, the payload, the dry run), P13 to P19
     # (the confirmation, the claim, the hooks, the audit record, the send): the later steps of the
     # implementation split in design.md, Retro publish.
     raise a.not_implemented()

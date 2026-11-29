@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .gateway import Gateway, discard_stream
-from .textsafe import dumps_json, show, write_stderr
+from .textsafe import dumps_json, sanitize, show, write_stderr
 
 if TYPE_CHECKING:
     from .config import ConfigIssue, Settings
@@ -155,13 +155,17 @@ class Context:
 
     def stderr_raw(self, line: str) -> None:
         """One line on stderr exactly as given, with no sanitizer: the sanitizer would rewrite the
-        tool's own ``<U+XXXX>`` markers and so hide the bytes of a publish body. The caller must
-        have checked that every character is one the sanitizer keeps (or the ASCII ``<`` of a
-        tool marker). A broken stderr is not worth dying for (as ``stderr_line``)."""
-        try:
-            self.gateway.write_stderr(line + "\n")
-        except (OSError, ValueError, AttributeError):
-            discard_stream(sys.stderr)
+        tool's own ``<U+XXXX>`` markers and so hide the bytes of a publish body. It is not a way
+        around the sanitizer: a line is refused with ``ValueError``, nothing written, when the
+        sanitizer would change anything in it other than a literal ``<U+`` (so a control, format,
+        surrogate, private-use or unassigned character, a bidi override or a line break never
+        reaches the terminal). ``OSError`` and ``ValueError`` of a broken stderr propagate (the
+        caller decides: before the claim it refuses, after it the outcome stands)."""
+        # A tool marker holds the ASCII ``<U+``, the one thing the sanitizer rewrites in kept text.
+        plain = line.replace("<U+", "<")
+        if sanitize(plain) != plain:
+            raise ValueError("a line of raw stderr holds a character the sanitizer would replace")
+        self.gateway.write_stderr(line + "\n")
 
 
 @dataclass(frozen=True)

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import errno
 import fcntl
 import math
 import os
@@ -112,6 +113,9 @@ class CallResult:
     # that ended before the last byte was written and a close error. It is what ``retro publish``
     # needs to tell a delivered payload from one the command never read: a kernel pipe buffer
     # that accepted the bytes counts as written, because nothing here can see inside the child.
+    # So a payload that fits the pipe buffer (64 KiB) is complete even when the child never read
+    # it, and a child that exits before the first write may race into a broken pipe (the safe
+    # direction: not complete).
     stdin_complete: bool = True
 
     @property
@@ -143,7 +147,8 @@ class FileContent:
 class DirHandle(Protocol):
     """An open directory descriptor. Every name is a single path component in raw bytes and is
     looked up relative to the descriptor, never through a path, so a component swapped for a
-    symlink after it was listed is never followed (``openat`` semantics)."""
+    symlink after it was listed is never followed (``openat`` semantics). After ``close`` every
+    operation raises ``OSError(EBADF)``; ``close`` itself may be repeated."""
 
     @property
     def path(self) -> bytes:
@@ -1199,9 +1204,16 @@ class _SystemDir:
     def path(self) -> bytes:
         return self._path
 
+    def _live(self) -> int:
+        """The descriptor; ``OSError(EBADF)`` after ``close``, the same for every operation."""
+        if self._fd < 0:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        return self._fd
+
     def entries(self, limit: int) -> tuple[list[bytes], bool]:
+        dirfd = self._live()
         names: list[bytes] = []
-        with os.scandir(self._fd) as found:  # a dup of the descriptor, rewound
+        with os.scandir(dirfd) as found:  # a dup of the descriptor, rewound
             for entry in found:
                 if len(names) >= limit:
                     return names, True
@@ -1209,15 +1221,18 @@ class _SystemDir:
         return names, False
 
     def lstat(self, name: bytes) -> os.stat_result:
-        return os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+        dirfd = self._live()
+        return os.stat(name, dir_fd=dirfd, follow_symlinks=False)
 
     def open_dir(self, name: bytes) -> DirHandle:
+        dirfd = self._live()
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        return _SystemDir(os.open(name, flags, dir_fd=self._fd), self._path + b"/" + name)
+        return _SystemDir(os.open(name, flags, dir_fd=dirfd), self._path + b"/" + name)
 
     def open_file(self, name: bytes) -> BinaryIO:
+        dirfd = self._live()
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY
-        fd = os.open(name, flags, dir_fd=self._fd)
+        fd = os.open(name, flags, dir_fd=dirfd)
         try:
             return os.fdopen(fd, "rb")
         except BaseException:
@@ -1225,34 +1240,40 @@ class _SystemDir:
             raise
 
     def stat(self) -> os.stat_result:
-        return os.fstat(self._fd)
+        dirfd = self._live()
+        return os.fstat(dirfd)
 
     def unlink(self, name: bytes) -> None:
-        os.unlink(name, dir_fd=self._fd)
+        dirfd = self._live()
+        os.unlink(name, dir_fd=dirfd)
 
     def rmdir(self, name: bytes) -> None:
-        os.rmdir(name, dir_fd=self._fd)
+        dirfd = self._live()
+        os.rmdir(name, dir_fd=dirfd)
 
     def create_exclusive(self, name: bytes, mode: int) -> BinaryIO:
+        dirfd = self._live()
         _one_component(name)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY
-        fd = os.open(name, flags, mode, dir_fd=self._fd)
+        fd = os.open(name, flags, mode, dir_fd=dirfd)
         try:
             os.fchmod(fd, mode)  # the umask took bits off at creation
             return os.fdopen(fd, "wb", buffering=0)
         except BaseException:
             os.close(fd)
             with contextlib.suppress(OSError):
-                os.unlink(name, dir_fd=self._fd)  # the name this call just created
+                os.unlink(name, dir_fd=dirfd)  # the name this call just created
             raise
 
     def link(self, src: bytes, dst: bytes) -> None:
+        dirfd = self._live()
         _one_component(src)
         _one_component(dst)
-        os.link(src, dst, src_dir_fd=self._fd, dst_dir_fd=self._fd, follow_symlinks=False)
+        os.link(src, dst, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
 
     def fsync(self) -> None:
-        os.fsync(self._fd)
+        dirfd = self._live()
+        os.fsync(dirfd)
 
     def close(self) -> None:
         if self._fd >= 0:

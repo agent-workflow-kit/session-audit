@@ -472,12 +472,26 @@ class FakeDir:
         return os.fsencode(self._path)
 
     def _child(self, name: bytes) -> str:
+        """The path of ``name`` below this directory, as the real one would judge the name: after
+        ``close`` every operation is EBADF, a NUL is ``ValueError``, a name over 255 bytes is
+        ENAMETOOLONG."""
+        if self.closed:
+            raise OSError(errno.EBADF, "bad file descriptor")
         text = os.fsdecode(name)
         if not text or "/" in text or text in (".", ".."):
             raise ValueError("a name is one path component")
+        if "\0" in text:
+            raise ValueError("embedded null byte")
+        if len(name) > 255:
+            raise OSError(errno.ENAMETOOLONG, "file name too long", text)
         return posixpath.join(self._path, text)
 
+    def _live(self) -> None:
+        if self.closed:
+            raise OSError(errno.EBADF, "bad file descriptor")
+
     def entries(self, limit: int) -> tuple[list[bytes], bool]:
+        self._live()
         names = [os.fsencode(n) for n in self._gateway.list_dir(self._path)]
         return names[:limit], len(names) > limit
 
@@ -512,6 +526,7 @@ class FakeDir:
         return handle  # type: ignore[return-value]
 
     def stat(self) -> os.stat_result:
+        self._live()
         return self._gateway.lstat(self._path)
 
     def unlink(self, name: bytes) -> None:
@@ -542,20 +557,24 @@ class FakeDir:
         return _FakeWriter(entry)  # type: ignore[return-value]
 
     def link(self, src: bytes, dst: bytes) -> None:
-        """A second name for the same bytes (the entry is copied and ``nlink`` of both is
-        raised); never replaces. A link error scripted in ``gateway.link_errors`` (an errno)
+        """A second name for the same bytes (the entry is shared, as a hard link is: two names,
+        one object, ``nlink`` raised); a directory source is EPERM; never replaces. A link error
+        scripted in ``gateway.link_errors`` (an errno)
         is raised instead, for the refusals of a file system."""
         source, target = self._child(src), self._child(dst)
         scripted = self._gateway.link_errors
         if scripted:
             raise OSError(scripted.pop(0), "scripted link error", target)
         entry = self._gateway._entry(source)
+        if entry.kind == "dir":
+            raise OSError(errno.EPERM, "operation not permitted", source)
         if target in self._gateway.files:
             raise FileExistsError(errno.EEXIST, "file exists", target)
         entry.nlink += 1
         self._gateway.files[target] = entry  # one object: both names see one file
 
     def fsync(self) -> None:
+        self._live()
         self.synced += 1
 
     def close(self) -> None:

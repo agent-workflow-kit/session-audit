@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import stat
@@ -259,6 +260,63 @@ def test_link_takes_one_path_component_for_both_names(rig, name: bytes) -> None:
 
 def test_fsync_of_the_directory_succeeds(rig) -> None:  # type: ignore[no-untyped-def]
     rig[0].fsync()
+
+
+def test_create_exclusive_refuses_a_nul_name(rig) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(ValueError):
+        rig[0].create_exclusive(b"a\0b", 0o600)
+    assert rig[1]() == set()
+
+
+def test_create_exclusive_refuses_a_name_over_255_bytes(rig) -> None:  # type: ignore[no-untyped-def]
+    handle, names, _, _, _ = rig
+    with pytest.raises(OSError) as raised:
+        handle.create_exclusive(b"n" * 256, 0o600)
+    assert raised.value.errno == errno.ENAMETOOLONG
+    assert names() == set()
+    handle.create_exclusive(b"n" * 255, 0o600).close()  # 255 is the limit
+
+
+def test_link_refuses_a_directory_source(rig) -> None:  # type: ignore[no-untyped-def]
+    handle, names, _, _, _ = rig
+    # a sub-directory made through the real or the fake tree
+    if isinstance(rig[4], FakeGateway):
+        rig[4].add_dir("/notes/sub")
+    else:
+        os.mkdir(os.fsdecode(handle.path) + "/sub")
+    with pytest.raises(OSError) as raised:
+        handle.link(b"sub", b"alias")
+    assert raised.value.errno == errno.EPERM
+    assert "alias" not in names()
+
+
+CLOSED_OPERATIONS = {
+    "entries": lambda h: h.entries(10),
+    "lstat": lambda h: h.lstat(b"x"),
+    "open_dir": lambda h: h.open_dir(b"x"),
+    "open_file": lambda h: h.open_file(b"x"),
+    "stat": lambda h: h.stat(),
+    "unlink": lambda h: h.unlink(b"x"),
+    "rmdir": lambda h: h.rmdir(b"x"),
+    "create_exclusive": lambda h: h.create_exclusive(b"x", 0o600),
+    "link": lambda h: h.link(b"x", b"y"),
+    "fsync": lambda h: h.fsync(),
+}
+
+
+@pytest.mark.parametrize("operation", sorted(CLOSED_OPERATIONS))
+def test_every_operation_on_a_closed_handle_is_ebadf(rig, operation: str) -> None:  # type: ignore[no-untyped-def]
+    handle, names, _, _, _ = rig
+    handle.close()
+    with pytest.raises(OSError) as raised:
+        CLOSED_OPERATIONS[operation](handle)
+    assert raised.value.errno == errno.EBADF
+    assert names() == set()
+
+
+def test_close_twice_is_harmless(rig) -> None:  # type: ignore[no-untyped-def]
+    rig[0].close()
+    rig[0].close()
 
 
 def test_the_handle_works_through_a_descriptor_walk_from_root(tmp_path: Path) -> None:

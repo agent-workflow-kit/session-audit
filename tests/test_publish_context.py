@@ -102,8 +102,31 @@ def test_stderr_raw_adds_exactly_one_line_feed(capsys: pytest.CaptureFixture[str
     assert capsys.readouterr().err == "x\n"
 
 
-@pytest.mark.parametrize("exc", [OSError(32, "pipe"), ValueError("closed"), AttributeError("x")])
-def test_a_broken_stderr_is_not_an_error_worth_dying_for(
+@pytest.mark.parametrize(
+    "line",
+    [
+        "a\x1bb",  # ESC
+        "a\x9bb",  # a C1 control (the 8-bit CSI)
+        "a\x1b[31mb",  # a CSI sequence
+        "a\u202eb",  # a bidi override
+        "a\ud800b",  # a lone surrogate
+        "a\x00b",  # NUL
+        "a\nb",  # an embedded line feed
+        "a\rb",
+        "a\u200bb",  # a format character
+    ],
+    ids=["esc", "c1", "csi", "bidi", "surrogate", "nul", "newline", "cr", "zero-width"],
+)
+def test_stderr_raw_refuses_a_line_the_sanitizer_would_change(line: str) -> None:
+    gw = FakeGateway()
+    ctx = Context(gateway=gw, out=Output())
+    with pytest.raises(ValueError):
+        ctx.stderr_raw(line)
+    assert gw.stderr_raw == []  # nothing was written
+
+
+@pytest.mark.parametrize("exc", [OSError(32, "pipe"), ValueError("closed")])
+def test_a_broken_stderr_propagates_to_the_caller(
     exc: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gw = FakeGateway()
@@ -112,4 +135,18 @@ def test_a_broken_stderr_is_not_an_error_worth_dying_for(
         raise exc
 
     monkeypatch.setattr(gw, "write_stderr", boom)
-    Context(gateway=gw, out=Output()).stderr_raw("x")  # no exception
+    with pytest.raises(type(exc)):
+        Context(gateway=gw, out=Output()).stderr_raw("x")
+
+
+def test_an_attribute_error_of_the_gateway_is_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gw = FakeGateway()
+
+    def boom(text: str) -> None:
+        raise AttributeError("x")
+
+    monkeypatch.setattr(gw, "write_stderr", boom)
+    with pytest.raises(AttributeError):
+        Context(gateway=gw, out=Output()).stderr_raw("x")

@@ -17,7 +17,7 @@ MIGRATION = Migration(
     "retro_publish",
     (
         """CREATE TABLE retro_publications (
-            id TEXT PRIMARY KEY CHECK (length(id) = 11),
+            id TEXT NOT NULL PRIMARY KEY CHECK (length(id) = 11),
             retro_id TEXT NOT NULL CHECK (length(retro_id) = 11),
             retro_key TEXT NOT NULL CHECK (length(retro_key) = 64),
             digest_sha256 TEXT NOT NULL CHECK (length(digest_sha256) = 64),

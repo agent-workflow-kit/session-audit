@@ -56,6 +56,9 @@ class Tripwire(ValidateGateway):
     """No program may start, no hook may run, nothing may be spawned."""
 
     def run(self, argv: Any, **kwargs: Any) -> Any:
+        # Recorded before it raises: the raise alone ends as exit 1 ``internal``, which is the
+        # same as the not-implemented seam, so only the record can prove that nothing ran.
+        self.runs.append([str(a) for a in argv])
         raise AssertionError(f"retro publish must not run {list(argv)!r}")
 
 
@@ -117,6 +120,17 @@ def expect(
         assert body["details"].get("reason") == reason
     if field is not None:
         assert body["details"].get("field") == field
+
+
+NOT_IMPLEMENTED = "this command is not implemented yet"
+
+
+def expect_not_implemented(result: Result, gw: Tripwire) -> None:
+    """Past P5, at the seam of the later steps: exit 1 with exactly the not-implemented error
+    (not an ``internal`` error from something that raised), and no program was started."""
+    assert result.code == 1, (result.out, result.err)
+    assert result.error == {"code": "internal", "message": NOT_IMPLEMENTED, "details": {}}
+    assert gw.runs == []
 
 
 def untouched(home: Path) -> dict[str, Any]:
@@ -241,7 +255,9 @@ def test_p1_at_most_32_decision_ids(capsys: pytest.CaptureFixture[str], gw: Trip
 def test_p1_yes_needs_expect_payload_unless_dry_run(
     capsys: pytest.CaptureFixture[str], gw: Tripwire
 ) -> None:
-    expect(publish(capsys, gw, RETRO, "--yes"), 2, error="usage", field="--expect-payload")
+    result = publish(capsys, gw, RETRO, "--yes")
+    expect(result, 2, error="usage", field="--expect-payload")
+    assert result.error["message"] == "--yes needs a hash bound to a preview"
     expect(
         publish(capsys, gw, RETRO, "--yes", "--expect-payload", HASH),
         20,
@@ -255,6 +271,15 @@ def test_p1_yes_needs_expect_payload_unless_dry_run(
         error="refused",
         reason="publish_disabled",
     )
+
+
+def test_p1_the_yes_refusal_names_the_flag_once_on_stderr(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire
+) -> None:
+    result = publish(capsys, gw, RETRO, "--yes", json_output=False)
+    assert result.code == 2
+    assert "--yes needs a hash bound to a preview (--expect-payload)" in result.err
+    assert result.err.splitlines()[0].count("--expect-payload") == 1
 
 
 def test_p1_expect_payload_alone_is_allowed(
@@ -319,6 +344,43 @@ def test_p2_a_newer_store_is_store_newer_even_when_publishing_is_off(
     before = untouched(home)
     expect(publish(capsys, gw, RETRO), 20, error="refused", reason="store_newer")
     assert untouched(home) == before
+
+
+def test_p2_a_zero_byte_state_db_does_not_hide_publish_disabled(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    state = state_dir_of(home)
+    state.mkdir(parents=True)
+    (state / "state.db").write_bytes(b"")
+    expect(publish(capsys, gw, RETRO), 20, error="refused", reason="publish_disabled")
+
+
+def test_p2_a_corrupt_state_db_does_not_hide_publish_disabled(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    state = state_dir_of(home)
+    state.mkdir(parents=True)
+    (state / "state.db").write_bytes(b"this is not a database" * 100)
+    expect(publish(capsys, gw, RETRO), 20, error="refused", reason="publish_disabled")
+
+
+def test_p2_store_newer_still_wins_over_publish_disabled(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    make_newer(home)
+    expect(publish(capsys, gw, RETRO), 20, error="refused", reason="store_newer")
+
+
+def test_p2_a_broken_store_is_deferred_not_ignored_with_a_target_configured(
+    capsys: pytest.CaptureFixture[str], gw: Tripwire, home: Path
+) -> None:
+    # Only store_newer aborts at P2; any other store error surfaces where the store is first
+    # used (a later step), so the foundations go on to the not-implemented seam.
+    write_config(home, ONE_TARGET)
+    state = state_dir_of(home)
+    state.mkdir(parents=True)
+    (state / "state.db").write_bytes(b"")
+    expect_not_implemented(publish(capsys, gw, RETRO, stdin=True, stderr=True), gw)
 
 
 def test_p2_no_store_is_not_created(
@@ -441,8 +503,7 @@ def test_p4_a_dry_run_is_exempt_even_with_yes(
     write_config(home, ONE_TARGET)
     for argv in (["--dry-run"], ["--dry-run", "--yes"]):
         result = publish(capsys, gw, RETRO, *argv)
-        assert result.code == 1  # past P4 and P5: the later steps are not implemented yet
-        assert result.error["code"] == "internal"
+        expect_not_implemented(result, gw)  # past P4 and P5: the later steps are not implemented
 
 
 def test_p4_with_allow_yes_the_call_goes_on_without_a_terminal(
@@ -450,7 +511,7 @@ def test_p4_with_allow_yes_the_call_goes_on_without_a_terminal(
 ) -> None:
     write_config(home, "publish:\n  allow_yes: true\n" + ONE_TARGET.split("publish:\n", 1)[1])
     result = publish(capsys, gw, RETRO, "--yes", "--expect-payload", HASH)
-    assert result.code == 1 and result.error["code"] == "internal"
+    expect_not_implemented(result, gw)
 
 
 # --- P5: a human must be able to answer ----------------------------------------------------------
@@ -472,11 +533,7 @@ def test_p5_both_terminals_pass_the_foundations(
 ) -> None:
     write_config(home, ONE_TARGET)
     result = publish(capsys, gw, RETRO, stdin=True, stderr=True)
-    assert result.code == 1 and result.error == {
-        "code": "internal",
-        "message": "this command is not implemented yet",
-        "details": {},
-    }
+    expect_not_implemented(result, gw)
 
 
 def test_p5_quiet_does_not_skip_it(
@@ -505,7 +562,7 @@ def test_with_a_target_configured_nothing_is_stored_run_or_written(
     write_config(home, "publish:\n  allow_yes: true\n" + ONE_TARGET.split("publish:\n", 1)[1])
     make_store(home)
     before = untouched(home)
-    publish(capsys, gw, RETRO, *argv, stdin=True, stderr=True)
+    expect_not_implemented(publish(capsys, gw, RETRO, *argv, stdin=True, stderr=True), gw)
     assert untouched(home) == before
     assert gw.runs == []
     assert not (state_dir_of(home) / "audit.jsonl").exists()

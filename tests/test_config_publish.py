@@ -174,6 +174,37 @@ def test_targets_of_two_drop_ins_merge_by_name_and_a_list_is_replaced(tmp_path: 
     assert set(loaded.settings.publish.targets) == {"a", "b"}
 
 
+def test_a_drop_in_cannot_remove_a_target_and_the_cap_applies_after_merging() -> None:
+    gw = tree()
+    gw.add_file(CONFIG, "publish:\n  targets:\n    a:\n      type: file\n      directory: /n\n")
+    gw.add_dir(f"{CONFIG_DIR}/config.d", mode=0o700)
+    gw.add_file(f"{CONFIG_DIR}/config.d/10.yaml", "publish:\n  targets:\n    a: null\n")
+    loaded = load_config(gw, ENV)
+    assert loaded.error is not None and loaded.error.code == "config_invalid"
+    many = "".join(f"    t{i}:\n      type: file\n      directory: /n\n" for i in range(9))
+    more = "".join(f"    u{i}:\n      type: file\n      directory: /n\n" for i in range(8))
+    gw = tree()
+    gw.add_file(CONFIG, "publish:\n  targets:\n" + many)
+    gw.add_dir(f"{CONFIG_DIR}/config.d", mode=0o700)
+    gw.add_file(f"{CONFIG_DIR}/config.d/10.yaml", "publish:\n  targets:\n" + more)
+    loaded = load_config(gw, ENV)  # 9 + 8 = 17 after merging
+    assert loaded.error is not None and loaded.error.details.get("field") == "publish.targets"
+
+
+def test_a_drop_in_that_changes_the_type_of_a_command_target_is_config_invalid() -> None:
+    gw = tree()
+    gw.add_file(CONFIG, "publish:\n  targets:\n    a:\n      type: command\n      argv: ['/x']\n")
+    gw.add_dir(f"{CONFIG_DIR}/config.d", mode=0o700)
+    gw.add_file(
+        f"{CONFIG_DIR}/config.d/10.yaml",
+        "publish:\n  targets:\n    a:\n      type: file\n      directory: /n\n",
+    )
+    loaded = load_config(gw, ENV)
+    assert loaded.error is not None and loaded.error.code == "config_invalid"
+    assert loaded.error.details.get("field") == "publish.targets.a.argv"
+    assert "/x" not in str(loaded.error) and "/n" not in str(loaded.error)
+
+
 def test_the_publish_hooks_append_across_files_like_the_other_hook_lists() -> None:
     gw = tree()
     gw.add_file(CONFIG, 'hooks:\n  pre-publish:\n    - cmd: "gate one"\n')
