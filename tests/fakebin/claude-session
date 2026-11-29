@@ -173,8 +173,31 @@ def call_key(argv):
 
 
 def append(path, entry):
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry) + "\n")
+    """Append one line under the log lock: a reader counting calls (``log_start``) holds the lock
+    too, so it never sees a line another call is still writing."""
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_line(path, entry)
+
+
+def write_line(path, entry):
+    """Append one log line whole. A kill that lands mid-write leaves a partial line (the kernel
+    ends a large write short on a fatal signal), and the next reader fails on the truncated JSON:
+    the gateway kills the fake at its output cap just as the fake logs its (large) output. So the
+    terminating signals wait (blocked, then delivered) until the line is complete; only SIGKILL,
+    sent after the grace, can still cut it."""
+    data = (json.dumps(entry) + "\n").encode("utf-8")
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+        finally:
+            os.close(fd)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def log_start(log_path, key, argv, entry):
@@ -187,7 +210,7 @@ def log_start(log_path, key, argv, entry):
                 for line in handle:
                     if json.loads(line).get("key") == key:
                         seen += 1
-        append(log_path, entry)
+        write_line(log_path, entry)
     return seen
 
 
@@ -203,7 +226,7 @@ def refuse(log_path, argv, message):
     entry["printed"] = {"stdout": text, "exit": USAGE}
     with open(log_path + ".lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        append(log_path, entry)
+        write_line(log_path, entry)
     return USAGE
 
 
@@ -236,11 +259,11 @@ def main(argv):
         append(log_path, {"stdin_of": call_id, "stdin": sys.stdin.read()})
     stdout = step.get("stdout", "")
     text = stdout if isinstance(stdout, str) else json.dumps(stdout)
+    if step.get("ignore_term"):  # before the pid file: a test that waits for the file can signal
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if step.get("pid_file"):
         with open(step["pid_file"], "w", encoding="utf-8") as handle:
             handle.write(str(os.getpid()))
-    if step.get("ignore_term"):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if step.get("sleep"):
         time.sleep(step["sleep"])
     if step.get("outcome_file") is not None and "--outcome-file" in argv:
