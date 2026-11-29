@@ -24,7 +24,10 @@ The API is defined here once; later modules extend it only when they need a new 
 ``run`` takes optional per-call arguments for the retro's long ``exec`` call and the signal
 handling (issue #26, #28): ``kill_grace`` (seconds between the SIGTERM and the SIGKILL of the
 child's group, instead of the gateway's), ``on_start`` (called with the exact child PID right after
-the spawn) and ``cancel`` (an event that ends the call like a timeout when it is set).
+the spawn) and ``cancel`` (an event that ends the call like a timeout when it is set). With
+``reap_group`` (issue #42, ``retro publish``) the whole group is ended after the leader exits on
+its own, as for ``run_hook``; the result's ``stdin_complete`` says whether every byte of ``stdin``
+was written and the pipe closed cleanly.
 
 ``spawn`` starts the same kind of child but does not wait: it returns a ``ProcessHandle`` (pid,
 ``wait`` with a timeout, ``signal``, ``end_group``, ``result``). The handle keeps draining the
@@ -43,6 +46,7 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import errno
 import fcntl
 import math
 import os
@@ -104,6 +108,15 @@ class CallResult:
     stderr: str = ""
     signal: int | None = None
     detail: str = ""
+    # True when the call had no stdin, or every byte of it was written and the pipe was closed
+    # cleanly. False after a broken pipe (the child stopped reading or closed its stdin), a call
+    # that ended before the last byte was written and a close error. It is what ``retro publish``
+    # needs to tell a delivered payload from one the command never read: a kernel pipe buffer
+    # that accepted the bytes counts as written, because nothing here can see inside the child.
+    # So a payload that fits the pipe buffer (64 KiB) is complete even when the child never read
+    # it, and a child that exits before the first write may race into a broken pipe (the safe
+    # direction: not complete).
+    stdin_complete: bool = True
 
     @property
     def exited(self) -> bool:
@@ -134,7 +147,8 @@ class FileContent:
 class DirHandle(Protocol):
     """An open directory descriptor. Every name is a single path component in raw bytes and is
     looked up relative to the descriptor, never through a path, so a component swapped for a
-    symlink after it was listed is never followed (``openat`` semantics)."""
+    symlink after it was listed is never followed (``openat`` semantics). After ``close`` every
+    operation raises ``OSError(EBADF)``; ``close`` itself may be repeated."""
 
     @property
     def path(self) -> bytes:
@@ -171,6 +185,25 @@ class DirHandle(Protocol):
 
     def rmdir(self, name: bytes) -> None:
         """``unlinkat(name, AT_REMOVEDIR)`` of an empty directory."""
+        ...
+
+    def create_exclusive(self, name: bytes, mode: int) -> BinaryIO:
+        """Create ``name`` (one path component) with ``openat(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|
+        O_CLOEXEC)`` and return it unbuffered for writing. ``mode`` is applied with ``fchmod``
+        whatever the umask. An existing name, a planted symlink included, is ``FileExistsError``
+        and is never followed or replaced. Write with ``handle.write`` (a short write is the
+        caller's to loop on), then ``Gateway.fsync_file`` and ``close``."""
+        ...
+
+    def link(self, src: bytes, dst: bytes) -> None:
+        """``linkat(src, dst)`` inside this directory (both one path component), without following
+        a symlink ``src``: a second name for the same file. It never replaces: an existing ``dst``
+        is ``FileExistsError``. The OSError of a file system that refuses hard links (EPERM,
+        ENOTSUP, ENOSYS, EXDEV) is passed through; there is no fallback to a rename."""
+        ...
+
+    def fsync(self) -> None:
+        """``fsync`` of the directory, so a created or linked name survives a crash."""
         ...
 
     def close(self) -> None: ...
@@ -234,6 +267,7 @@ class Gateway(Protocol):
         kill_grace: float | None = None,
         on_start: Callable[[int], None] | None = None,
         cancel: threading.Event | None = None,
+        reap_group: bool = False,
     ) -> CallResult: ...
 
     def spawn(
@@ -301,6 +335,12 @@ class Gateway(Protocol):
         destructive command on a terminal. The answer is never printed or stored."""
         ...
 
+    def write_stderr(self, text: str) -> None:
+        """Write ``text`` to stderr exactly as given and flush: no sanitizer, no line added. The
+        caller has checked every character (``Context.stderr_raw``). ``OSError`` and ``ValueError``
+        (a closed stream) pass through."""
+        ...
+
     def process_start(self, pid: int) -> str | None:
         """An opaque token for when process ``pid`` started (at most 64 characters, equal for
         the same process at any time, different for a later process that reuses the pid), or
@@ -345,6 +385,11 @@ class Gateway(Protocol):
     def set_blocking(self, handle: BinaryIO) -> None:
         """Clear ``O_NONBLOCK`` on a file ``DirHandle.open_file`` opened, after its type was
         checked."""
+        ...
+
+    def fsync_file(self, handle: BinaryIO) -> None:
+        """Flush ``handle`` and ``fsync`` it (a file ``DirHandle.create_exclusive`` returned, or
+        an append handle): the bytes written so far survive a crash. ``OSError`` on failure."""
         ...
 
     def uid(self) -> int:
@@ -436,6 +481,7 @@ class _SystemHandle:
         self._out = bytearray()
         self._err = bytearray()
         self._pending = stdin if stdin is not None else b""
+        self._broken = False
         self._result: CallResult | None = failed
         self._selector: selectors.BaseSelector | None = None
         self._closed = failed is not None
@@ -451,7 +497,7 @@ class _SystemHandle:
                 if self._pending:
                     self._selector.register(popen.stdin, selectors.EVENT_WRITE)
                 else:
-                    popen.stdin.close()
+                    self._broken = not _close_stdin(popen)
 
     @property
     def pid(self) -> int | None:
@@ -471,7 +517,8 @@ class _SystemHandle:
             step = max(0.0, min(_POLL_SECONDS, end - now, self._deadline - now))
             for key, _ in selector.select(step):
                 if key.fileobj is popen.stdin:
-                    self._pending = SystemGateway._feed(popen, selector, self._pending)
+                    self._pending, bad = SystemGateway._feed(popen, selector, self._pending)
+                    self._broken = self._broken or bad
                 else:
                     stream, buffer = key.data
                     SystemGateway._drain(stream, selector, buffer, self._limit)
@@ -542,6 +589,7 @@ class _SystemHandle:
     def _finish(self, failure: CallStatus | None) -> None:
         popen = self._popen
         assert popen is not None
+        complete = not self._pending and not self._broken
         if failure is not None:
             self._gateway._end_group(popen, self._grace)
             self._result = CallResult(
@@ -549,16 +597,23 @@ class _SystemHandle:
                 stdout=_text(self._out[: self._limit]),
                 stderr=_text(self._err[: self._limit]),
                 detail=_detail(failure, self._timeout, self._limit),
+                stdin_complete=complete,
             )
         else:
             code = popen.returncode
             text = _text(self._out[: self._limit]), _text(self._err[: self._limit])
             if code < 0:
                 self._result = CallResult(
-                    CallStatus.SIGNALED, stdout=text[0], stderr=text[1], signal=-code
+                    CallStatus.SIGNALED,
+                    stdout=text[0],
+                    stderr=text[1],
+                    signal=-code,
+                    stdin_complete=complete,
                 )
             else:
-                self._result = CallResult(CallStatus.EXITED, code, text[0], text[1])
+                self._result = CallResult(
+                    CallStatus.EXITED, code, text[0], text[1], stdin_complete=complete
+                )
         self._release()
 
     def _release(self) -> None:
@@ -599,6 +654,7 @@ class SystemGateway:
         kill_grace: float | None = None,
         on_start: Callable[[int], None] | None = None,
         cancel: threading.Event | None = None,
+        reap_group: bool = False,
     ) -> CallResult:
         return self._run(
             argv,
@@ -610,6 +666,7 @@ class SystemGateway:
             kill_grace=kill_grace,
             on_start=on_start,
             cancel=cancel,
+            reap_group=reap_group,
         )
 
     def spawn(
@@ -637,7 +694,11 @@ class SystemGateway:
                 preexec_fn=_spawn_preexec(),
             )
         except OSError as exc:
-            failed = CallResult(CallStatus.SPAWN_FAILED, detail=f"{type(exc).__name__}: {exc}")
+            failed = CallResult(
+                CallStatus.SPAWN_FAILED,
+                detail=f"{type(exc).__name__}: {exc}",
+                stdin_complete=not data,
+            )
             return _SystemHandle(self, None, data, timeout, stdout_limit, kill_grace, failed)
         return _SystemHandle(self, popen, data, timeout, stdout_limit, kill_grace, None)
 
@@ -687,6 +748,7 @@ class SystemGateway:
             return CallResult(
                 CallStatus.TIMEOUT,
                 detail="cancelled before it started",
+                stdin_complete=not data,
             )
         try:
             popen = subprocess.Popen(
@@ -701,7 +763,11 @@ class SystemGateway:
                 preexec_fn=_spawn_preexec(),
             )
         except OSError as exc:
-            return CallResult(CallStatus.SPAWN_FAILED, detail=f"{type(exc).__name__}: {exc}")
+            return CallResult(
+                CallStatus.SPAWN_FAILED,
+                detail=f"{type(exc).__name__}: {exc}",
+                stdin_complete=not data,
+            )
         if on_start is not None:
             try:
                 on_start(popen.pid)
@@ -740,6 +806,7 @@ class SystemGateway:
         out = bytearray()
         err = bytearray()
         pending = stdin if stdin is not None else b""
+        broken = False  # a broken pipe: the child stopped reading before the last byte
         selector = selectors.DefaultSelector()
         try:
             assert popen.stdout is not None and popen.stderr is not None
@@ -752,7 +819,7 @@ class SystemGateway:
                 if pending:
                     selector.register(popen.stdin, selectors.EVENT_WRITE)
                 else:
-                    popen.stdin.close()
+                    broken = not _close_stdin(popen)
             failure: CallStatus | None = None
             while True:
                 if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
@@ -760,7 +827,8 @@ class SystemGateway:
                     break
                 for key, _ in selector.select(_POLL_SECONDS):
                     if key.fileobj is popen.stdin:
-                        pending = self._feed(popen, selector, pending)
+                        pending, bad = self._feed(popen, selector, pending)
+                        broken = broken or bad
                     else:
                         stream, buffer = key.data
                         self._drain(stream, selector, buffer, stdout_limit)
@@ -783,7 +851,9 @@ class SystemGateway:
                     stdout=_text(out[:stdout_limit], escape),
                     stderr=_text(err[:stdout_limit]),
                     detail=_detail(failure, timeout, stdout_limit),
+                    stdin_complete=not pending and not broken,
                 )
+            complete = not pending and not broken
             if reap_group:
                 # The leader exited on its own: whatever it left in its group is ended now.
                 ended = True
@@ -796,10 +866,17 @@ class SystemGateway:
                     stdout=text[0],
                     stderr=text[1],
                     detail=_detail(CallStatus.OUTPUT_LIMIT, timeout, stdout_limit),
+                    stdin_complete=complete,
                 )
             if code < 0:
-                return CallResult(CallStatus.SIGNALED, stdout=text[0], stderr=text[1], signal=-code)
-            return CallResult(CallStatus.EXITED, code, text[0], text[1])
+                return CallResult(
+                    CallStatus.SIGNALED,
+                    stdout=text[0],
+                    stderr=text[1],
+                    signal=-code,
+                    stdin_complete=complete,
+                )
+            return CallResult(CallStatus.EXITED, code, text[0], text[1], stdin_complete=complete)
         finally:
             selector.close()
             for stream in (popen.stdin, popen.stdout, popen.stderr):
@@ -813,20 +890,26 @@ class SystemGateway:
     @staticmethod
     def _feed(
         popen: subprocess.Popen[bytes], selector: selectors.BaseSelector, pending: bytes
-    ) -> bytes:
+    ) -> tuple[bytes, bool]:
+        """Write one chunk. Returns what is left and whether stdin broke (a broken pipe, or a
+        close error): the child stopped reading, its exit status tells the rest, and the caller
+        reports ``stdin_complete`` false."""
         stream = popen.stdin
         assert stream is not None
+        broken = False
         try:
             written = os.write(stream.fileno(), pending[:_READ_CHUNK])
         except BlockingIOError:
-            return pending
+            return pending, False
         except BrokenPipeError:
-            written = len(pending)  # the child stopped reading; its exit status tells the rest
+            written = len(pending)  # the child stopped reading
+            broken = True
         pending = pending[written:]
         if not pending:
             selector.unregister(stream)
-            stream.close()
-        return pending
+            if not _close_stdin(popen):
+                broken = True
+        return pending, broken
 
     @staticmethod
     def _drain(
@@ -909,6 +992,10 @@ class SystemGateway:
         except (OSError, ValueError, UnicodeError):
             return ""
 
+    def write_stderr(self, text: str) -> None:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+
     def process_start(self, pid: int) -> str | None:
         if pid <= 0:
             return None
@@ -974,6 +1061,10 @@ class SystemGateway:
 
     def set_blocking(self, handle: BinaryIO) -> None:
         os.set_blocking(handle.fileno(), True)
+
+    def fsync_file(self, handle: BinaryIO) -> None:
+        handle.flush()
+        os.fsync(handle.fileno())
 
     def uid(self) -> int:
         return os.geteuid()
@@ -1113,9 +1204,16 @@ class _SystemDir:
     def path(self) -> bytes:
         return self._path
 
+    def _live(self) -> int:
+        """The descriptor; ``OSError(EBADF)`` after ``close``, the same for every operation."""
+        if self._fd < 0:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        return self._fd
+
     def entries(self, limit: int) -> tuple[list[bytes], bool]:
+        dirfd = self._live()
         names: list[bytes] = []
-        with os.scandir(self._fd) as found:  # a dup of the descriptor, rewound
+        with os.scandir(dirfd) as found:  # a dup of the descriptor, rewound
             for entry in found:
                 if len(names) >= limit:
                     return names, True
@@ -1123,15 +1221,18 @@ class _SystemDir:
         return names, False
 
     def lstat(self, name: bytes) -> os.stat_result:
-        return os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+        dirfd = self._live()
+        return os.stat(name, dir_fd=dirfd, follow_symlinks=False)
 
     def open_dir(self, name: bytes) -> DirHandle:
+        dirfd = self._live()
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        return _SystemDir(os.open(name, flags, dir_fd=self._fd), self._path + b"/" + name)
+        return _SystemDir(os.open(name, flags, dir_fd=dirfd), self._path + b"/" + name)
 
     def open_file(self, name: bytes) -> BinaryIO:
+        dirfd = self._live()
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY
-        fd = os.open(name, flags, dir_fd=self._fd)
+        fd = os.open(name, flags, dir_fd=dirfd)
         try:
             return os.fdopen(fd, "rb")
         except BaseException:
@@ -1139,13 +1240,40 @@ class _SystemDir:
             raise
 
     def stat(self) -> os.stat_result:
-        return os.fstat(self._fd)
+        dirfd = self._live()
+        return os.fstat(dirfd)
 
     def unlink(self, name: bytes) -> None:
-        os.unlink(name, dir_fd=self._fd)
+        dirfd = self._live()
+        os.unlink(name, dir_fd=dirfd)
 
     def rmdir(self, name: bytes) -> None:
-        os.rmdir(name, dir_fd=self._fd)
+        dirfd = self._live()
+        os.rmdir(name, dir_fd=dirfd)
+
+    def create_exclusive(self, name: bytes, mode: int) -> BinaryIO:
+        dirfd = self._live()
+        _one_component(name)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY
+        fd = os.open(name, flags, mode, dir_fd=dirfd)
+        try:
+            os.fchmod(fd, mode)  # the umask took bits off at creation
+            return os.fdopen(fd, "wb", buffering=0)
+        except BaseException:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dirfd)  # the name this call just created
+            raise
+
+    def link(self, src: bytes, dst: bytes) -> None:
+        dirfd = self._live()
+        _one_component(src)
+        _one_component(dst)
+        os.link(src, dst, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
+
+    def fsync(self) -> None:
+        dirfd = self._live()
+        os.fsync(dirfd)
 
     def close(self) -> None:
         if self._fd >= 0:
@@ -1156,6 +1284,24 @@ class _SystemDir:
 _UMASK_LOCK = threading.RLock()
 _SIGNED_INT = re.compile(r"-?[0-9]{1,19}")
 _ASCII_TICKS = re.compile(r"[0-9]{1,19}")
+
+
+def _one_component(name: bytes) -> None:
+    """A name for ``DirHandle.create_exclusive`` and ``link``: one path component."""
+    if not name or b"/" in name or b"\0" in name or name in (b".", b".."):
+        raise ValueError("a name is one path component")
+
+
+def _close_stdin(popen: subprocess.Popen[bytes]) -> bool:
+    """Close the child's stdin pipe; False when the close failed (the payload then counts as not
+    cleanly delivered)."""
+    stream = popen.stdin
+    assert stream is not None
+    try:
+        stream.close()
+    except OSError:
+        return False
+    return True
 
 
 def _is_zone(name: str) -> bool:

@@ -2027,6 +2027,52 @@
         }
       ]
     },
+    "publication_id": {
+      "type": "string",
+      "minLength": 11,
+      "maxLength": 11,
+      "pattern": "^pb-[a-z2-7]{8}(?![\\s\\S])",
+      "description": "A retro publication id (pb- and 8 base32 characters)."
+    },
+    "publish_target_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}(?![\\s\\S])",
+      "description": "A key of publish.targets."
+    },
+    "publication_state": {
+      "enum": [
+        "sending",
+        "published",
+        "failed",
+        "unknown",
+        "canceled"
+      ],
+      "description": "sending (claimed, holds a lease), published, failed (definitely not delivered), unknown (may have been delivered), canceled (never sent)."
+    },
+    "publication_reason": {
+      "enum": [
+        "not_sent",
+        "spawn_failed",
+        "write_failed",
+        "target_exists",
+        "link_unsupported",
+        "runner_lost",
+        "command_failed",
+        "command_timeout",
+        "command_signaled",
+        "output_limit",
+        "stdin_incomplete",
+        "interrupted",
+        "hook_vetoed",
+        "hook_escalated",
+        "audit_failed",
+        "target_unsafe",
+        "lease_lost"
+      ],
+      "description": "Why a publication is failed, unknown or canceled (interface, Retro publish, Idempotency); a published row has none."
+    },
     "ingest_files": {
       "type": "object",
       "properties": {
@@ -2246,6 +2292,14 @@
                 "already_running",
                 "in_use",
                 "cron_block_malformed",
+                "publish_disabled",
+                "unattended_disabled",
+                "target_unsafe",
+                "not_publishable",
+                "payload_too_large",
+                "payload_changed",
+                "previous_unknown",
+                "publish_limit",
                 "claude_session_missing",
                 "claude_session_too_old",
                 "agent_spawn_missing",
@@ -2260,6 +2314,8 @@
                 "claude_session_error",
                 "crontab_unavailable",
                 "ingest_busy",
+                "publish_failed",
+                "publish_unknown",
                 "no_artifact",
                 "artifact_invalid",
                 "identity_mismatch",
@@ -2322,7 +2378,9 @@
               "enum": [
                 "pre-retro",
                 "post-retro",
-                "post-attention"
+                "post-attention",
+                "pre-publish",
+                "post-publish"
               ]
             },
             "outcome": {
@@ -2334,6 +2392,9 @@
               "maxLength": 64,
               "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])",
               "description": "A claude-session token."
+            },
+            "publication_id": {
+              "$ref": "defs.json#/$defs/publication_id"
             }
           },
           "required": [],
@@ -2377,7 +2438,15 @@
                       "store_newer",
                       "already_running",
                       "in_use",
-                      "cron_block_malformed"
+                      "cron_block_malformed",
+                      "publish_disabled",
+                      "unattended_disabled",
+                      "target_unsafe",
+                      "not_publishable",
+                      "payload_too_large",
+                      "payload_changed",
+                      "previous_unknown",
+                      "publish_limit"
                     ]
                   }
                 }
@@ -2419,7 +2488,9 @@
                       "session_not_started",
                       "claude_session_error",
                       "crontab_unavailable",
-                      "ingest_busy"
+                      "ingest_busy",
+                      "publish_failed",
+                      "publish_unknown"
                     ]
                   }
                 }

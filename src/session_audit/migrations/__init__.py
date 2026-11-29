@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from .base import Migration
 from .m800_initial_schema import MIGRATION as M800
 from .m4000_interactive_retro import MIGRATION as M4000
+from .m4200_retro_publish import MIGRATION as M4200
 from .m4300_record_enrichment import MIGRATION as M4300
 from .m4400_retro_resume import MIGRATION as M4400
 
@@ -43,6 +44,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     # #31: 3100
     # #40 interactive retro: 4000
     M4000,
+    # #42 retro publish: 4200
+    M4200,
     # #43 record enrichment: 4300
     M4300,
     # #44 retro resume: 4400
