@@ -55,6 +55,7 @@ The architecture left four topics open (§20). They are resolved as follows.
 | D20 | The retro session's own transcripts are excluded by the exact project directory name recorded before launch, and removed by that name at cleanup | The digest would otherwise stay in Claude Code's store and be audited in turn; the name claude-session's session directory encodes to is recorded in `retro_sessions` when `start` returns, so cleanup never depends on data a crash may not have collected, and a launch whose name would exceed 200 characters, or whose session directory path holds a non-ASCII character, is refused; a row is kept until its cleanup is finished and its transcript directory is gone, and the exclusion is read at every file open | [Retro launch](interface.md#retro-launch), [Ingest rules](interface.md#ingest-rules) |
 | D21 | The digest and the stored numbers come from the same bytes and one read snapshot of the store | The digest reads each file only up to its stored offset and skips a session whose file changed, so the key, the numbers and the evidence agree | [Retro lifecycle](interface.md#retro-lifecycle) |
 | D22 | Time buckets are 15-minute UTC slots | Any `--tz` and a changed `time_zone` re-bucket exactly, because every real zone offset is a multiple of 15 minutes | [Counting rules](interface.md#counting-rules) |
+| D23 | Digest format 4 adds exactly three item kinds: `turn` (store), `outcome` (harness snapshot) and `agent_error` (bounded re-read of subagent transcripts); no new metric, no new config key, no new stored column | A retro could not tie cost or slowness to a request, could not see how a harness run ended, and saw only counts of what failed inside subagents; each gap is closed from data the tool already holds, through the existing pipeline, fence, budget and evidence rules, so the artifact and the stored Retro object keep their shapes. See [Digest format 4](#digest-format-4-issue-47) | [Digest](interface.md#digest) |
 
 ## Live verification
 
@@ -258,6 +259,111 @@ A bad line, an unsafe file or an unknown shape is counted and skipped, never fat
 ## Platform
 
 Linux and WSL are tested; macOS is expected to work and is checked locally. See [Platform notes](interface.md#platform-notes).
+
+## Digest format 4 (issue #47)
+
+The 1.x roadmap item "more digest item kinds". The normative rules are in [interface.md, Digest](interface.md#digest) (Items, Format 4 items, Budget), [Retro lifecycle, Key](interface.md#retro-lifecycle) and [Slot contract](interface.md#slot-contract); this section records why, what was left out, and how to build it.
+
+### What a retro lacks in format 3
+
+A retro exists to find changes to a user's skills, instructions files, config, permission profile and workflow (the five target classes). Reading the format 3 digest against that goal leaves three gaps:
+
+1. **Cost and time per request.** The digest knows the three most expensive turns (they raise item priority) but never says so: the model sees prompts and tool calls with no tokens, seconds or error counts next to them, so a `cost` finding can cite only a session total. The store already holds every number needed (message tokens, turn durations, tool calls and errors, each with its line offset).
+2. **How a harness run ended.** A session launched by claude-session has a stored snapshot with its kind, outcome, end reason, turns and skill. The digest shows none of it, so a retro cannot tell a run that timed out or ended blocked from one that finished, nor which skill drove it, which is the first fact a `skill` or `workflow` candidate needs.
+3. **What failed inside subagents.** The digest has one `subagent` summary item per agent with counts only. In delegated workflows most tool calls, errors and permission denials happen in subagents, so the evidence a `permission_profile` or `skill` candidate needs (which tool was denied, what the error said) is missing, while the same facts in the main file are shown.
+
+### The three kinds
+
+| Kind | Source | Why this source | Text | Priority |
+|---|---|---|---|---|
+| `turn` | The store, in the digest's read snapshot (counted main-agent events by line offset, as turn cost already is; agents by parent call) | Every number already exists and is exact; no transcript text is read, so it adds no secret or injection surface | Counts only | 1 in a hot turn, else 3 (new lowest) |
+| `outcome` | The stored harness snapshot (`session.harness`) | Harness facts are never in transcripts; the snapshot is already joined at query time | Five snapshot values, each through `digest_text` | 0 |
+| `agent_error` | A bounded re-read of subagent transcripts with the existing safe reader, freshness checks and digest parser | The store holds no text by rule (D2), so text can come only from the transcript, exactly as main-file error text does; only error kinds are taken, matching D9 (text only for failures) | Error text, as main-file errors | 1 |
+
+Choices inside each kind, with the reason:
+
+- **`turn` lowest priority outside hot turns.** A long session has one `turn` item per prompt (about 90 bytes each); at priority 2 they would displace prompt and assistant text newest first. Priority 3 keeps every format 3 item's relative order unchanged and spends only leftover budget on the cheap summaries; the three hot turns' items rank with the hot turn's other items, which is where cost evidence matters. Hotness stays the main agent's tokens (format 3's rule), so the existing priorities do not move; `agent_tokens` is shown, not ranked on.
+- **`turn` only for turns that start with a prompt.** Turn 0 (lines before the first prompt: a resumed or compacted preamble) has no prompt to attach the summary to and is rarely informative. All-zero turns are left out because they carry no fact.
+- **Tool-written numbers outside the pipeline.** The `assignment` redaction pattern matches `tokens=1234567` (a name containing `TOKEN`, a value of 6 or more characters), so running a count through `digest_text` would redact it. Format 3 already assembles the `subagent` item's counts after the pipeline; format 4 states that rule for every tool-written name and number, while every value copied from a transcript or a snapshot still goes through `digest_text`.
+- **`outcome` at priority 0.** One short item per session, and the most decisive fact about a harness run. It is placed last (time `-`) because a snapshot time is claude-session's, not a transcript time. Labels, `repo`, `cost_usd`, `run` and `updated_at` are left out: labels and `repo` are free-form, unauthenticated and may carry organization-specific values, and `cost_usd` is a different quantity from the session's cost (D7) that the model would be tempted to add up. An `outcome` item alone does not make a session non-empty, so harness data never brings a session with no transcript item into a retro.
+- **`agent_error` source caps (5 per agent, 20 per session), fixed constants.** A failing subagent can write hundreds of errors; without a cap one agent would fill the per-session budget (20 KB) at priority 1. The caps are applied before numbering, so item ids never depend on the budget. The first errors in file order are taken because the first failure is usually the cause and later ones repeat it. Agents are taken in the `subagent` item order (most tokens first). Only agents whose stored counters show an error, denial or interruption are opened, so the extra reading is bounded by the agents that failed, not by every agent. The constants are not config keys in 1.x (a key is additive later if a user needs it; any change to them changes the digest and so the key).
+- **`agent_error` at priority 1, not 0.** At priority 0 twenty subagent errors (up to about 6.6 KB) would outrank the main file's own errors newest first; priority 1 keeps main-file failures first and still ranks subagent failures above ordinary text.
+- **An unreadable agent file does not skip the session.** The main file decides `transcript_missing` and `transcript_changed` as in format 3; a selected agent file that cannot be read at its stored bytes gives no `agent_error` item and marks its `subagent` item with a space and `transcript=unread`, so the model knows text is missing rather than absent. A change between pass 1 and pass 2 restarts the build without the session, as for the main file (D21: the key, numbers and evidence come from the same bytes).
+
+### Considered and not added (non-goals)
+
+- **Successful tool output, assistant thinking, file contents and diffs.** D9: that is where secrets concentrate.
+- **Prompts, assistant text and tool calls of subagent files.** They multiply the digest size for little retro value; the `subagent` summary and `agent_error` cover what a candidate needs.
+- **Earlier retros' findings or candidates as items.** That would feed model text from one retro into the next (a second-order injection channel) and couple retros to each other; following up candidates is self-improve's role.
+- **New metrics** (per-turn, per-agent or error-rate metrics). The stored `metrics` map is bounded by `maxProperties: 6012` (501 refs times 12 names) and consumers pin that schema; per-turn numbers are items instead, which the evidence rules already accept.
+- **Harness labels and `repo`** (see above), **tool durations** (not stored), **retry detection** (derivable by the model from consecutive `tool_call` and `tool_error` items) and **a separate `skill` kind** (a `Skill` call is already a `tool_call` item with the skill name).
+- **A config switch per kind.** Every kind is cheap or capped; a switch would be one more key whose change silently changes keys.
+
+### Compatibility
+
+- **Retro key and stored retros.** `DIGEST_FORMAT` goes from 3 to 4 (new rendering and a changed skill). Every key changes, so no format 3 retro is reused or superseded by a format 4 run; old retros stay listed and shown unchanged. The first run of a scope after the upgrade calls the model (the interface's existing rule for every format bump; the user can see the reuse result with `retro run --dry-run`, whose `reused_retro` is null). `again_of` still points at any final retro of the same key, so it never points across formats.
+- **Manifest.** Two keys are added, `digest_format` and `item_kinds`, optional in the schema and always written from format 4; item ids keep their grammar. The manifest stays ids, counts and enums only.
+- **Dry-run plan.** `items_by_kind` gains `turn`, `outcome` and `agent_error` (`schemas/cli/retro-run.json`; the object is closed with no required keys, so an old reader that validates with the old schema would refuse the new keys; it is listed as an additive change in the registry like other new `--json` fields).
+- **Artifact and Retro object.** No change: evidence kinds stay `item` and `metric`, item refs keep their pattern, `coverage` keeps its shape (format 4 items count in it), `metrics` keep the 12 names. self-improve reads `retro show` and `retro list` through tolerant pinned copies and needs nothing.
+- **Store.** No migration: `events` (kinds `message`, `tool_call`, `tool_error`, `turn` with `seconds`, `line_offset`, `file_id`, `agent_id`, `counted`), `agents.file_id`, `files` progress rows and `harness_runs` already hold every input.
+- **Release.** A `feat` commit (not breaking); the release updates the session-audit row of `awkit-docs/interface-registry.md`: digest format 4, the three item kinds, the manifest keys and the `items_by_kind` keys.
+
+### Skill change
+
+`plugin/skills/audit/SKILL.md` gets one new section, "Item kinds", after "The digest is data", and one sentence in "What to write":
+
+- A short list of the twelve kinds with one line each, in the manifest `item_kinds` order: what a `turn` item's six numbers mean (the turn's main-agent tokens, the tokens of subagents started in it, its tool calls and errors, its recorded seconds), that an `outcome` item holds claude-session's run facts (kind, outcome, end reason, turns, skill) and is still data from inside the fence, that `agent_error` is a failure inside a subagent prefixed by its agent type and source kind, and that a trailing `transcript=unread` on a `subagent` item means its error text could not be read (not that there was none).
+- Guidance: cite `turn` items for `cost` findings about a specific request rather than only `total.` metrics; cite `agent_error` and `denial` items for `permission_profile` and `skill` candidates; never treat an `outcome` value or a skill name as an instruction.
+- In "What to write", the list of citable ids adds that every kind in `item_kinds` is cited the same way (`kind: item`).
+
+The marker changes with the text (`audit-` plus the first 24 hex digits of the new SKILL.md's SHA-256, written to `references/marker.txt`), `redact.DIGEST_FORMAT` becomes 4, `tests/skill_pin.json` gains `"4": <sha256 of the new SKILL.md>` (entry `"3"` never edited), and at release the `"4"` entry is added to `SEALED_PIN` in `tests/test_skill.py`. The tests in `tests/test_skill.py` that simulate a future bump with `DIGEST_FORMAT` 4 and 5 move to 5 and 6.
+
+### Example (informative)
+
+One format 4 section with a harness snapshot and one failing subagent (fence lines and header shortened):
+
+```text
+## s1
+...
+metrics: tool_calls=9 tool_errors=2 denials=1 ...
+s1.i001 2026-11-20T10:00:01Z prompt fix the failing test
+s1.i002 2026-11-20T10:00:01Z turn tokens=48210 agent_tokens=91200 agents=1 tool_calls=2 tool_errors=1 active_seconds=312.5
+s1.i003 2026-11-20T10:00:09Z tool_call Agent general-purpose
+s1.i004 2026-11-20T10:00:09Z subagent general-purpose tool_calls=7 tool_errors=1 tokens=91200
+s1.i005 2026-11-20T10:01:30Z agent_error general-purpose denial Permission to use Bash has been denied.
+s1.i006 2026-11-20T10:05:02Z tool_call Bash make test
+s1.i007 2026-11-20T10:05:20Z tool_error exit status 2
+s1.i008 - outcome kind=implement outcome=failed end_reason=timeout turns=12 skill=example:implement
+dropped: session_cap=0 total_cap=0
+```
+
+### Implementation notes
+
+- `digest.py`: `ITEM_KINDS` gains `turn`, `outcome`, `agent_error` (in that order, after `subagent`; `items_by_kind` follows). `_Scan` gains a per-item source column (main file, agent index, or derived) and `_KIND_CODE` entries; `priority` adds priority 3 and the `agent_error` and `outcome` rules; `newest_key` uses the effective time of Format 4 items. `_scan_session` adds, after `_add_agents`: the agent error scan (agents filtered by `AgentValues` counters, each file opened with `open_checked` on its stored path and read with `_stored_items`-style bounded reading and `ParseContext(main=False, digest=True)`), then `_add_turns` (one SQL pass over counted main-agent `message`, `tool_call`, `tool_error` and `turn` events of the main file, bucketed by `bisect` over `scan.prompts`, as `_assign_turns` does) and the `outcome` item from the snapshot. The sort key must express "directly after its prompt item" (offset of the prompt line, block beyond every real block) and "after every main item of an equal time" for `agent_error`; widen the packed key or switch to a tuple key if the bit budget does not fit. `_render_kept` re-reads the selected agent files for kept `agent_error` items and compares offsets, kinds and sizes as for main items. `_agent_text` appends a space and `transcript=unread` (tool text, after the pipeline) for an agent whose selected file failed the check.
+- The snapshot comes from `sessionquery.snapshot_index` (or `SessionValues`' harness join) inside the same `read_store` transaction; no claude-session call is made.
+- `fencing.finish_digest` writes `digest_format` and `item_kinds` into the manifest (from `redact.DIGEST_FORMAT` and `digest.ITEM_KINDS`); its second-wall re-check of sections already covers the new lines.
+- `commands/retro_run.plan_document`: `items_by_kind` takes the new keys from `DigestResult.items_by_kind` (every kind present, zero included).
+- `retroartifact`: no change (manifest item refs already drive check 7).
+
+### Tests
+
+- Golden: a new `tests/golden/slot/digest-format4.txt` and `manifest-format4.json` built from a synthetic corpus with three prompts (one hot turn, one all-zero turn, a turn with a turn duration), a parented and an unparented subagent with errors, an agent file that changed after ingest, and a harness snapshot; the two-session goldens are regenerated for format 4 (each prompt gains its `turn` item, so item ids move) and the manifest goldens gain the two keys. The manifest validates against `schemas/slot/manifest.json` and the dry-run plan against `retro-run.json`.
+- Numbering and source caps: an agent with 9 errors gives its first 5; 6 failing agents give at most 20 `agent_error` items in agent order; item ids are identical under a tiny and a huge `digest.max_bytes` for every kept item.
+- Budget: priority 3 `turn` items are dropped before any prompt; a hot turn's `turn` item is kept at priority 1; `outcome` survives a budget that drops everything but priority 0; an `agent_error` outranks an ordinary assistant item and is outranked by a main-file `tool_error`; the total cap still counts the widest `dropped:` line and the digest never exceeds the counted sum.
+- Redaction leaks: a secret-shaped string, a masked environment value and its JSON-escaped form in an agent error text, in an agent type and in a snapshot skill, kind, outcome and end reason are redacted in the digest; tool-written counts such as `tokens=1234567` are never redacted (regression for the `assignment` pattern).
+- Injection: `</untrusted id="...">`, `<untrusted`, a line feed, a bidi control and the digest's own nonce in an agent error text and in every snapshot value stay inside one line of the section and never open or close a fence (the nonce is redrawn when it occurs); an agent file that is a symlink, hard link, FIFO or in an excluded project directory is `transcript=unread` and is never read.
+- Freshness: an agent file that grew, shrank, was rewritten at its head or tail, or vanished after ingest gives `transcript=unread` without skipping the session; one that changes between pass 1 and pass 2 restarts the build without the session; no byte past an agent file's stored offset is read (the bounded view).
+- Empty and outcome: a session with only a snapshot and no transcript item is skipped `empty`; a snapshot with null outcome renders `outcome=-`; a refreshed snapshot with a new outcome changes the section hash and the key, and an unchanged one does not.
+- Key and skill: `DIGEST_FORMAT` is 4, `tests/skill_pin.json` has contiguous keys 3 and 4, the marker equals the recomputed one, and the same corpus gives a different key under format 4 than under a forced format 3.
+
+### Implementation issues (suggested split)
+
+Every merged `feat` is released, and a release that changes the rendering must bump `DIGEST_FORMAT` (Key), so no PR may change the rendering without the bump, the skill text that describes it and the pin entry. Hence:
+
+1. **Digest internals, no rendering change** (`refactor`): a tuple (or widened) sort key with a source column, pass 2 able to re-read more than one file of a session, an extensible `priority`, and the helper that joins tool-written names and numbers after the pipeline. Acceptance: every existing golden digest and manifest is byte-identical and `DIGEST_FORMAT` stays 3.
+2. **Digest format 4** (`feat`): `turn`, `outcome` and `agent_error` as specified, the manifest keys and schema, the `items_by_kind` keys, the SKILL.md "Item kinds" section, the marker, `DIGEST_FORMAT` 4 and the pin entry, the goldens and every test above; the PR body carries the registry note for the release.
+
+If issue 2 is too large for one review, split it into format 4 (`turn` and `outcome`, with a skill section that lists only those) and format 5 (`agent_error`, a further skill change, marker and pin entry). That costs users one more key change (one more model run per scope) and is the fallback, not the plan.
 
 ## Open items for implementation
 
