@@ -35,6 +35,7 @@ __all__ = [
     "neutralize_untrusted",
     "sanitize",
     "show",
+    "write_exact",
     "write_stderr",
 ]
 
@@ -156,6 +157,21 @@ def dumps_json(doc: Any) -> str:
     """``--json`` output: ASCII only (control and bidi characters are escaped), lone surrogates
     fixed first, and no NaN or infinity."""
     return json.dumps(_fixed(doc), ensure_ascii=True, allow_nan=False)
+
+
+def write_exact(stream: Any, text: str) -> None:
+    """Write ``text`` to ``stream`` so that a reader sees exactly its UTF-8 bytes, whatever the
+    stream's own encoding: a binary ``buffer`` gets the bytes (after the text layer is flushed, so
+    earlier writes stay in order), a stream with none (``StringIO``) gets the text. Never
+    re-encodes with replacement. The caller has checked the text is safe to show. Errors of the
+    stream (``OSError``, ``ValueError``, ``UnicodeEncodeError`` of a lone surrogate) propagate."""
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        stream.write(text)
+        return
+    stream.flush()
+    buffer.write(text.encode("utf-8"))
+    buffer.flush()
 
 
 def write_stderr(message: str) -> None:

@@ -67,6 +67,8 @@ from pathlib import Path
 from typing import IO, Any, BinaryIO, Protocol
 from zoneinfo import ZoneInfo
 
+from .textsafe import write_exact
+
 DEFAULT_STDOUT_LIMIT = 8 * 1024 * 1024
 KILL_GRACE_SECONDS = 5.0
 HOOK_STDOUT_LIMIT = 64 * 1024 + 1  # a hook's stdout is read to 64 KiB; one byte more marks excess
@@ -390,6 +392,11 @@ class Gateway(Protocol):
     def fsync_file(self, handle: BinaryIO) -> None:
         """Flush ``handle`` and ``fsync`` it (a file ``DirHandle.create_exclusive`` returned, or
         an append handle): the bytes written so far survive a crash. ``OSError`` on failure."""
+        ...
+
+    def realpath(self, path: str | os.PathLike[str]) -> str:
+        """``os.path.realpath`` (every symlink resolved, a missing tail kept as written): what a
+        path really names, to compare with the path as written (``retro publish`` target checks)."""
         ...
 
     def uid(self) -> int:
@@ -993,7 +1000,7 @@ class SystemGateway:
             return ""
 
     def write_stderr(self, text: str) -> None:
-        sys.stderr.write(text)
+        write_exact(sys.stderr, text)
         sys.stderr.flush()
 
     def process_start(self, pid: int) -> str | None:
@@ -1065,6 +1072,9 @@ class SystemGateway:
     def fsync_file(self, handle: BinaryIO) -> None:
         handle.flush()
         os.fsync(handle.fileno())
+
+    def realpath(self, path: str | os.PathLike[str]) -> str:
+        return os.path.realpath(path)
 
     def uid(self) -> int:
         return os.geteuid()
