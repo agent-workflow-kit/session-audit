@@ -88,8 +88,7 @@ MIGRATION = Migration(
             escalated_at INTEGER,
             finished_at INTEGER
         )""",
-        "CREATE INDEX review_records_agent ON review_records (agent_id) "
-        "WHERE agent_id IS NOT NULL",
+        "CREATE INDEX review_records_agent ON review_records (agent_id) WHERE agent_id IS NOT NULL",
         "CREATE INDEX review_records_csession ON review_records (csession_id) "
         "WHERE csession_id IS NOT NULL",
     ),

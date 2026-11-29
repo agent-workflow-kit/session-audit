@@ -132,3 +132,20 @@ def test_the_example_enables_nothing_that_executes_a_command() -> None:
     assert retro.get("plugin_dirs", []) == []
     assert "permission_profile" not in retro
     assert config.get("harness", {}).get("claude_session_cmd", "claude-session") == "claude-session"
+
+
+def test_the_harness_schema_keys_and_defaults_are_the_models() -> None:
+    from session_audit.config import HarnessSettings
+
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))["properties"]["harness"]["properties"]
+    assert set(schema) == set(HarnessSettings.model_fields)
+    defaults = HarnessSettings()
+    for name, sub in schema.items():
+        assert sub["default"] == list(getattr(defaults, name)) or sub["default"] == getattr(
+            defaults, name
+        ), name
+    assert schema["records"]["items"]["enum"] == ["agent-spawn", "review-run"]
+
+
+def test_the_example_lists_no_record_source() -> None:
+    assert example()["harness"]["records"] == []

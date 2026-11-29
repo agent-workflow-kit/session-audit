@@ -614,7 +614,9 @@ def test_an_agent_run_is_one_per_agent_and_run(conn: sqlite3.Connection) -> None
     with pytest.raises(sqlite3.IntegrityError):
         _insert(conn, "agent_record_runs", BASE_ROWS["agent_record_runs"])
     _insert(conn, "agent_record_runs", {**BASE_ROWS["agent_record_runs"], "run": 2})
-    _insert(conn, "agent_record_runs", {**BASE_ROWS["agent_record_runs"], "agent_id": "ag-bbbbbbbb"})
+    _insert(
+        conn, "agent_record_runs", {**BASE_ROWS["agent_record_runs"], "agent_id": "ag-bbbbbbbb"}
+    )
 
 
 @pytest.mark.parametrize(
