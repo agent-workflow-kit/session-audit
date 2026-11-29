@@ -133,7 +133,7 @@ def test_headless_max_turns_is_unchanged(rig: Rig, capsys: pytest.CaptureFixture
 def test_a_lowered_sandbox_is_config_unsafe_with_interactive(
     rig: Rig, capsys: pytest.CaptureFixture[str], flags: list[str], level: str
 ) -> None:
-    write_config(rig.corpus.home, f"retro:\n  sandbox: {level}\n")
+    write_config(rig.corpus.home, f'retro:\n  sandbox: "{level}"\n')
     rig.corpus_ready(capsys)
     error = error_of(rig.run(capsys, *flags), 20, "config_unsafe")
     assert error["details"]["field"] == "retro.sandbox"
@@ -145,7 +145,7 @@ def test_a_lowered_sandbox_with_a_terminal_is_still_allowed_for_headless(
     rig: Rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The headless rule (a lowered sandbox is refused only without a terminal) is unchanged."""
-    write_config(rig.corpus.home, "retro:\n  sandbox: preferred\n")
+    write_config(rig.corpus.home, 'retro:\n  sandbox: "preferred"\n')
     rig.corpus_ready(capsys)
     rig.cs.script("start --dry-run", as_step({}, unvalidated=True, exit=12))  # type: ignore[arg-type]
     result = run_headless(capsys, rig.gw, "--project", "/work", "--dry-run", tty=True)

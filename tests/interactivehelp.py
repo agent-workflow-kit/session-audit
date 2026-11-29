@@ -84,7 +84,7 @@ def pending_status(
         implicit_done=False,
         mode="interactive",
         sandbox="required",
-        sandbox_active=None,
+        sandbox_active=False,  # false for a pending run
         cwd=None,
         permission_profile=None,
         pending=True,
@@ -111,6 +111,7 @@ def final_status(
     sandbox_active: bool | None = True,
     artifact: bool = False,
     launch_phase: bool = False,
+    end_reason: str | None = None,
     changes: dict[str, Any] | None = None,
     run_changes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -119,7 +120,7 @@ def final_status(
     spawned (``not-started``)."""
     doc = status_doc(
         csid,
-        outcome=outcome,
+        outcome="failed" if launch_phase else outcome,  # reshaped below
         launch_kind="audit",
         labels=["kind=audit", "owner=session-audit", f"retro={retro_id}", f"agent={agent_id}"],
         cost_usd=None,
@@ -138,7 +139,19 @@ def final_status(
         cwd=f"/state/sessions/{csid}/work",
     )
     if launch_phase:
-        doc["run"].update(phase="launch", session_started_at=None, state="not-started")
+        doc["state"] = "not-started"
+        doc["run"].update(
+            outcome="not-started",
+            state="not-started",
+            phase="launch",
+            end_reason=end_reason or "never_adopted",
+            exit_code=12,
+            report=None,
+            session_started_at=None,
+            sandbox_active=False,
+            cost_usd=None,
+            num_turns=None,
+        )
     doc.update(changes or {})
     doc["run"].update(run_changes or {})
     return doc
@@ -163,7 +176,8 @@ class Rig:
         self.retro_id = retro_id
         if offered:  # False: the build as shipped, with ``MIN_AS`` unset
             monkeypatch.setattr(asversion, "MIN_AS", MIN_AS)
-        monkeypatch.setattr(retrostate, "new_retro_id", lambda _gw: retro_id)
+        self.ids = iter([retro_id, *(f"ra-{c * 8}" for c in "bcdefghijklmnopqrstuvwxyz")])
+        monkeypatch.setattr(retrostate, "new_retro_id", lambda _gw: next(self.ids))
         self.gw = RetroGateway()
         monkeypatch.setattr(self.gw, "machine_time_zone", lambda env: "UTC")
         (tmp_path / "fake-cs").mkdir()
@@ -228,11 +242,14 @@ class Rig:
         artifact: bool = False,
         place_exit: int | None = None,
         bind: dict[str, Any] | None = None,
+        agent: dict[str, Any] | None = None,
         teardown: bool = True,
     ) -> None:
         """Script a whole launch that ends with ``outcome``: the deferred launch, the bind check,
         ``place --wait``, the collect, the forget of the session and the teardown of the agent."""
-        self.ag.script(DEFER_KEY, as_step(deferred_doc(agent_doc())))
+        self.ag.script(
+            DEFER_KEY, as_step(deferred_doc(agent if agent is not None else agent_doc()))
+        )
         self.ag.script(
             "place",
             as_step(

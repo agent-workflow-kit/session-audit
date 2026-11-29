@@ -86,6 +86,13 @@ class RetroGateway(TickGateway):
         forwarded = {**kwargs, "env": self.fake.env()}
         return SystemGateway.spawn(self, [str(self.fake.program), *list(argv)[1:]], **forwarded)
 
+    def crontab_read(self) -> CallResult:
+        """No crontab (``validate`` and ``cron install --dry-run`` read it; they never write)."""
+        return CallResult(CallStatus.EXITED, 1, stderr="no crontab for someone\n")
+
+    def crontab_write(self, text: str) -> CallResult:
+        raise AssertionError("these tests never write the crontab")
+
     def sleep(self, seconds: float) -> None:
         if threading.current_thread() is not threading.main_thread():
             time.sleep(0.001)  # a lease renewal thread: neither recorded nor moving the clock
