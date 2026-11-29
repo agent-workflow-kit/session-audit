@@ -35,9 +35,7 @@ def test_the_records_floor_is_the_first_release_with_no_liveness() -> None:
     ],
 )
 def test_the_floor_argument_decides(text: str, presence: Presence) -> None:
-    check = asversion.check_version(
-        gateway_printing(text), "agent-spawn", asversion.MIN_AS_RECORDS
-    )
+    check = asversion.check_version(gateway_printing(text), "agent-spawn", asversion.MIN_AS_RECORDS)
     assert check.presence is presence
 
 

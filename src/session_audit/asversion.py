@@ -63,18 +63,20 @@ def parse_version(text: str) -> tuple[int, int, int] | None:
 
 
 def check_version(
-    gateway: Gateway, command: str, minimum: tuple[int, int, int] | None = None
+    gateway: Gateway,
+    command: str,
+    minimum: tuple[int, int, int] | None = None,
+    *,
+    timeout: float = VERSION_TIMEOUT,
 ) -> VersionCheck:
     """Run ``<command> --version`` and classify what came back against ``minimum``, which defaults
     to ``MIN_AS`` (and is then required to be set); the record collection passes
-    ``MIN_AS_RECORDS``."""
+    ``MIN_AS_RECORDS`` and the smaller of its own timeout and what is left of the run budget."""
     if minimum is None:
         minimum = MIN_AS
     if minimum is None:
         raise ValueError("MIN_AS is not set: the interactive mode is not offered")
-    result = gateway.run(
-        [command, "--version"], timeout=VERSION_TIMEOUT, stdout_limit=VERSION_OUTPUT_LIMIT
-    )
+    result = gateway.run([command, "--version"], timeout=timeout, stdout_limit=VERSION_OUTPUT_LIMIT)
     if result.status is CallStatus.SPAWN_FAILED:
         return VersionCheck(Presence.MISSING, result=result)
     if not result.ok:
