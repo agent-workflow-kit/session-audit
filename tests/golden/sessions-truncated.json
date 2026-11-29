@@ -20,6 +20,22 @@
       ],
       "parse_errors": 0,
       "project": "/a/b/c",
+      "records": {
+        "agent_spawn": {
+          "conflict": false,
+          "matches": 0,
+          "record": null,
+          "state": "not_collected",
+          "via": null
+        },
+        "review_run": {
+          "conflict": false,
+          "matches": 0,
+          "record": null,
+          "state": "not_collected",
+          "via": null
+        }
+      },
       "session_id": "33333333-3333-4333-8333-333333333333",
       "started_at": "2021-05-06T07:03:20Z",
       "tokens": {
@@ -54,6 +70,22 @@
       ],
       "parse_errors": 0,
       "project": "/a/bc",
+      "records": {
+        "agent_spawn": {
+          "conflict": false,
+          "matches": 0,
+          "record": null,
+          "state": "not_collected",
+          "via": null
+        },
+        "review_run": {
+          "conflict": false,
+          "matches": 0,
+          "record": null,
+          "state": "not_collected",
+          "via": null
+        }
+      },
       "session_id": "22222222-2222-4222-8222-222222222222",
       "started_at": "2021-05-06T07:01:40Z",
       "tokens": {
@@ -71,7 +103,19 @@
   ],
   "store": {
     "last_complete_ingest_at": "2026-01-01T00:00:00Z",
-    "last_ingest_at": "2026-01-01T00:00:00Z"
+    "last_ingest_at": "2026-01-01T00:00:00Z",
+    "records": {
+      "agent_spawn": {
+        "checked_at": null,
+        "last_ok_at": null,
+        "state": null
+      },
+      "review_run": {
+        "checked_at": null,
+        "last_ok_at": null,
+        "state": null
+      }
+    }
   },
   "truncated": true
 }

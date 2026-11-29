@@ -18,6 +18,7 @@ from .. import derive, errors
 from ..command import Command, Context
 from ..grammar import GrammarError, parse_session_prefix
 from ..sessionquery import (
+    RecordJoin,
     freshness,
     one_line,
     put,
@@ -55,14 +56,23 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
                 GrammarError("not found", "SESSION_ID", details={"id": session_id})
             )
         snapshot = snapshot_for(conn, session_id)
+        listed = ctx.settings.harness.records
         agents, agents_cut = derive.agent_values(conn, session_id)
         usage, usage_cut = usage_rows(conn, session_id, ctx.settings.zone())
         return {
-            "session": session_json(values, snapshot),
+            "session": session_json(
+                values,
+                snapshot,
+                RecordJoin(
+                    conn,
+                    listed,
+                    only=(session_id, None if snapshot is None else snapshot.csession_id),
+                ),
+            ),
             "agents": [x.to_json() for x in agents],
             "usage": usage,
             "truncated": agents_cut or usage_cut,
-            "store": freshness(conn),
+            "store": freshness(conn, listed),
         }
 
     document = read_store(ctx, read)
@@ -71,6 +81,26 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         return 0
     print_session(ctx, document)
     return 0
+
+
+def record_lines(slots: dict[str, Any]) -> list[str]:
+    """At most two lines, for the matched slots; every stored value goes through ``one_line``."""
+    o = one_line
+    lines: list[str] = []
+    agent = slots["agent_spawn"]
+    if agent["state"] == "matched":
+        r = agent["record"]
+        lines.append(
+            f"agent-spawn: {o(r['agent_id'])} {o(r['status'])} "
+            f"({o(r['park_reason'] or '-')}) via {o(agent['via'])}"
+        )
+    review = slots["review_run"]
+    if review["state"] == "matched":
+        r = review["record"]
+        lines.append(
+            f"review-run: {o(r['run_id'])} {o(r['state'])} {o(r['verdict'] or '-')} {o(r['repo'])}"
+        )
+    return lines
 
 
 def print_session(ctx: Context, document: dict[str, Any]) -> None:
@@ -105,6 +135,8 @@ def print_session(ctx: Context, document: dict[str, Any]) -> None:
         say(f"harness: {o(harness['csession_id'])} kind {o(harness['kind'])} (labels are hints)")
         for label in harness["labels"]:
             say(f"  label: {o(label)}")
+    for line in record_lines(s["records"]):
+        say(line)
     say(f"agents: {len(document['agents'])}")
     for agent in document["agents"]:
         say(
