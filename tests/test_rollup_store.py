@@ -21,7 +21,7 @@ from session_audit.migrations.m4500_rollups import MIGRATION as M4500
 from session_audit.retention import Report, epoch_ms
 from session_audit.store import has_rollups, inspect_store, open_store, read_consistent
 
-from .digesthelp import OLD, build, prompt, write
+from .digesthelp import build, prompt, write
 from .eventhelp import SESSION_A, SESSION_B, Env, make_env, message
 from .ingesthelp import S1, S2, Corpus, TickGateway, connect, state_dir_of
 from .rolluphelp import BASE_SLOT, SESSIONS, SLOT_MS, build_store, roll_session, roll_up
@@ -50,10 +50,13 @@ def test_the_number_is_the_issue_times_100_and_the_registry_lists_it() -> None:
     assert [m.number for m in MIGRATIONS] == sorted(m.number for m in MIGRATIONS)
 
 
-def test_a_fresh_store_records_800_then_4500(tmp_path: Path) -> None:
+REGISTRY = [m.number for m in MIGRATIONS]
+
+
+def test_a_fresh_store_records_every_migration_of_the_registry(tmp_path: Path) -> None:
     directory = state_path(tmp_path)
     open_store(ClockedGateway(), directory).close()
-    assert ledger(directory) == [800, 4500]
+    assert ledger(directory) == REGISTRY and 800 in REGISTRY and 4500 in REGISTRY
 
 
 def test_a_store_at_800_takes_4500_once_and_keeps_its_rows(tmp_path: Path) -> None:
@@ -85,10 +88,11 @@ def test_a_store_at_800_takes_4500_once_and_keeps_its_rows(tmp_path: Path) -> No
             again.conn.execute("SELECT applied_at FROM schema_migrations ORDER BY 1").fetchall()
             == applied
         )
-        assert again.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 2
+        count = again.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+        assert count == len(REGISTRY)
     finally:
         again.close()
-    assert ledger(directory) == [800, 4500]
+    assert ledger(directory) == REGISTRY
 
 
 def test_a_read_only_inspection_leaves_a_store_at_800_pending(tmp_path: Path) -> None:
@@ -424,6 +428,92 @@ def test_the_dry_run_plan_counts_what_the_real_prune_deletes(env: Env) -> None:
     assert plan.tables["rollups"] == 13 and plan.tables["files"] == 2
 
 
+def test_the_age_follows_the_buckets_when_the_files_row_is_older(env: Env) -> None:
+    rolled_session(env)
+    ended = rows(env, "SELECT MAX(max_ts) FROM rollups")[0][0]
+    with env.store.transaction() as conn:
+        conn.execute("UPDATE files SET max_ts = 1")  # the files say the session ended long ago
+    exactly = timedelta(milliseconds=now_ms(env) - ended)
+    assert prune(env, settings(exactly)).tables["sessions"] == 0
+    assert prune(env, settings(exactly - timedelta(milliseconds=1))).tables["sessions"] == 1
+
+
+def test_a_file_named_by_the_buckets_of_an_unplanned_session_is_kept_by_the_plan(
+    env: Env,
+) -> None:
+    rolled_session(env, SESSION_A, 5)
+    rolled_session(env, SESSION_B, 5)
+    shared = rows(env, "SELECT main_file_id FROM sessions WHERE session_id = ?", SESSION_B)[0][0]
+    with env.store.transaction() as conn:
+        # A's buckets and B's buckets both name B's file; only the rollups name it for B now, and
+        # B is recent (not planned)
+        conn.execute("UPDATE sessions SET main_file_id = NULL WHERE session_id = ?", (SESSION_B,))
+        conn.execute("UPDATE rollups SET file_id = ? WHERE session_id = ?", (shared, SESSION_A))
+        conn.execute(
+            "UPDATE rollups SET min_ts = ?, max_ts = ? WHERE session_id = ?",
+            (now_ms(env), now_ms(env), SESSION_B),
+        )
+    cfg = settings(timedelta(seconds=1))
+    plan = Report()
+    retention.plan_sessions(env.conn, now_ms(env), cfg, plan)
+    assert plan.tables["sessions"] == 1 and plan.tables["files"] == 1  # A's own file, not B's
+    real = prune(env, cfg)
+    assert plan.tables == real.tables
+    assert rows(env, "SELECT id FROM files") == [(shared,)]
+
+
+def crash_state(env: Env) -> dict[str, int]:
+    tables = ("events", "rollups", "files", "sessions", "agents")
+    return {t: rows(env, f"SELECT COUNT(*) FROM {t}")[0][0] for t in tables}
+
+
+@pytest.mark.parametrize("crash_at", range(1, 15))
+def test_a_prune_interrupted_between_batches_resumes_to_empty(
+    env: Env, monkeypatch: pytest.MonkeyPatch, crash_at: int
+) -> None:
+    """Events done and rollups half deleted, or a session of rollups only: a crash at any batch
+    boundary leaves work behind, and the next run (and its dry-run plan) finish the job and clear
+    the marker."""
+    rolled_session(env, SESSION_A, 12)
+    rolled_session(env, SESSION_B, 7)  # buckets only
+    with env.store.transaction() as conn:
+        for n in range(4):  # A also keeps four events
+            conn.execute(
+                "INSERT INTO events (key, file_id, line_offset, kind, ts, slot, session_id, "
+                "counted) SELECT ?, MIN(file_id), ?, 'interruption', 1, 1, ?, 1 FROM rollups "
+                "WHERE session_id = ?",
+                (f"{n:016x}", n, SESSION_A, SESSION_A),
+            )
+    cfg = settings(timedelta(seconds=1))
+    calls: list[int] = []
+    real = retention.ensure_margin
+
+    def boom(store, lease):  # noqa: ANN001, ANN202
+        calls.append(1)
+        if len(calls) == crash_at:
+            raise RuntimeError("crash")
+        return real(store, lease)
+
+    monkeypatch.setattr(retention, "ensure_margin", boom)
+    crashed = False
+    try:
+        prune(env, cfg, batch=5)
+    except RuntimeError:
+        crashed = True
+    monkeypatch.undo()
+    assert crashed == (len(calls) >= crash_at)
+    if crashed:
+        assert sum(crash_state(env).values()) > 0
+    plan = Report()
+    retention.plan_sessions(env.conn, now_ms(env), cfg, plan)
+    resumed = prune(env, cfg, batch=5)
+    assert {k: plan.tables[k] for k in ("events", "rollups", "files")} == {
+        k: resumed.tables[k] for k in ("events", "rollups", "files")
+    }
+    assert set(crash_state(env).values()) == {0}
+    assert rows(env, "SELECT value FROM meta WHERE key = ?", retention.MARKER) == []
+
+
 def test_prune_json_has_a_rollups_count_of_zero_when_nothing_is_rolled(
     gw: TickGateway, capsys: pytest.CaptureFixture[str], _private_environment: Path
 ) -> None:
@@ -470,7 +560,6 @@ def test_a_session_with_a_rollup_row_is_skipped_as_transcript_missing(
     out = build(capsys, gw, corpus, ingest_first=False)  # the transcript is still on disk
     assert {s.session_id: s.reason for s in out.skipped} == {S1: "transcript_missing"}
     assert [s.session_id for s in out.sections] == [S2]
-    assert OLD  # the helper's files are old enough not to be live
 
 
 # --- time zones -----------------------------------------------------------------------------------

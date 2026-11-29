@@ -82,7 +82,7 @@ def usage_sql(*, model: str, tool: bool, marks: int, window: bool) -> str:
 
 def _window_sql(prefix: str = "") -> str:
     """The window rule of a rolled-up bucket (design.md, Rollup, Query changes), over ``:S`` and
-    ``:U`` as two positional parameters bound S, U, S, U, S, U, S (``window_params``): a bucket
+    ``:U`` as six positional parameters bound S, U, S, U, S, U (``window_params``): a bucket
     whose first and last event are both inside counts, one with both outside does not, and one
     that straddles a bound counts by its slot start, as if the bounds were rounded up to the next
     15 minutes. A bucket with no ``ts`` never matches (``timed = 0``)."""

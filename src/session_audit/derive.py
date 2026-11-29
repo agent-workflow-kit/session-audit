@@ -761,7 +761,12 @@ def agent_values(
                 (session_id, *chunk),
             ):
                 before = counters.get(row[0], (0, 0, 0, 0))
-                counters[row[0]] = tuple(a + int(b) for a, b in zip(before, row[1:], strict=True))  # type: ignore[assignment]
+                counters[row[0]] = (
+                    before[0] + int(row[1]),
+                    before[1] + int(row[2]),
+                    before[2] + int(row[3]),
+                    before[3] + int(row[4]),
+                )
             sources.append(model_sql.format(table="rollups", counted=""))
         for sql in sources:
             for row in conn.execute(sql, (session_id, *chunk)):

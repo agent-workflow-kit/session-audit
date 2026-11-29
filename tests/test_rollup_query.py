@@ -17,7 +17,7 @@ from session_audit import derive
 from session_audit.cli import main
 from session_audit.store import open_store
 
-from .ingesthelp import TickGateway, state_dir_of
+from .ingesthelp import TickGateway, connect, state_dir_of
 from .rolluphelp import BASE_SLOT, SESSIONS, SLOT_MS, build_store, roll_up, rolled_ids
 from .schemas import validate
 from .storehelp import ClockedGateway
@@ -135,6 +135,9 @@ def collect(
     for zone in ("UTC", "Asia/Kathmandu", "America/St_Johns"):
         monkeypatch.setattr(gw, "machine_time_zone", lambda env, z=zone: z)
         out[f"export usage {zone}"] = run(capsys, gw, "export", "usage").lines
+        since = run(capsys, gw, "export", "usage", "--since", "2026-11-20")
+        assert since.code == 0, since.err
+        out[f"export usage since {zone}"] = since.lines
         out[f"show {SESSIONS[0]} {zone}"] = run(capsys, gw, "show", SESSIONS[0], "--json").doc
     out["export sessions"] = run(capsys, gw, "export", "sessions").lines
     monkeypatch.setattr(gw, "machine_time_zone", lambda env: "UTC")
@@ -284,6 +287,12 @@ def test_a_window_counts_rolled_events_by_slot_start_as_the_oracle_says(
             tokens,
             calls,
         ), (low, high)
+        by_model = usage(capsys, gw, "model", *extra)  # the other dimensions: same window rule
+        by_tool = usage(capsys, gw, "tool", *extra)
+        assert by_model.doc["totals"] == totals, (low, high)
+        assert by_model.doc["window_rounded"] == result.doc["window_rounded"], (low, high)
+        assert by_tool.doc["window_rounded"] == result.doc["window_rounded"], (low, high)
+        assert sum(r["tool_calls"] for r in by_tool.doc["rows"]) == calls, (low, high)
         saw_rounding |= result.doc["window_rounded"]
         saw_difference |= (tokens, calls) != exact
         if not result.doc["window_rounded"]:
@@ -359,7 +368,221 @@ def test_the_window_rule_by_hand(
     result = usage(capsys, gw, "kind", *extra)
     assert result.doc["totals"]["tokens"]["output"] == output
     assert result.doc["window_rounded"] is rounded
+    by_model = usage(capsys, gw, "model", *extra)
+    assert by_model.doc["totals"]["tokens"]["output"] == output
+    assert sum(r["tokens"]["output"] for r in by_model.doc["rows"]) == output
+    assert by_model.doc["window_rounded"] is rounded
+    by_tool = usage(capsys, gw, "tool", *extra)  # no bucket here has a tool: no row
+    assert by_tool.doc["rows"] == [] and by_tool.doc["window_rounded"] is rounded
     assert ("windowed by 15-minute slot" in result.err) is rounded
     if rounded:
         quiet = run(capsys, gw, "usage", "--json", "--by", "kind", *extra, "--quiet")
         assert quiet.err == ""
+
+
+def test_a_bucket_at_the_exclusive_until_bound_is_outside(
+    gw: TickGateway,
+    capsys: pytest.CaptureFixture[str],
+    _private_environment: Path,
+) -> None:
+    home = _private_environment
+    start = seed_tiny(home)
+    bound = start + 20 * SLOT_MS + 5_000
+    conn = connect(home)
+    try:  # D: two events, both exactly at the bound (a bucket with min_ts = max_ts = U)
+        conn.execute(
+            "INSERT INTO rollups (file_id, session_id, slot, kind, model, timed, events, "
+            "output_tokens, min_ts, max_ts, rolled_at) "
+            "VALUES (1, ?, ?, 'message', 'm', 1, 2, 7, ?, ?, 3)",
+            (SESSIONS[0], BASE_SLOT + 20, bound, bound),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    inside = usage(capsys, gw, "kind", "--until", moment(bound + 1_000))
+    assert inside.doc["totals"]["tokens"]["output"] == 57  # 50 + 7: D is inside a later bound
+    result = usage(capsys, gw, "kind", "--until", moment(bound))
+    # D is outside; the untimed bucket never matches
+    assert result.doc["totals"]["tokens"]["output"] == 50
+    both = usage(capsys, gw, "kind", "--since", moment(start), "--until", moment(bound))
+    assert both.doc["totals"]["tokens"]["output"] == 50
+
+
+# --- buckets that sit beside events, and nulls ---------------------------------------------------
+
+
+def hand_store(home: Path, buckets: list[dict[str, Any]], events: list[dict[str, Any]]) -> None:
+    """A store of hand-made rows. Each row names its session by index ``s`` (file ``s + 1``);
+    an event row takes ``seconds_ms`` as milliseconds like a bucket (stored as seconds)."""
+    directory = state_dir_of(home)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    store = open_store(ClockedGateway(), str(directory))
+    conn = store.conn
+    for n in sorted({r["s"] for r in (*buckets, *events)}):
+        conn.execute(
+            "INSERT INTO files (id, path, dev, inode, rules_version) VALUES (?, ?, 1, ?, 1)",
+            (n + 1, f"/h/{n}".encode(), n + 1),
+        )
+        conn.execute(
+            "INSERT INTO sessions (session_id, project_dir, main_file_id, first_ingest_at, "
+            "last_ingest_at) VALUES (?, 'p', ?, 1, 2)",
+            (SESSIONS[n], n + 1),
+        )
+    for bucket in buckets:
+        row = {"timed": 0 if bucket.get("min_ts") is None else 1, "rolled_at": 3, **bucket}
+        row.update(file_id=row["s"] + 1, session_id=SESSIONS[row.pop("s")])
+        conn.execute(
+            f"INSERT INTO rollups ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+            list(row.values()),
+        )
+    for number, event in enumerate(events):
+        insert_event(conn, number, event)
+    store.close()
+
+
+def insert_event(conn: sqlite3.Connection, number: int, event: dict[str, Any]) -> None:
+    row = {"counted": 1, "key": f"{number + 1:016x}", "line_offset": number + 1, **event}
+    row.update(file_id=row["s"] + 1, session_id=SESSIONS[row.pop("s")])
+    millis = row.pop("seconds_ms", None)
+    if millis is not None:
+        row["seconds"] = millis / 1000
+    row.pop("events", None)
+    conn.execute(
+        f"INSERT INTO events ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+        list(row.values()),
+    )
+
+
+def unroll(home: Path) -> None:
+    """Replace every bucket by the events it stands for (the oracle of the same store)."""
+    conn = connect(home)
+    try:
+        counter = 10_000
+        columns = "slot, kind, model, tool, input_tokens, output_tokens, cache_read_tokens, " + (
+            "cache_write_5m_tokens, cache_write_1h_tokens, seconds_ms, min_ts, max_ts, events"
+        )
+        names = columns.split(", ")
+        for raw in conn.execute(f"SELECT {columns}, file_id FROM rollups ORDER BY id").fetchall():
+            row = dict(zip(names, raw, strict=False))
+            file_index = raw[-1] - 1
+            for i in range(row["events"]):
+                counter += 1
+                first = i == 0
+                event = {
+                    "s": file_index,
+                    "slot": row["slot"],
+                    "kind": row["kind"],
+                    "model": row["model"],
+                    "tool": row["tool"],
+                    "ts": None if row["min_ts"] is None else row["min_ts" if first else "max_ts"],
+                }
+                for column in names[4:9]:
+                    event[column] = row[column] if first else 0
+                if first:
+                    event["seconds_ms"] = row["seconds_ms"]
+                insert_event(conn, counter, event)
+        conn.execute("DELETE FROM rollups")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def hand_outputs(capsys: pytest.CaptureFixture[str], gw: TickGateway) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for by in ("day", "model", "tool", "kind", "session", "day,model", "week,tool"):
+        out[f"usage {by}"] = usage(capsys, gw, by, "--tz", "UTC").doc
+    listing = run(capsys, gw, "sessions", "--json", "--limit", "100")
+    assert listing.code == 0, listing.err
+    out["sessions"] = listing.doc
+    for sid in SESSIONS:
+        shown = run(capsys, gw, "show", sid, "--json")
+        if shown.code == 0:
+            out[f"show {sid}"] = shown.doc
+    out["export usage"] = run(capsys, gw, "export", "usage").lines
+    out["export sessions"] = run(capsys, gw, "export", "sessions").lines
+    return out
+
+
+def same_before_and_after_unrolling(
+    home: Path, capsys: pytest.CaptureFixture[str], gw: TickGateway
+) -> dict[str, Any]:
+    """The outputs of the store as written, then of the same store with its buckets as events
+    (equal but for the flag); returns the first."""
+    before = hand_outputs(capsys, gw)
+    unroll(home)
+    after = hand_outputs(capsys, gw)
+    assert set(before) == set(after)
+    for name in before:
+        assert strip_flag(before[name]) == strip_flag(after[name]), name
+    return before
+
+
+SLOT = BASE_SLOT + 5
+TS = SLOT * SLOT_MS + 1_000
+
+
+def test_a_kept_event_and_an_equal_bucket_are_both_counted(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], _private_environment: Path
+) -> None:
+    """Per session, slot, agent, model and kind, one kept event and one rolled bucket with the same
+    values: the arms of every ``UNION ALL`` yield equal rows, and none may be folded into one."""
+    specs: list[dict[str, Any]] = [
+        {"kind": "message", "model": "m1", "input_tokens": 10, "output_tokens": 20,
+         "cache_read_tokens": 30, "cache_write_5m_tokens": 40, "cache_write_1h_tokens": 50},
+        {"kind": "tool_call", "model": "m1", "tool": "Bash"},
+        {"kind": "tool_error"},
+        {"kind": "denial"},
+        {"kind": "interruption"},
+        {"kind": "compaction"},
+        {"kind": "turn", "seconds_ms": 2500},
+    ]  # fmt: skip
+    events = [{"s": 0, "slot": SLOT, "ts": TS, **spec} for spec in specs]
+    buckets = []
+    for spec in specs:
+        bucket = {"s": 0, "slot": SLOT, "events": 1, "min_ts": TS, "max_ts": TS, **spec}
+        buckets.append(bucket)
+    hand_store(_private_environment, buckets, events)
+    before = same_before_and_after_unrolling(_private_environment, capsys, gw)
+    lines = before["export usage"]
+    for field in ("interruptions", "tool_calls", "tool_errors", "denials"):
+        assert sum(x[field] for x in lines) == 2, field
+    assert sum(x["tokens"]["output"] for x in lines) == 40
+    assert sum(x["active_seconds"] or 0 for x in lines) == 5.0
+    session = before["sessions"]["sessions"][0]
+    assert session["interruptions"] == 2 and session["compactions"] == 2
+    by_model = {r["key"][0]: r for r in before["usage model"]["rows"]}
+    assert by_model["m1"]["tokens"]["input"] == 20
+
+
+def test_turns_without_seconds_keep_active_seconds_null_through_a_rollup(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], _private_environment: Path
+) -> None:
+    """A rolled session whose turns all have no ``seconds`` stays null (not 0); a mixed one sums
+    the turns that have it."""
+    buckets = [
+        {"s": 0, "slot": SLOT, "kind": "turn", "events": 2, "min_ts": TS, "max_ts": TS + 500},
+        {"s": 1, "slot": SLOT, "kind": "turn", "events": 2, "min_ts": TS, "max_ts": TS + 500},
+        {"s": 1, "slot": SLOT + 1, "kind": "turn", "events": 1, "seconds_ms": 4000,
+         "min_ts": TS + SLOT_MS, "max_ts": TS + SLOT_MS},
+    ]  # fmt: skip
+    hand_store(_private_environment, buckets, [])
+    before = same_before_and_after_unrolling(_private_environment, capsys, gw)
+    lines = {x["session_id"]: x["active_seconds"] for x in before["export usage"]}
+    assert lines == {SESSIONS[0]: None, SESSIONS[1]: 4.0}  # a turn with no seconds adds nothing
+    rows = {r["key"][0]: r["active_seconds"] for r in before["usage session"]["rows"]}
+    assert rows == {SESSIONS[0]: 0.0, SESSIONS[1]: 4.0}  # the usage row has the turns, not null
+
+
+def test_the_no_timestamps_flag_follows_the_untimed_buckets(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], _private_environment: Path
+) -> None:
+    buckets = [
+        {"s": 0, "slot": SLOT, "kind": "message", "model": "m", "events": 2,
+         "min_ts": TS, "max_ts": TS + 5},
+        {"s": 1, "slot": None, "kind": "message", "model": "m", "events": 2},
+    ]  # fmt: skip
+    hand_store(_private_environment, buckets, [])
+    before = same_before_and_after_unrolling(_private_environment, capsys, gw)
+    flags = {s["session_id"]: s["flags"] for s in before["sessions"]["sessions"]}
+    assert "no_timestamps" not in flags[SESSIONS[0]]
+    assert "no_timestamps" in flags[SESSIONS[1]]
