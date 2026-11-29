@@ -596,11 +596,13 @@ def _best(fn, arg, repeats=5) -> float:
     return best
 
 
-def _assert_linear(fn, small: str, big: str, label: object, growth: int = 4) -> None:
+def _assert_linear(
+    fn, small: str, big: str, label: object, growth: int = 4, repeats: int = 5
+) -> None:
     # Input grows `growth`x: linear is ~growth x CPU time, quadratic ~growth^2 x. Generous
     # bound: 3 * growth (12x for the default growth of 4).
-    t_small = max(_best(fn, small), 0.004)
-    t_big = _best(fn, big)
+    t_small = max(_best(fn, small, repeats), 0.004)
+    t_big = _best(fn, big, repeats)
     assert t_big < max(3 * growth * t_small, 0.05), (label, t_small, t_big)
     assert t_big < 3.0, (label, t_big)
 
@@ -613,7 +615,7 @@ def test_linear_check_catches_a_quadratic_scan() -> None:
     quad = re.compile(r"a+b")
     small, big = "a" * 4096, "a" * 32768
     with pytest.raises(AssertionError):
-        _assert_linear(quad.search, small, big, "quadratic", growth=8)
+        _assert_linear(quad.search, small, big, "quadratic", growth=8, repeats=2)
 
 
 @pytest.mark.parametrize("family", sorted(adversarial_families()))
