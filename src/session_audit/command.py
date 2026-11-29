@@ -85,6 +85,7 @@ class Context:
     yes: bool = False
     actor: str | None = None
     stdin_is_tty: bool = False
+    stdout_is_tty: bool = False
     # The loaded config (the built-in defaults when it is invalid), its ownership problems and
     # the error a command reports (set by ``cli._context``).
     settings: Settings = field(default_factory=_default_settings)

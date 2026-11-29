@@ -47,11 +47,13 @@ COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("finished_at", N), ("csession_id", T), ("session_map", T), ("cost_usd", R), ("turns", N),
         ("outcome", T), ("sandbox", N), ("again_of", T), ("lease_pid", N), ("lease_start", T),
         ("lease_expires_at", N), ("counts", T), ("dropped", T), ("redacted", N), ("warnings", T),
-        ("run_token", T), ("digest_sha256", T)],
+        ("run_token", T), ("digest_sha256", T), ("mode", T), ("agent_id", T)],
     "retro_artifacts": [("retro_id", T), ("artifact", T), ("summary", T)],
     "retro_starts": [("day", T), ("retro_id", T)],
     "retro_sessions": [("csession_id", T), ("retro_id", T), ("csession_dir", T), ("private_dir", T),
         ("project_dir", T), ("cleanup_state", T), ("forgotten_at", N), ("created_at", N)],
+    "retro_agents": [("agent_id", T), ("retro_id", T), ("csession_id", T), ("teardown_state", T),
+        ("torn_down_at", N), ("created_at", N)],
     "meta": [("key", T), ("value", V)],
     "schema_migrations": [("number", N), ("name", T), ("applied_at", N)],
 }  # fmt: skip
@@ -145,6 +147,12 @@ BASE_ROWS: dict[str, dict[str, object]] = {
         "retro_id": "r",
         "csession_dir": "d",
         "project_dir": "p",
+        "created_at": 0,
+    },
+    "retro_agents": {
+        "agent_id": "ag-aaaaaaaa",
+        "retro_id": "ra-aaaaaaaa",
+        "teardown_state": "pending",
         "created_at": 0,
     },
     "meta": {"key": "k", "value": "v"},
@@ -377,3 +385,75 @@ def test_json_lists_take_65536_characters(
 ) -> None:
     value = '"' + "x" * (65_536 - 2) + '"'  # valid JSON of exactly 65536 characters
     _insert(conn, table, {**BASE_ROWS[table], column: value})
+
+
+# --- migration 4000 (the interactive retro, #40) ----------------------------------------------
+
+
+def test_the_mode_of_a_retro_is_headless_or_interactive(conn: sqlite3.Connection) -> None:
+    sql = "INSERT INTO retros (id, key, state, created_at, mode) VALUES (?, ?, 'done', 0, ?)"
+    conn.execute(sql, ("ra-aaaaaaaa", "k" * 64, "interactive"))
+    for bad in ("", "Interactive", "window", "headless "):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(sql, ("ra-bbbbbbbb", "k" * 64, bad))
+    with pytest.raises(sqlite3.IntegrityError):  # NOT NULL
+        conn.execute(sql, ("ra-cccccccc", "k" * 64, None))
+
+
+def test_the_agent_id_of_a_retro_is_null_or_eleven_characters(conn: sqlite3.Connection) -> None:
+    sql = "INSERT INTO retros (id, key, state, created_at, agent_id) VALUES (?, ?, 'done', 0, ?)"
+    conn.execute(sql, ("ra-aaaaaaaa", "k" * 64, None))
+    conn.execute(sql, ("ra-bbbbbbbb", "k" * 64, "ag-aaaaaaaa"))
+    for bad in ("", "ag-aaaaaaa", "ag-aaaaaaaaa"):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(sql, ("ra-cccccccc", "k" * 64, bad))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"agent_id": "ag-short"},
+        {"retro_id": "ra-short"},
+        {"teardown_state": "torn_down"},
+        {"teardown_state": None},
+        {"csession_id": "c" * 129},
+        {"created_at": None},
+    ],
+)
+def test_a_retro_agents_row_refuses_what_its_checks_name(
+    conn: sqlite3.Connection, change: dict[str, object]
+) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_agents", {**BASE_ROWS["retro_agents"], **change})
+
+
+def test_a_retro_agents_row_is_one_per_agent(conn: sqlite3.Connection) -> None:
+    _insert(conn, "retro_agents", BASE_ROWS["retro_agents"])
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(conn, "retro_agents", BASE_ROWS["retro_agents"])
+    for state in ("pending", "done", "skipped"):
+        _insert(
+            conn,
+            "retro_agents",
+            {**BASE_ROWS["retro_agents"], "agent_id": f"ag-{state[:8]:a<8}"},
+        )
+
+
+def test_an_old_store_migrates_with_headless_on_every_row(tmp_path: Path) -> None:
+    old = [m for m in MIGRATIONS if m.number < 4000]
+    directory = state_path(tmp_path)
+    store = open_store(ClockedGateway(), directory, migrations=old)
+    store.conn.execute(
+        "INSERT INTO retros (id, key, state, created_at) VALUES ('ra-aaaaaaaa', ?, 'done', 0)",
+        ("k" * 64,),
+    )
+    store.close()
+    store = open_store(ClockedGateway(), directory)
+    try:
+        assert store.conn.execute("SELECT mode, agent_id FROM retros").fetchall() == [
+            ("headless", None)
+        ]
+        assert store.conn.execute("SELECT COUNT(*) FROM retro_agents").fetchone() == (0,)
+        assert 4000 in [r[0] for r in store.conn.execute("SELECT number FROM schema_migrations")]
+    finally:
+        store.close()

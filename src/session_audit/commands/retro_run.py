@@ -15,7 +15,18 @@ import os
 from typing import Any
 
 from .. import args as a
-from .. import errors, fencing, launchplan, plugins, retro, retrolaunch, retrorecovery, retrostate
+from .. import (
+    asversion,
+    errors,
+    fencing,
+    interactiveplan,
+    launchplan,
+    plugins,
+    retro,
+    retrolaunch,
+    retrorecovery,
+    retrostate,
+)
 from ..command import Command, Context
 from ..grammar import (
     MAX_TURNS_RANGE,
@@ -67,7 +78,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     a.add_session_filters(parser)
     a.add_owner_filter(parser)
     parser.add_argument("--skill", metavar="NAME", help="a plugin skill, plugin:skill")
-    parser.add_argument("--mode", default="headless", metavar="MODE", help="only headless in 0.x")
+    parser.add_argument(
+        "--mode", default="headless", metavar="MODE", help="headless (default) or interactive"
+    )
     parser.add_argument("--model", metavar="M", help="the retro model")
     parser.add_argument("--timeout", metavar="DURATION", help="1 s to 2 h")
     parser.add_argument("--max-turns", metavar="N", help="1 to 1000")
@@ -81,15 +94,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def check(ctx: Context, args: argparse.Namespace) -> None:
-    if args.mode == "interactive":
+    if args.mode not in ("headless", "interactive"):
         raise errors.usage(
-            "interactive mode is not supported",
-            reason="mode_unsupported",
-            hint="Only --mode headless is available in 0.x.",
-        )
-    if args.mode != "headless":
-        raise errors.usage(
-            "invalid mode", field="--mode", hint="Only --mode headless is available in 0.x."
+            "invalid mode", field="--mode", hint="Use --mode headless or --mode interactive."
         )
     a.check_list_max(args.session, "--session", MAX_SESSION_FLAGS)
     try:
@@ -121,6 +128,33 @@ def check(ctx: Context, args: argparse.Namespace) -> None:
         raise errors.usage(
             "a scope flag is required",
             hint="Give one of --session, --label, --project, --since, --until, --kind, --outcome.",
+        )
+    if args.mode == "interactive":
+        _check_interactive(ctx, args)
+
+
+def _check_interactive(ctx: Context, args: argparse.Namespace) -> None:
+    """Order of checks step 1 for ``--mode interactive`` (Interactive retro, Availability): no
+    qualifying agent-spawn release in this build, or stdin or stdout not a terminal (a ``--dry-run``
+    opens nothing and is exempt from the terminal test), is ``mode_unsupported``; only then
+    ``--max-turns`` is refused."""
+    if not asversion.available():
+        raise errors.usage(
+            "interactive mode is not supported",
+            reason="mode_unsupported",
+            hint="Only --mode headless is available in 0.x.",
+        )
+    if not ctx.dry_run and not (ctx.stdin_is_tty and ctx.stdout_is_tty):
+        raise errors.usage(
+            "interactive mode needs a terminal on standard input and standard output",
+            reason="mode_unsupported",
+            hint="Run it from a terminal; automation uses --mode headless.",
+        )
+    if args.max_turns is not None:
+        raise errors.usage(
+            "--max-turns does not apply to an interactive session",
+            field="--max-turns",
+            hint="An interactive retro has no turn bound; --timeout bounds it.",
         )
 
 
@@ -167,7 +201,17 @@ def plan_document(
         "key": prepared.key,
         "skill": prepared.skill,
         "model": prepared.model,
-        "launch_flags": launchplan.plan_flags(launch),
+        "launch_flags": (
+            interactiveplan.plan_flags(
+                launch,
+                actor=ctx.actor or "auto:unknown",
+                decision_ids=tuple(args.decision_id or ()),
+            )
+            if prepared.mode == "interactive"
+            else launchplan.plan_flags(launch)
+        ),
+        "mode": prepared.mode,
+        "launcher": "agent-spawn" if prepared.mode == "interactive" else "claude-session",
         "reused_retro": prepared.reused_retro,
         "running_retro": prepared.running_retro,
         "daily_remaining": prepared.daily_remaining,
@@ -185,6 +229,8 @@ def _print_plan(ctx: Context, plan: dict[str, Any]) -> None:
     )
     ctx.say(f"  items: {plan['items']}, digest bytes: {plan['digest_bytes']}")
     ctx.say(f"  skill: {plan['skill']}, daily remaining: {plan['daily_remaining']}")
+    if plan["mode"] == "interactive":
+        ctx.say("  mode: interactive (a window opened by agent-spawn)")
     if plan["reused_retro"] is not None:
         ctx.say(f"  a real run would reuse {plan['reused_retro']}")
     if plan["running_retro"] is not None:
@@ -216,12 +262,25 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         timeout=args.timeout,
         max_turns=args.max_turns,
     )
-    plan = launchplan.plan_check(  # step 11: nothing is stored, nothing is spent
-        ctx.gateway,
-        ctx.settings.harness.claude_session_cmd,
-        launch,
-        state_directory=ctx.state_path(),
-    )
+    if prepared.mode == "interactive":
+        plan: launchplan.LaunchPlan = interactiveplan.interactive_plan_check(
+            ctx.gateway,
+            ctx.settings.harness.agent_spawn_cmd,
+            launch,
+            state_directory=ctx.state_path(),
+            claude_session_cmd=ctx.settings.harness.claude_session_cmd,
+            actor=ctx.actor or "auto:unknown",
+            decision_ids=tuple(args.decision_id or ()),
+            env=os.environ,
+            note=ctx.note,
+        )
+    else:
+        plan = launchplan.plan_check(  # step 11: nothing is stored, nothing is spent
+            ctx.gateway,
+            ctx.settings.harness.claude_session_cmd,
+            launch,
+            state_directory=ctx.state_path(),
+        )
     if ctx.dry_run:  # step 12
         _print_plan(ctx, plan_document(ctx, args, prepared, launch))
         return 0

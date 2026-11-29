@@ -76,6 +76,9 @@ REASONS: dict[str, set[str]] = {
     "failed": {
         "claude_session_missing",
         "claude_session_too_old",
+        "agent_spawn_missing",
+        "agent_spawn_too_old",
+        "agent_spawn_error",
         "store_unwritable",
         "no_readable_roots",
         "skill_not_found",

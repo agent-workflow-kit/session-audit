@@ -79,6 +79,13 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 7200
+    },
+    "mode": {
+      "enum": [
+        "headless",
+        "interactive"
+      ],
+      "description": "The retro's launch mode; always sent. For interactive, max_turns is not enforced (a spend gate reads mode)."
     }
   },
   "required": [
