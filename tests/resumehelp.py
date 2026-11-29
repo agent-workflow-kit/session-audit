@@ -79,7 +79,8 @@ def script_attempt(
             unvalidated=sandbox is None,
         ),
     )
-    fake.script("forget", step(forget_doc(csid)))
+    private = sessions_root(tmp_path).parent / "private" / csid
+    fake.script("forget", step(forget_doc(csid), remove_paths=[directory, private]))
     fake.script("stop", step(stop_doc(csid)))
 
 
@@ -124,6 +125,8 @@ def freeze_resume(
     def collect(self: Any, csid: str) -> Any:
         collected = real(self, csid)
         assert collected is not None
+        if collected.report is None or collected.report.get("artifact") is None:
+            return collected  # a run that reported no artifact stays without one
         seen.append(self)
         item = self.identity.manifest["sessions"][0]["items"][0]
         document = {

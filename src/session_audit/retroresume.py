@@ -161,10 +161,19 @@ def _facts(conn: sqlite3.Connection, found: Mapping[str, Any]) -> tuple[RowFacts
     return facts, tuple(row[3:6])
 
 
+# The outcomes claude-session records for a run that ended in its launch phase: the model never
+# ran, so such an end proves nothing about the sandbox (the run stores the token, ``retrolaunch``
+# ``_collected_columns``, though no status was collected and ``sandbox`` stays null).
+LAUNCH_OUTCOMES = ("not-started", "vetoed", "escalated")
+
+
 def _ran_unsandboxed(sandbox_active: object, outcome: object) -> bool:
     """The sandbox rule (Retro resume, Eligibility): ``sandbox`` false, or null while the session
-    ran (``outcome`` set), is not resumable. A launch-phase end (null and no outcome) is."""
-    return sandbox_active is False or (sandbox_active is None and outcome is not None)
+    ran (``outcome`` set to a session-phase outcome), is not resumable. A launch-phase end (null
+    ``sandbox`` and no outcome, or one of ``LAUNCH_OUTCOMES``) is."""
+    if sandbox_active is False:
+        return True
+    return sandbox_active is None and outcome is not None and outcome not in LAUNCH_OUTCOMES
 
 
 def read_snapshot(ctx: Context, conn: sqlite3.Connection, retro_id: str) -> Snapshot:
