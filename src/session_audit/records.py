@@ -60,6 +60,8 @@ SOURCES = (AGENT_SPAWN, REVIEW_RUN)
 # Per run: at most this many ``show`` calls (the failure cache does not shorten the slice).
 CAP_PER_RUN = 500
 SHOW_TIMEOUT = 30.0
+# A show that ends with this much of the run budget left (or less) was ended by the deadline.
+DEADLINE_EPSILON = 0.05
 SHOW_OUTPUT_LIMIT = 1024 * 1024
 # Hard row caps (code, not CHECKs); ``agent_record_runs`` holds at most MAX_RUNS rows per agent.
 ROW_CAP = 100_000
@@ -776,7 +778,9 @@ class _Collection:
             limit,
             SHOW_OUTPUT_LIMIT,
         )
-        if shown.status is CallStatus.TIMEOUT and limit < SHOW_TIMEOUT:
+        if shown.status is CallStatus.TIMEOUT and (
+            limit < SHOW_TIMEOUT or self.remaining() <= DEADLINE_EPSILON
+        ):
             self.show_cut_short = True  # the run budget ended it: not the agent's failure
             return 0
         if shown.exit_is(10):

@@ -401,6 +401,7 @@ class Script(ClockedGateway):
         self.shows: dict[str, Any] = {}
         self.calls: list[tuple[list[str], float, int]] = []
         self.tick = 0.0
+        self.show_lasts = 0.0  # seconds a show takes on the scripted clock
 
     def monotonic(self) -> float:
         value = self.clock.monotonic()
@@ -415,6 +416,7 @@ class Script(ClockedGateway):
         if argv[1] == "list":
             return self.answer(self.listing)
         assert argv[1] == "show" and argv[3:] == ["--no-liveness", "--json"], argv
+        self.clock.advance(self.show_lasts)
         return self.answer(self.shows.get(argv[2], CallResult(CallStatus.EXITED, 10)))
 
     @staticmethod
@@ -913,6 +915,18 @@ def test_a_show_cut_short_by_the_budget_is_partial_not_a_cached_failure(
     assert counts.agent_spawn.state == "partial" and counts.agent_spawn.errors == 0
     assert meta_value(store, records.META_FAILED) is None
     assert meta_value(store, records.META_CURSOR) is None  # still before the entry: retried
+    assert rows(store) == []
+
+
+def test_a_show_cut_by_the_deadline_just_above_its_limit_is_partial_not_cached(
+    gw: Script, store: Store
+) -> None:
+    publish(gw, [1])
+    gw.shows[aid(1)] = CallResult(CallStatus.TIMEOUT)
+    gw.show_lasts = 31.0  # the call runs on until the run deadline (30.5 s after the start)
+    counts = collect(gw, store, budget=30.5)  # the limit is the full 30 s, the deadline cuts it
+    assert counts.agent_spawn.state == "partial" and counts.agent_spawn.errors == 0
+    assert meta_value(store, records.META_FAILED) is None
     assert rows(store) == []
 
 
