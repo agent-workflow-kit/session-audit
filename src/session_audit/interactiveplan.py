@@ -113,9 +113,11 @@ def interactive_flags(
         flags += ["--model", launch.model]
     flags += ["--label", _OWNER_LABEL, "--label", f"retro={retro_id}"]
     flags += ["--name", agent_name(retro_id)]
-    flags += ["--actor", actor]
+    # one argv item each: an id may start with "-", which argparse reads as an option when it is
+    # a separate item
+    flags.append(f"--actor={actor}")
     for decision in decision_ids:
-        flags += ["--decision-id", decision]
+        flags.append(f"--decision-id={decision}")
     return flags
 
 

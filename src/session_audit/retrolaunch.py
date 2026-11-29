@@ -210,6 +210,9 @@ class Launcher:
         self.sessions_root = os.path.dirname(os.path.dirname(plan.cwd))
         self.signals = ctx.interrupts or Signals()
         self.session: _Session | None = None
+        # the csession id ``claude-session status`` showed with this retro's labels (interactive
+        # mode); any other recorded id is verified again by its cleanup
+        self.confirmed_csid: str | None = None
         self.files: RunFiles | None = None
         self.hook = hooks.HookOutcome()
         self.fenced: FencedDigest | None = None
@@ -687,7 +690,9 @@ class Launcher:
             output_ignored=0 if running else self.hook.output_ignored,
         )
         if self.session is not None:
-            self._cleanup(self.session.csession_id)
+            csid = self.session.csession_id
+            interactive = self.prepared.mode == "interactive"
+            self._cleanup(csid, verify=interactive and self.confirmed_csid != csid)
         if self.prepared.mode == "interactive":
             self._cleanup_agents()  # after the session row: its purge comes first
         if delete_files:
@@ -703,7 +708,7 @@ class Launcher:
             raise error
         return mapped.exit_code
 
-    def _cleanup(self, csid: str) -> None:
+    def _cleanup(self, csid: str, *, verify: bool = False) -> None:
         """The step list of ``cleanup`` for the recorded session, under this retro's lease. An
         exception other than a lost lease leaves the row ``pending`` for housekeeping."""
         row = self.row
@@ -715,7 +720,7 @@ class Launcher:
         # flight past that is ended and the row stays pending (housekeeping).
         self.ctx.call_cancel = self.signals.bound(CLEANUP_BOUND)
         try:
-            cleanup(self.ctx, row.store, session, row.lease)
+            cleanup(self.ctx, row.store, session, row.lease, verify=verify)
         except errors.CliError:
             row.lease.raise_if_lost()  # the lease was taken over: stop
             self.ctx.note("session-audit: warning: the cleanup did not finish")

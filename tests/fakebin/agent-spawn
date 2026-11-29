@@ -31,12 +31,18 @@ sleep), "stdin": bool (read and log stdin), "write_files": {path: text}}.
 ``show`` also takes the key ``show <agent id>``: its steps answer only calls for that agent (counted
 separately), so a test scripts a different document per agent.
 
-Grammar: the commands launch, place, show and teardown follow agent-spawn's argument grammar
-(argparse, no abbreviations): the global flags (--json, --config, --state-dir, --verbose, --quiet,
---yes, --actor, --decision-id) are accepted after the subcommand; a flag the command does not have,
-a missing value, a missing or extra positional is exit 2 with ``agent-spawn: error: ...`` on
-stderr (and the error envelope on stdout when --json is anywhere in argv). A refused call is
-logged under the key ``<usage>`` and consumes no step. Other commands are not checked.
+Grammar: argparse, built like agent-spawn's own parser (cli.py ``build_parser``; the reference
+source is read-only and never imported): the commands launch, place, show and teardown; no
+abbreviations; the global flags (--json, --config, --verbose, --quiet, --yes, --actor,
+--decision-id, --state-dir) before the subcommand or after it; ``--opt=value`` as well as
+``--opt value``; the real choices (--mode, --placement), mutually exclusive pairs, the agent id and
+label grammars; ``--state-dir`` on these commands, ``--force`` and ``--override-escalation``
+without ``--actor human:<user>`` are usage errors; ``--version`` only at the top level. A usage
+error is exit 2 with the usage text and ``agent-spawn: error: ...`` on stderr and, when --json is
+anywhere in argv, the error envelope (``tool: agent-spawn``, the decision ids once argparse
+succeeded) on stdout. A refused call is logged under the key ``<usage>`` and consumes no step;
+``-h``/``--help`` prints help, exit 0, key ``<help>``. A scripted error envelope also prints its
+``agent-spawn: error: <message>`` line on stderr, as the real program does.
 
 Call log: one line per call when it starts (key, argv, pid, id, stdin, ``printed``: null), a
 ``{"stdin_of": <id>, "stdin": text}`` line when the step reads stdin, and a
@@ -44,6 +50,7 @@ Call log: one line per call when it starts (key, argv, pid, id, stdin, ``printed
 sleeps never shows as printed. The nth-call count and the log append are one locked step.
 """
 
+import argparse
 import fcntl
 import json
 import os
@@ -54,113 +61,235 @@ import time
 
 UNSCRIPTED = 99
 USAGE = 2
+PROG = "agent-spawn"
 
-NO_VALUE, ONE_VALUE, MANY_VALUES = 0, 1, "+"
-GLOBAL_FLAGS = {
-    "--json": 0, "--config": 1, "--state-dir": 1, "--verbose": 0, "--quiet": 0, "--yes": 0,
-    "--actor": 1, "--decision-id": 1,
-}
-LAUNCH_FLAGS = {
-    "--kind": 1, "--mode": 1, "--skill": 1, "--plugin-dir": 1, "--model": 1, "--timeout": 1,
-    "--max-turns": 1, "--permission-profile": 1, "--sandbox": 1, "--setting-sources": 1,
-    "--reads-third-party": 0, "--env-allow": 1, "--env-allowlist-only": 1, "--auto-exit": 0,
-    "--no-auto-exit": 0, "--implicit-done": 0, "--no-implicit-done": 0, "--repo": 1,
-    "--worktree": 1, "--branch": 1, "--base": 1, "--ref": 1, "--detach": 0, "--worktree-name": 1,
-    "--no-bootstrap": 0, "--copy-env": 0, "--cwd": 1, "--prompt": 1, "--prompt-file": 1,
-    "--input-file": 1, "--placement": 1, "--term-placement": 1, "--name": 1, "--label": 1,
-    "--promote": 0, "--no-promote": 0, "--ephemeral": 0, "--wait": 0, "--wait-timeout": 1,
-    "--result-file": 1, "--hook": 1, "--override-escalation": 0, "--dry-run": 0,
-    # proposed (no agent-spawn release has them yet; design.md, agent-spawn requirements)
-    "--tools": "+", "--defer-placement": 0,
-}
-# command -> (flags of its own, fewest positionals, most positionals)
-COMMANDS = {
-    "launch": (LAUNCH_FLAGS, 0, 0),
-    "place": ({"--wait": 0, "--wait-timeout": 1, "--result-file": 1}, 1, 1),  # proposed
-    "show": ({"--no-liveness": 0}, 1, 1),
-    "teardown": ({"--dry-run": 0, "--force": 0}, 1, 1),
-}
-NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
+# The grammar is argparse, built like agent-spawn's own (src/agent_spawn/cli.py, build_parser):
+# no abbreviations, the global flags at the top level and again after the subcommand (with
+# suppressed defaults, ``--decision-id`` in one list per level), ``--opt=value`` and the
+# mutually exclusive pairs. Only the commands the tool calls exist here (launch, place, show,
+# teardown); ``place`` and ``launch --tools/--defer-placement`` are PROPOSED.
+ACTOR = re.compile(r"(?:human|auto):[A-Za-z0-9._@-]{1,64}")
+DECISION_ID = re.compile(r"[A-Za-z0-9._:@/-]{1,128}")
+MERGED_HEAD = re.compile(r"[0-9a-f]{40}")
+AGENT_PREFIX = re.compile(r"[a-z2-7]{1,8}")
+LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}=[A-Za-z0-9._:/#@+=,-]{0,256}")
+HOOK = re.compile(r"[a-z-]+=.+")
+HUMAN_ONLY = (("force", "--force"), ("override_escalation", "--override-escalation"))
 
 
-def is_option(token):
-    return token.startswith("-") and len(token) > 1 and not NEGATIVE_NUMBER.match(token)
+class UsageFailure(Exception):
+    def __init__(self, message, usage="", decision_ids=()):
+        super().__init__(message)
+        self.message = message
+        self.usage = usage
+        self.decision_ids = list(decision_ids)  # known once argparse succeeded
 
 
-def grammar_error(argv):
-    """The usage error message for ``argv``, or None when the call is well formed."""
-    if not argv:
-        return "the following arguments are required: <command>"
-    if argv[0] in ("--version", "-h", "--help"):
-        return None
-    if is_option(argv[0]):
-        return "unrecognized arguments: " + argv[0]
-    sub, rest = argv[0], argv[1:]
-    if sub not in COMMANDS:
-        return None  # not checked
-    own, fewest, most = COMMANDS[sub]
-    flags = {**GLOBAL_FLAGS, **own}
-    positionals = []
-    unknown = []
-    index = 0
-    while index < len(rest):
-        token = rest[index]
-        if token == "--":
-            if most == 0:
-                return "unrecognized arguments: --"
-            positionals.extend(rest[index + 1 :])
-            break
-        if not is_option(token):
-            positionals.append(token)
-            index += 1
-            continue
-        name, equals, _ = token.partition("=") if token.startswith("--") else (token, "", "")
-        if name == "--version" and not equals:
-            return None
-        if name not in flags:
-            unknown.append(token)
-            index += 1
-            continue
-        arity = flags[name]
-        if arity == NO_VALUE:
-            if equals:
-                return "argument %s: ignored explicit argument" % name
-            index += 1
-        elif equals:
-            index += 1
-        else:
-            values = 0
-            index += 1
-            while index < len(rest) and not is_option(rest[index]) and rest[index] != "--":
-                values += 1
-                index += 1
-                if arity == ONE_VALUE:
-                    break
-            if values == 0:
-                return "argument %s: expected %s argument" % (
-                    name, "at least one" if arity == MANY_VALUES else "one"
-                )
-    if unknown:
-        return "unrecognized arguments: " + " ".join(unknown)
-    if len(positionals) < fewest:
-        return "the following arguments are required: agent_id"
-    if len(positionals) > most:
-        return "unrecognized arguments: " + " ".join(positionals[most:])
-    return None
+class VersionRequested(Exception):
+    pass
 
 
-def call_key(argv):
-    if "--version" in argv:
-        return "--version"
-    words = [a for a in argv if not a.startswith("-")]
-    if not words:
-        return ""
-    sub = words[0]
-    if sub == "launch" and "--dry-run" in argv:
+class ParserExit(Exception):
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        raise UsageFailure(message, self.format_usage())
+
+    def exit(self, status=0, message=None):
+        raise ParserExit(status)
+
+
+class VersionAction(argparse.Action):
+    """``--version`` exists only at the top level (cli.py ``_VersionAction``); the text is scripted."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, **_):
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        raise VersionRequested
+
+
+def checked(pattern, what):
+    def convert(value):
+        if pattern.fullmatch(value) is None:
+            raise argparse.ArgumentTypeError("invalid %s '%s'" % (what, value))
+        return value
+
+    return convert
+
+
+def agent_id_arg(value):
+    """cli ids.agent_id_arg: ``ag-`` optional, then 4 to 8 of a-z2-7."""
+    body = value[3:] if value.startswith("ag-") else value
+    if len(value) > 16 or AGENT_PREFIX.fullmatch(body) is None:
+        raise argparse.ArgumentTypeError(
+            "invalid agent id '%s': expected ag- and 8 characters of a-z and 2-7, "
+            "or a prefix of at least 4 of them" % value
+        )
+    if len(body) < 4:
+        raise argparse.ArgumentTypeError(
+            "agent id prefix '%s' is too short: give at least 4 characters after ag-" % value
+        )
+    return value
+
+
+def add_globals(parser, top):
+    unset = {} if top else {"default": argparse.SUPPRESS}
+    parser.add_argument("--json", action="store_true", **unset)
+    parser.add_argument("--config", metavar="PATH", **unset)
+    parser.add_argument("--verbose", action="store_true", **unset)
+    parser.add_argument("--quiet", action="store_true", **unset)
+    parser.add_argument("--yes", action="store_true", **unset)
+    parser.add_argument("--actor", type=checked(ACTOR, "actor"), metavar="ACTOR", **unset)
+    parser.add_argument(
+        "--decision-id", type=checked(DECISION_ID, "decision id"), action="append",
+        dest="decision_id" if top else "decision_id_after", metavar="ID",
+        **({"default": None} if top else unset),
+    )
+    parser.add_argument("--state-dir", metavar="PATH", **unset)
+
+
+def repeatable(parser, name, metavar, type_=None):
+    parser.add_argument(name, action="append", metavar=metavar, type=type_)
+
+
+def add_launch(parser):
+    parser.add_argument("--mode", choices=("interactive", "headless"))
+    parser.add_argument("--cwd", metavar="PATH|session-dir")
+    parser.add_argument("--placement", choices=("window", "here"))
+    parser.add_argument("--term-placement", metavar="NAME")
+    parser.add_argument("--name", metavar="TEXT")
+    repeatable(parser, "--label", "KEY=VALUE", checked(LABEL, "label"))
+    prompt = parser.add_mutually_exclusive_group()
+    prompt.add_argument("--prompt", metavar="TEXT")
+    prompt.add_argument("--prompt-file", metavar="PATH|-")
+    repeatable(parser, "--input-file", "PATH")
+    promote = parser.add_mutually_exclusive_group()
+    promote.add_argument("--promote", dest="promote", action="store_const", const=True)
+    promote.add_argument("--no-promote", dest="promote", action="store_const", const=False)
+    parser.set_defaults(promote=None)
+    parser.add_argument("--wait", action="store_true")
+    parser.add_argument("--wait-timeout", metavar="DURATION")
+    parser.add_argument("--result-file", metavar="PATH")
+    parser.add_argument("--override-escalation", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--kind", metavar="KIND")
+    parser.add_argument("--skill", metavar="SKILL")
+    repeatable(parser, "--plugin-dir", "DIR")
+    parser.add_argument("--model", metavar="MODEL")
+    parser.add_argument("--timeout", metavar="DURATION|none")
+    parser.add_argument("--max-turns", metavar="N")
+    parser.add_argument("--permission-profile", metavar="NAME|FILE")
+    parser.add_argument("--sandbox", metavar="MODE")
+    parser.add_argument("--setting-sources", metavar="LIST")
+    parser.add_argument("--reads-third-party", action="store_true", default=None)
+    repeatable(parser, "--env-allow", "VAR")
+    repeatable(parser, "--env-allowlist-only", "VAR")
+    auto_exit = parser.add_mutually_exclusive_group()
+    auto_exit.add_argument("--auto-exit", dest="auto_exit", action="store_const", const=True)
+    auto_exit.add_argument("--no-auto-exit", dest="auto_exit", action="store_const", const=False)
+    parser.set_defaults(auto_exit=None)
+    implicit = parser.add_mutually_exclusive_group()
+    implicit.add_argument("--implicit-done", dest="implicit_done", action="store_const", const=True)
+    implicit.add_argument(
+        "--no-implicit-done", dest="implicit_done", action="store_const", const=False
+    )
+    parser.set_defaults(implicit_done=None)
+    parser.add_argument("--repo", metavar="REPO-ID")
+    parser.add_argument("--worktree", metavar="new|PATH|none")
+    parser.add_argument("--branch", metavar="NAME")
+    parser.add_argument("--base", metavar="BRANCH")
+    parser.add_argument("--ref", metavar="SHA")
+    parser.add_argument("--detach", action="store_true")
+    parser.add_argument("--worktree-name", metavar="NAME")
+    parser.add_argument("--no-bootstrap", action="store_true")
+    parser.add_argument("--copy-env", action="store_true")
+    parser.add_argument("--ephemeral", action="store_true")
+    repeatable(parser, "--hook", "NAME=CMD", checked(HOOK, "hook"))
+    # PROPOSED (no agent-spawn release has them yet; design.md, agent-spawn requirements)
+    parser.add_argument("--tools", nargs="+", metavar="TOOL")
+    parser.add_argument("--defer-placement", action="store_true")
+
+
+def add_agent_id(parser):
+    parser.add_argument("agent_id", type=agent_id_arg, metavar="AGENT_ID")
+
+
+def add_place(parser):  # PROPOSED
+    add_agent_id(parser)
+    parser.add_argument("--wait", action="store_true")
+    parser.add_argument("--wait-timeout", metavar="DURATION")
+    parser.add_argument("--result-file", metavar="PATH")
+
+
+def add_show(parser):
+    add_agent_id(parser)
+    parser.add_argument("--no-liveness", action="store_true")
+
+
+def add_teardown(parser):
+    add_agent_id(parser)
+    parser.add_argument("--merged-head", type=checked(MERGED_HEAD, "--merged-head"), metavar="SHA")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--override-escalation", action="store_true")
+    repeatable(parser, "--hook", "NAME=CMD", checked(HOOK, "hook"))
+    parser.add_argument("--dry-run", action="store_true")
+
+
+def build_parser():
+    parser = Parser(prog=PROG)
+    parser.add_argument("--version", action=VersionAction)
+    add_globals(parser, top=True)
+    commands = parser.add_subparsers(dest="command", metavar="<command>", required=True)
+    for name, fill in (
+        ("launch", add_launch), ("place", add_place), ("show", add_show),
+        ("teardown", add_teardown),
+    ):
+        child = commands.add_parser(name, allow_abbrev=False)
+        add_globals(child, top=False)
+        fill(child)
+    return parser, commands
+
+
+def parse(argv):
+    """The parsed namespace and the decision ids, or a ``UsageFailure`` (or ``ParserExit`` for -h).
+    The checks after argparse are cli.py ``_check_usage`` and ``_check_human_only``."""
+    parser, commands = build_parser()
+    args = parser.parse_args(argv)
+    ids = [*(args.decision_id or []), *(getattr(args, "decision_id_after", None) or [])]
+    child = commands.choices[args.command]
+    if len(ids) > 32:
+        raise UsageFailure("at most 32 --decision-id values", child.format_usage(), ids[:32])
+    if args.state_dir is not None:
+        raise UsageFailure(
+            "--state-dir is only for internal commands", child.format_usage(), ids[:32]
+        )
+    used = [flag for dest, flag in HUMAN_ONLY if getattr(args, dest, False)]
+    if used and not (args.actor or "").startswith("human:"):  # the tests have no TTY
+        raise UsageFailure(
+            "%s needs a human: run it from a terminal or pass an explicit --actor human:<user>"
+            % ", ".join(used),
+            child.format_usage(),
+            ids[:32],
+        )
+    args.decision_ids = ids
+    return args, ids
+
+
+def call_key(args):
+    if args.command == "launch" and args.dry_run:
         return "launch --dry-run"
-    if sub == "launch" and "--defer-placement" in argv:
+    if args.command == "launch" and args.defer_placement:
         return "launch --defer-placement"
-    return sub
+    return args.command
 
 
 def append(path, entry):
@@ -199,16 +328,27 @@ def log_start(log_path, key, argv, entry):
     return seen
 
 
-def refuse(log_path, argv, message):
-    sys.stderr.write("agent-spawn: error: %s\n" % message)
+def envelope_stderr(error):
+    """The line agent-spawn's ``emit`` writes to stderr for an error envelope (output.py)."""
+    line = "agent-spawn: error: %s" % error.get("message")
+    hint = (error.get("details") or {}).get("hint")
+    if hint:
+        line += " (hint: %s)" % hint
+    return line + "\n"
+
+
+def refuse(log_path, argv, failure, decision_ids):
+    """A usage error (cli.py ``_usage_failure``): usage text, then the error line, on stderr; the
+    envelope on stdout when --json is anywhere in argv. Logged under ``<usage>``, no step used."""
+    envelope = {
+        "code": "usage", "message": failure.message, "reason": None, "agent_id": None,
+        "tool": "agent-spawn", "lower_code": None, "lower_error": None, "details": None,
+        "candidates": [], "hook": None, "hook_stderr": None, "decision_ids": decision_ids,
+    }
+    sys.stderr.write(failure.usage + envelope_stderr(envelope))
     text = ""
     if "--json" in argv:
-        error = {
-            "code": "usage", "message": message, "reason": None, "agent_id": None, "tool": None,
-            "lower_code": None, "lower_error": None, "details": None, "candidates": [],
-            "hook": None, "hook_stderr": None, "decision_ids": [],
-        }
-        text = json.dumps({"error": error}) + "\n"
+        text = json.dumps({"error": envelope}) + "\n"
         sys.stdout.write(text)
     sys.stdout.flush()
     sys.stderr.flush()
@@ -219,7 +359,7 @@ def refuse(log_path, argv, message):
 
 
 def as_text(stdout):
-    return stdout if isinstance(stdout, str) else json.dumps(stdout)
+    return stdout if isinstance(stdout, str) else json.dumps(stdout) + "\n"
 
 
 def main(argv):
@@ -227,15 +367,21 @@ def main(argv):
     log_path = os.environ["FAKE_AGENT_SPAWN_LOG"]
     with open(scenario_path, encoding="utf-8") as handle:
         scenario = json.load(handle)
-    message = grammar_error(argv)
-    if message is not None:
-        return refuse(log_path, argv, message)
-    key = call_key(argv)
+    try:
+        args, _ids = parse(argv)
+    except VersionRequested:
+        args = None
+    except UsageFailure as failure:
+        return refuse(log_path, argv, failure, failure.decision_ids)
+    except ParserExit as done:  # -h/--help, printed by argparse
+        append(log_path, {"key": "<help>", "argv": argv, "pid": os.getpid(), "stdin": None,
+                          "printed": {"stdout": "", "exit": done.status}})
+        return done.status
+    key = "--version" if args is None else call_key(args)
     if key == "show":
         # A step list for one agent ("show ag-aaaaaaaa") wins over the plain "show" list.
-        words = [a for a in argv[argv.index("show") + 1 :] if not a.startswith("-")]
-        if words and "show " + words[0] in scenario:
-            key = "show " + words[0]
+        if "show " + args.agent_id in scenario:
+            key = "show " + args.agent_id
     call_id = "%d-%d" % (os.getpid(), time.time_ns())
     entry = {"key": key, "argv": argv, "pid": os.getpid(), "id": call_id, "stdin": None}
     steps = scenario.get(key)
@@ -271,6 +417,8 @@ def main(argv):
     for path, content in step.get("write_files", {}).items():
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(content)
+    if isinstance(step.get("stdout"), dict) and isinstance(step["stdout"].get("error"), dict):
+        sys.stderr.write(envelope_stderr(step["stdout"]["error"]))
     sys.stdout.write(text)
     sys.stdout.flush()
     sys.stderr.write(step.get("stderr", ""))

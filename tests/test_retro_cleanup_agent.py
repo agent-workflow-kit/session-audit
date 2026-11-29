@@ -76,7 +76,7 @@ def run(
     *,
     agent_id: str = AGENT,
     as_ok: bool = True,
-    actor: str = "session-audit",
+    actor: str = "auto:session-audit",
 ) -> str:
     ctx = retro_ctx(gw, corpus)
     store = ctx.store()
@@ -97,7 +97,7 @@ def state_of(corpus: Corpus) -> str:
 
 
 def parked() -> dict[str, Any]:
-    return show_doc(agent_doc(status="parked"))
+    return show_doc(agent_doc(status="parked", csession_id=None))  # a row with no session id
 
 
 def test_a_parked_agent_with_the_retros_labels_is_torn_down(
@@ -110,7 +110,7 @@ def test_a_parked_agent_with_the_retros_labels_is_torn_down(
     assert ag.keys() == ["show", "teardown"]
     show, teardown = ag.calls()
     assert show["argv"] == ["show", AGENT, "--no-liveness", "--json"]
-    assert teardown["argv"] == ["teardown", AGENT, "--actor", "session-audit", "--json"]
+    assert teardown["argv"] == ["teardown", AGENT, "--actor=auto:session-audit", "--json"]
 
 
 def test_a_done_row_is_returned_without_a_call(
@@ -323,3 +323,61 @@ def test_housekeeping_defers_the_row_when_agent_spawn_is_older_than_the_floor(
     plant_agent(corpus.home)
     housekeeping(gw, corpus)
     assert state_of(corpus) == "pending" and ag.keys() == []  # only the version was asked
+
+
+# --- the session agent-spawn would forget must be the row's own ---------------------------
+
+
+@pytest.mark.parametrize(
+    "row_csid", [None, "cs-bbbbbbbb"], ids=["row_has_no_session", "row_has_another_session"]
+)
+def test_an_agent_whose_session_is_not_the_rows_is_skipped_and_never_torn_down(
+    gw: RetroGateway, corpus: Corpus, ag: FakeAgentSpawn, row_csid: str | None
+) -> None:
+    plant_agent(corpus.home, csid=row_csid)
+    ag.script("show", as_step(show_doc(agent_doc(status="parked", csession_id=CSID))))
+    assert run(gw, corpus) == "skipped" and state_of(corpus) == "skipped"
+    assert ag.keys() == ["show"]  # no teardown: its plain forget would reach an unrecorded session
+
+
+def test_an_agent_with_no_session_in_show_is_torn_down_when_the_row_has_one(
+    gw: RetroGateway, corpus: Corpus, ag: FakeAgentSpawn
+) -> None:
+    plant_agent(corpus.home, csid=CSID)  # no retro_sessions row: its cleanup ended
+    ag.script("show", as_step(show_doc(agent_doc(status="parked", csession_id=None))))
+    ag.script("teardown", as_step(teardown_doc()))
+    assert run(gw, corpus) == "done"
+
+
+# --- skipping a session row that is not active changes nothing else -------------
+
+
+@pytest.mark.parametrize("state", ["done", "skipped"])
+def test_skipping_a_session_row_that_is_already_final_leaves_its_agent_rows_pending(
+    gw: RetroGateway, corpus: Corpus, state: str
+) -> None:
+    from session_audit.retrocleanup import set_cleanup_state
+
+    plant_session(corpus.home, state=state)
+    plant_agent(corpus.home, csid=CSID)
+    ctx = retro_ctx(gw, corpus)
+    try:
+        set_cleanup_state(ctx.store(), None, CSID, "skipped")
+    finally:
+        ctx.close()
+    assert state_of(corpus) == "pending"
+
+
+def test_skipping_an_active_session_row_skips_its_pending_agent_rows(
+    gw: RetroGateway, corpus: Corpus
+) -> None:
+    from session_audit.retrocleanup import set_cleanup_state
+
+    plant_session(corpus.home)
+    plant_agent(corpus.home, csid=CSID)
+    ctx = retro_ctx(gw, corpus)
+    try:
+        set_cleanup_state(ctx.store(), None, CSID, "skipped")
+    finally:
+        ctx.close()
+    assert state_of(corpus) == "skipped"

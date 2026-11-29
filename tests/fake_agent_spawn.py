@@ -46,34 +46,40 @@ SCHEMA_FOR_KEY = {
 }
 DEFER_KEY = "launch --defer-placement"  # PROPOSED (ask A2)
 
+# Real references (read-only, never imported): output.py DEFAULT_EXIT, ENVELOPE_EXITS and
+# CliError's field rules; docs/interface.md, Exit codes and Output by exit code.
 EXIT_FOR_CODE = {
-    "usage": 2,
-    "config_invalid": 2,
-    "not_found": 10,
-    "vetoed": 11,
-    "escalated": 13,
-    "refused": 20,
-    "ambiguous": 21,
-    "confirmation_required": 12,
-    "tool_missing": 12,
-    "handoff_failed": 12,
-    "no_window": 12,
-    "no_run": 12,
-    "worktree_gone": 12,
-    "partial": 12,
-    "launch_failed": 12,
-    "failed": 12,
-    "schema_newer": 12,
-    "internal": 1,
+    "usage": {2},
+    "config_invalid": {2},
+    "not_found": {10},
+    "vetoed": {11},
+    "escalated": {13},
+    "refused": {20},
+    "ambiguous": {21},
+    "confirmation_required": {13},
+    "tool_missing": {12},
+    "handoff_failed": {12},
+    "no_window": {12},
+    "no_run": {12},
+    "worktree_gone": {12},
+    "partial": {12},
+    "launch_failed": {12, 130, 143},  # 130/143: details.cause interrupted only
+    "failed": {12},
+    "schema_newer": {12},
+    "internal": {1},
 }
+TOOLS = ("agent-spawn", "claude-session", "termctl", "wtctl")
+_INTERRUPTED_EXITS = frozenset({130, 143})
 _ERROR_EXITS = frozenset({1, 2, 10, 11, 12, 13, 20, 21})
 _RESULT_EXITS = frozenset({0, 11, 12, 13, 14, 15, 16, 17, 18, 22})
 EXITS_FOR_KEY = {
     "launch --dry-run": frozenset({0, 20, 1, 2, 12}),
-    DEFER_KEY: frozenset({0}) | _ERROR_EXITS,
-    "launch": _RESULT_EXITS | _ERROR_EXITS,
-    "place": _RESULT_EXITS | _ERROR_EXITS,
-    "show": frozenset({0}) | _ERROR_EXITS,
+    DEFER_KEY: frozenset({0}) | _ERROR_EXITS | _INTERRUPTED_EXITS,
+    "launch": _RESULT_EXITS | _ERROR_EXITS | _INTERRUPTED_EXITS,
+    "place": _RESULT_EXITS | _ERROR_EXITS | _INTERRUPTED_EXITS,
+    # show reads one agent: not found, an ambiguous prefix, an expected failure (docs/interface.md,
+    # Exit codes); it has no hook, no refusal and no wait
+    "show": frozenset({0, 1, 2, 10, 12, 21}),
     "teardown": frozenset({0}) | _ERROR_EXITS,
 }
 
@@ -322,9 +328,9 @@ def dry_run_doc(
 def show_doc(
     agent: dict[str, Any] | None = None, *, runs: list[Any] | None = None
 ) -> dict[str, Any]:
-    """A valid ``show --no-liveness --json`` document. (agent-spawn's interface says the agent also
-    carries ``liveness_checked: false`` there, which its own pinned schema does not allow; the tool
-    reads no such member, so the fake prints what the schema says.)"""
+    """A valid ``show --no-liveness --json`` document: the tool always passes ``--no-liveness``, so
+    the TOP-LEVEL member ``liveness_checked: false`` is present (cli/show.json allows it there; the
+    agent object does not carry it)."""
     found = agent if agent is not None else agent_doc(status="parked")
     doc: dict[str, Any] = {
         "agent": found,
@@ -334,6 +340,7 @@ def show_doc(
         "third_party_run": None,
         "repo_config_changed": None,
         "warnings": [],
+        "liveness_checked": False,
     }
     return doc
 
@@ -537,7 +544,10 @@ class FakeAgentSpawn:
     @staticmethod
     def _check_exit(key: str, stdout: object, exit_code: int) -> None:
         """Refuse a step the real program could not produce: an exit it never ends that command
-        with, an error code with the wrong exit, a result whose ``exit_code`` is not the exit."""
+        with, an error envelope whose fields or exit break ``CliError``'s rules, a non-zero exit
+        without an envelope (other than a launch or place result and a dry run's exit 20), a
+        result whose ``exit_code`` is not the exit, a dry run whose exit disagrees with
+        ``would_refuse``."""
         base = _key(key)
         allowed = EXITS_FOR_KEY.get(base)
         if allowed is not None and exit_code not in allowed:
@@ -548,11 +558,12 @@ class FakeAgentSpawn:
             return
         error = stdout.get("error")
         if isinstance(error, dict) and "code" in error:
-            code = error["code"]
-            if EXIT_FOR_CODE.get(code) != exit_code:
+            FakeAgentSpawn._check_envelope(key, error, exit_code)
+            return
+        if base == "launch --dry-run" and "would_refuse" in stdout:
+            if (exit_code == 20) != bool(stdout["would_refuse"]):
                 raise AssertionError(
-                    f"step for {key!r}: error code {code!r} goes with exit "
-                    f"{EXIT_FOR_CODE.get(code)}, not {exit_code}"
+                    f"step for {key!r}: a dry run exits 20 exactly when would_refuse is set"
                 )
         elif base in ("place", "launch") and stdout.get("exit_code") is not None:
             if stdout["exit_code"] != exit_code:
@@ -560,6 +571,60 @@ class FakeAgentSpawn:
                     f"step for {key!r}: the result says exit_code {stdout['exit_code']} "
                     f"but the step exits {exit_code}"
                 )
+        elif exit_code != 0 and not (exit_code == 20 and stdout.get("would_refuse") is True):
+            raise AssertionError(
+                f"step for {key!r}: exit {exit_code} carries an error envelope, not a document"
+            )
+        if exit_code in _INTERRUPTED_EXITS and base not in ("place", "launch"):
+            raise AssertionError(f"step for {key!r}: exit {exit_code} is a launcher's or waiter's")
+
+    @staticmethod
+    def _check_envelope(key: str, error: dict[str, Any], exit_code: int) -> None:
+        """``output.CliError``'s rules for the fields of an envelope."""
+        code, tool = error["code"], error.get("tool")
+        if exit_code not in EXIT_FOR_CODE.get(code, set()):
+            raise AssertionError(
+                f"step for {key!r}: error code {code!r} goes with exit "
+                f"{sorted(EXIT_FOR_CODE.get(code, set()))}, not {exit_code}"
+            )
+        details = error.get("details") or {}
+        if exit_code in _INTERRUPTED_EXITS and details.get("cause") != "interrupted":
+            raise AssertionError(
+                f"step for {key!r}: exit {exit_code} needs details.cause interrupted"
+            )
+        if code == "launch_failed" and details.get("cause") == "interrupted":
+            if exit_code not in _INTERRUPTED_EXITS | {12}:
+                raise AssertionError(f"step for {key!r}: bad exit for an interrupted launch")
+        checks = (
+            (tool in TOOLS, "unknown tool"),
+            ((code == "refused") == (error.get("reason") is not None), "reason goes with refused"),
+            (
+                tool != "agent-spawn" or error.get("lower_code") is None,
+                "lower_code with agent-spawn",
+            ),
+            (
+                error.get("lower_code") is None or error.get("lower_error") is not None,
+                "lower_code needs lower_error",
+            ),
+            (
+                error.get("hook") is not None or error.get("hook_stderr") is None,
+                "hook_stderr needs hook",
+            ),
+            (
+                error.get("hook") is None
+                or (code in ("vetoed", "escalated") and tool == "agent-spawn"),
+                "hook only with agent-spawn's own vetoed/escalated",
+            ),
+            (
+                len(error.get("candidates") or []) >= 2
+                if (tool == "agent-spawn" and code == "ambiguous")
+                else not error.get("candidates"),
+                "candidates only for agent-spawn's ambiguous, at least two",
+            ),
+        )
+        for ok, why in checks:
+            if not ok:
+                raise AssertionError(f"step for {key!r}: {why}")
 
 
 __all__ = [

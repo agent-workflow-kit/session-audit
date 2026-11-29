@@ -181,9 +181,13 @@ def test_the_flags_of_the_real_launch_are_the_plan_checks_with_the_retros_files(
         ("--permission-profile", flags[flags.index("--permission-profile") + 1]),
         ("--sandbox", "required"),
         ("--name", f"session-audit {row['id']}"),
-        ("--actor", "human:" + flags[flags.index("--actor") + 1].split(":", 1)[1]),
     ):
         assert flags[flags.index(flag) + 1] == value, flag
+    [actor] = [f for f in flags if f.startswith("--actor")]
+    assert actor.startswith("--actor=") and actor.split("=", 1)[1].split(":")[0] in (
+        "human",
+        "auto",
+    )
     inputs = [flags[i + 1] for i, f in enumerate(flags) if f == "--input-file"]
     assert inputs == [
         str(state / "digests" / row["id"] / "digest.md"),
@@ -242,7 +246,12 @@ def test_the_builder_covers_an_empty_env_allowlist_a_plugin_dir_and_the_timeout_
     )  # fmt: skip
     assert "--env-allowlist-only=" in flags and "--env-allowlist-only" not in flags
     assert flags[flags.index("--tools") + 1 : flags.index("--tools") + 3] == ["Read", "Skill"]
-    assert flags.count("--plugin-dir") == 2 and flags.count("--decision-id") == 2
+    assert (
+        flags.count("--plugin-dir") == 2
+        and flags.count("--decision-id=d1") == 1
+        and flags.count("--decision-id=d2") == 1
+    )
+    assert "--decision-id" not in flags and "--actor" not in flags
     assert flags[flags.index("--timeout") + 1] == "1200s"
     assert "--model" not in flags
     from datetime import timedelta

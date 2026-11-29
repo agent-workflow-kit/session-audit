@@ -369,12 +369,12 @@ def set_cleanup_state(store: Store, guard: Guard | None, csession_id: str, state
     with store.transaction() as conn:
         if guard is not None:
             guard.check_still_holder(conn)
-        conn.execute(
+        changed = conn.execute(
             "UPDATE retro_sessions SET cleanup_state = ? "
             "WHERE csession_id = ? AND cleanup_state IN ('pending', 'incomplete')",
             (state, csession_id),
-        )
-        if state == "skipped":
+        ).rowcount
+        if state == "skipped" and changed == 1:  # a row that was already done or skipped is no news
             skip_agents(conn, csession_id)
 
 
@@ -545,8 +545,14 @@ def cleanup_agent(
     if "owner=session-audit" not in found.labels or f"retro={ra.retro_id}" not in found.labels:
         _set_agent_state(ctx, store, guard, ra.agent_id, "skipped")  # not ours: never torn down
         return "skipped"
+    if found.csession_id is not None and found.csession_id != ra.csession_id:
+        # agent-spawn's teardown forgets the agent's session: one with no row of ours (a NULL or
+        # another id in this row) would be forgotten without the purge and the skip protection
+        ctx.note("session-audit: warning: an agent's session is not the one recorded; left alone")
+        _set_agent_state(ctx, store, guard, ra.agent_id, "skipped")
+        return "skipped"
     done = agent_call(
-        ctx, "teardown", ra.agent_id, "--actor", actor, "--json", timeout=AGENT_TEARDOWN_TIMEOUT
+        ctx, "teardown", ra.agent_id, f"--actor={actor}", "--json", timeout=AGENT_TEARDOWN_TIMEOUT
     )
     if done.exit_is(0, 10):  # 10: torn down or unknown
         _set_agent_state(ctx, store, guard, ra.agent_id, "done")

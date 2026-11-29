@@ -315,6 +315,18 @@ def parse_place(text: str) -> PlaceResult:
 # --- the flow ----------------------------------------------------------------------------------
 
 
+RECORDED, REFUSED, CSID_REJECTED, NOTHING = "recorded", "refused", "csid_rejected", "nothing"
+
+
+def _document_agent_id(text: str) -> str | None:
+    """The grammar-valid ``agent.agent_id`` of a document that is otherwise unusable, else None."""
+    try:
+        found = _object(_need(_object(strict_loads(text)), "agent")).get("agent_id")
+    except Invalid:
+        return None
+    return found if isinstance(found, str) and _is_agent_id(found) else None
+
+
 class _Refused(Exception):
     """An id another retro already recorded: not ours to touch."""
 
@@ -354,6 +366,23 @@ class Interactive:
         except Invalid:
             return None
 
+    def _owned(self, found: BindStatus) -> bool:
+        """The session carries this retro's labels: claude-session's own record says it is ours."""
+        return _OWNER in found.labels and f"retro={self.row.id}" in found.labels
+
+    def _confirm(self, csid: str) -> bool:
+        """``status`` shows the labels of this retro on ``csid`` (an id out of agent-spawn's text is
+        not ours until then: it gets no ``stop``, no refund test and no purge)."""
+        found = self._status(csid)
+        if found is None or not self._owned(found):
+            return False
+        self.launcher.confirmed_csid = csid
+        return True
+
+    def _stop_if_confirmed(self, csid: str) -> None:
+        if self._confirm(csid):
+            stop_session(self.ctx, csid)
+
     def never_reached_model(self) -> bool:
         """The one refund test of every interactive path. A recorded, valid csession id and run
         whose ``status`` shows the run pending, or ended in the launch phase with no session start,
@@ -364,6 +393,8 @@ class Interactive:
         found = self._status(self.csid)
         if found is None or found.current_run != self.run or found.run != self.run:
             return False
+        if not self._owned(found):
+            return False  # not provably ours: no refund
         if found.pending is True:
             return True
         return (
@@ -392,7 +423,7 @@ class Interactive:
             # the call finished (its 300 s timeout bounds it) and its ids are recorded: a recorded
             # pending run is stopped by its id and the retro ends canceled
             if self.csid is not None:
-                stop_session(self.ctx, self.csid)
+                self._stop_if_confirmed(self.csid)
             return launcher._canceled(
                 refund=self.never_reached_model(), delete_files=launcher.session is None
             )
@@ -411,13 +442,25 @@ class Interactive:
                 deferred = parse_deferred(result.stdout, self.row.id)
             except Invalid:
                 self._warn("agent-spawn printed no usable agent")
-                return None, error  # record nothing (a malformed id, a wrong status, other labels)
-            if not self._record(deferred.agent_id, deferred.csession_id, deferred.run):
+                # an unusable document with a well-formed agent id may still name a real agent
+                # (and a pending run): the scraped path records it after ``show`` confirms it
+                aid = _document_agent_id(result.stdout)
+                if aid is not None:
+                    self._record_scraped(result, aid)
+                return None, error
+            recorded = self._record(deferred.agent_id, deferred.csession_id, deferred.run)
+            if recorded != RECORDED:
+                if recorded == CSID_REJECTED:  # a session id that is not ours to bind or place
+                    self._stop_if_confirmed(deferred.csession_id)
                 return None, error
             return deferred, None
         failed = parse_launch_failed(result.stdout) if result.exit_is(12) else None
         if failed is not None:
-            self._record(failed.agent_id, failed.csession_id, failed.run, quiet=True)
+            # an id out of the lower error is used only after claude-session says it is ours
+            confirmed = failed.csession_id is None or self._confirm(failed.csession_id)
+            self._record(
+                failed.agent_id, failed.csession_id, failed.run, quiet=True, confirmed=confirmed
+            )
             if failed.end_reason is None:
                 return None, error
             return None, Mapped(
@@ -434,11 +477,21 @@ class Interactive:
         return None, error
 
     def _record(
-        self, aid: str | None, csid: str | None, run: int | None, *, quiet: bool = False
-    ) -> bool:
+        self,
+        aid: str | None,
+        csid: str | None,
+        run: int | None,
+        *,
+        quiet: bool = False,
+        confirmed: bool = True,
+    ) -> str:
         """One transaction: ``retros.agent_id`` and ``csession_id``, the ``retro_sessions`` row (the
         csession id must pass ``validated_session``) and the ``retro_agents`` row (``pending``).
-        False, and nothing written, when an id belongs to another retro."""
+        ``RECORDED``; ``REFUSED`` (nothing written) when an id belongs to another retro;
+        ``CSID_REJECTED`` when the csession id failed ``validated_session`` (the agent id, if any,
+        is recorded without it); ``NOTHING``. An id that is not ``confirmed`` as ours is recorded
+        ``skipped`` (never stopped, forgotten or purged, never refunded) and is not used by the
+        run. ``quiet`` silences the refusal warning (the paths that expect refusals)."""
         launcher = self.launcher
         directory = os.path.join(launcher.sessions_root, csid) if csid is not None else None
         checked = (
@@ -446,16 +499,18 @@ class Interactive:
             if csid is not None and directory is not None
             else None
         )
-        if csid is not None and checked is None:
+        rejected = csid is not None and checked is None
+        if rejected:
             csid = None
         if aid is None and csid is None:
-            return False
+            return CSID_REJECTED if rejected else NOTHING
         now = int(self.gw.now().timestamp() * 1000)
         private = (
             os.path.join(os.path.dirname(launcher.sessions_root), "private", csid)
             if csid is not None
             else None
         )
+        state = "pending" if confirmed else "skipped"
 
         def insert(conn: Any) -> None:
             if (
@@ -476,14 +531,14 @@ class Interactive:
                 conn.execute(
                     "INSERT INTO retro_sessions (csession_id, retro_id, csession_dir, "
                     "private_dir, project_dir, cleanup_state, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-                    (csid, self.row.id, checked[1], private, checked[2], now),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (csid, self.row.id, checked[1], private, checked[2], state, now),
                 )
             if aid is not None:
                 conn.execute(
                     "INSERT INTO retro_agents (agent_id, retro_id, csession_id, teardown_state, "
-                    "created_at) VALUES (?, ?, ?, 'pending', ?)",
-                    (aid, self.row.id, csid, now),
+                    "created_at) VALUES (?, ?, ?, ?, ?)",
+                    (aid, self.row.id, csid, state, now),
                 )
 
         columns: dict[str, Any] = {}
@@ -494,19 +549,24 @@ class Interactive:
         try:
             self.row.write("running", columns=columns, also=insert)
         except _Refused:
-            self._warn("agent-spawn printed an id that was refused")
-            return False
-        self.aid, self.csid, self.run = aid, csid, run
+            if not quiet:
+                self._warn("agent-spawn printed an id that was refused")
+            return REFUSED
         if csid is not None and checked is not None:
             launcher.session = retrolaunch.Session(csid, checked[1], checked[2])
-        return True
+        if not confirmed and csid is not None:
+            self._warn("agent-spawn printed a session that is not this retro's; it is left alone")
+            return RECORDED  # recorded skipped: the run never uses it
+        self.aid, self.csid, self.run = aid, csid, run
+        return CSID_REJECTED if rejected else RECORDED
 
-    def _record_scraped(self, result: CallResult) -> None:
+    def _record_scraped(self, result: CallResult, aid: str | None = None) -> None:
         """Any other result (an exit, an envelope of another kind, a timeout or a signal): the one
         distinct agent id and the one distinct claude-session id in what it printed are candidates
         (an id there may belong to another agent). They are recorded only after ``show`` confirms
         the agent carries this retro's labels and its session is no other than the candidate."""
-        aid = single_agent_id(result.stdout, result.stderr)
+        if aid is None:
+            aid = single_agent_id(result.stdout, result.stderr)
         if aid is None:
             return
         shown = self._as("show", aid, "--no-liveness", "--json", timeout=SHOW_TIMEOUT)
@@ -535,8 +595,12 @@ class Interactive:
         settings = launcher.launch.settings
         csid, run = deferred.csession_id, deferred.run
         found = self._status(csid)
+        ours = found is not None and self._owned(found)
+        if ours:
+            launcher.confirmed_csid = csid
         if not self._bound(found, csid, run, settings.sandbox, deferred.agent_id):
-            stop_session(self.ctx, csid)
+            if ours:  # a session without this retro's labels is never stopped
+                stop_session(self.ctx, csid)
             return launcher._end(
                 Mapped("failed", "claude_session_error", 12), refund=self.never_reached_model()
             )

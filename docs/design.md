@@ -503,7 +503,7 @@ A bad line, an unsafe file or an unknown shape is counted and skipped, never fat
 
 ## Interactive retro (1.x, #40)
 
-Designed against agent-spawn 0.38.2 (its `docs/interface.md` and `schemas/`) and claude-session at its current main. The normative rules are [Interactive retro](interface.md#interactive-retro); this section records why, the facts relied on, the decisions taken and what is still missing. Status: blocked on two agent-spawn asks; nothing is implemented, nothing ships before agent-spawn's deferred launch exists, and `--mode interactive` keeps exiting 2 `mode_unsupported` until `MIN_AS` is set, which waits for the live verification below (the window-control row included).
+Designed against agent-spawn 0.38.2 (its `docs/interface.md` and `schemas/`) and claude-session at its current main. The normative rules are [Interactive retro](interface.md#interactive-retro); this section records why, the facts relied on, the decisions taken and what is still missing. Status: PR 1 implemented; `MIN_AS` unset; PR 2 enables it. Blocked on two agent-spawn asks; nothing ships before agent-spawn's deferred launch exists, and `--mode interactive` keeps exiting 2 `mode_unsupported` until `MIN_AS` is set, which waits for the live verification below (the window-control row included).
 
 ### Facts relied on (read from the sibling docs, not yet run)
 

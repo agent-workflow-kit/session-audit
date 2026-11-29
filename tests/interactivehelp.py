@@ -46,6 +46,7 @@ from .fake_claude_session import step as cs_step
 from .fake_claude_session import version_step as cs_version
 from .ingesthelp import S1, S2, Corpus, Run
 from .retrohelp import RetroGateway, ingested, seed
+from .signalhelp import RealMonotonicGateway
 
 __all__ = [
     "AGENT",
@@ -171,6 +172,7 @@ class Rig:
         *,
         retro_id: str = RETRO,
         offered: bool = True,
+        real_clock: bool = False,
     ) -> None:
         self.monkeypatch = monkeypatch
         self.retro_id = retro_id
@@ -178,7 +180,8 @@ class Rig:
             monkeypatch.setattr(asversion, "MIN_AS", MIN_AS)
         self.ids = iter([retro_id, *(f"ra-{c * 8}" for c in "bcdefghijklmnopqrstuvwxyz")])
         monkeypatch.setattr(retrostate, "new_retro_id", lambda _gw: next(self.ids))
-        self.gw = RetroGateway()
+        # ``real_clock``: the waits (``FORWARD_WAIT`` and the like) measure real seconds
+        self.gw = RealMonotonicGateway() if real_clock else RetroGateway()
         monkeypatch.setattr(self.gw, "machine_time_zone", lambda env: "UTC")
         (tmp_path / "fake-cs").mkdir()
         (tmp_path / "fake-as").mkdir()

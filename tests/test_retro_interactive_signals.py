@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from .fake_agent_spawn import result_doc
+from .fake_agent_spawn import CSID, result_doc
 from .fake_agent_spawn import step as as_step
 from .interactivehelp import Rig
 from .test_retro_launch import rows, the_retro
@@ -45,7 +45,24 @@ def fire_before(rig: Rig, needle: str, sig: signal.Signals = signal.SIGTERM) -> 
     return seen
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+SIGNALS = [signal.SIGTERM, signal.SIGINT, signal.SIGHUP]
+
+# what a signal at the point leaves behind, in the order the calls that change something are made:
+# the pending run is stopped by its id (16a, 16b; 16c's child ends by itself), the session is
+# forgotten, then the agent is torn down
+TOUCHES = {"--defer-placement": ["stop", "forget", "teardown"], "place": ["forget", "teardown"]}
+
+
+def touching_calls(rig: Rig) -> list[str]:
+    """``stop``, ``forget`` and ``teardown`` calls of the run, in the order they started (the id of
+    a logged call ends with the nanosecond it started at, one clock for both fakes)."""
+    calls = [c for c in rig.cs.calls() if c["key"] in ("stop", "forget")]
+    calls += [c for c in rig.ag.calls() if c["key"] == "teardown"]
+    calls.sort(key=lambda c: int(c["id"].rsplit("-", 1)[1]))
+    return [c["key"] for c in calls]
+
+
+@pytest.mark.parametrize("sig", SIGNALS)
 @pytest.mark.parametrize("needle", ["--defer-placement", "place"])
 def test_a_signal_at_16a_or_16c_cancels_the_retro_and_exits_128_plus_n(
     rig: Rig, capsys: pytest.CaptureFixture[str], sig: signal.Signals, needle: str
@@ -57,13 +74,30 @@ def test_a_signal_at_16a_or_16c_cancels_the_retro_and_exits_128_plus_n(
     assert (result.code, result.out) == (128 + int(sig), "")
     row = the_retro(rig.corpus.home)
     assert (row["state"], row["reason"]) == ("canceled", "interrupted")
-    # whatever exists is ended: the session forgotten, then the agent torn down
-    for session in rows(rig.corpus.home, "retro_sessions"):
-        assert session["cleanup_state"] == "done"
-    for agent in rows(rig.corpus.home, "retro_agents"):
-        assert agent["teardown_state"] == "done"
-    order = [k for k in [*rig.cs_keys(), *rig.keys()] if k in ("forget", "teardown")]
-    assert order in ([], ["forget", "teardown"], ["forget"])
+    # the session and the agent the call recorded are ended, in the documented order
+    assert [r["cleanup_state"] for r in rows(rig.corpus.home, "retro_sessions")] == ["done"]
+    assert [r["teardown_state"] for r in rows(rig.corpus.home, "retro_agents")] == ["done"]
+    assert touching_calls(rig) == TOUCHES[needle]
+    assert ("place" in rig.keys()) == (needle == "place")
+
+
+@pytest.mark.parametrize("sig", SIGNALS)
+def test_a_signal_at_16b_stops_the_pending_run_by_id(
+    rig: Rig, capsys: pytest.CaptureFixture[str], sig: signal.Signals
+) -> None:
+    rig.corpus_ready(capsys)
+    rig.script_run("blocked")
+    fire_before(rig, "status", sig)
+    result = rig.run(capsys)
+    assert (result.code, result.out) == (128 + int(sig), "")
+    assert "place" not in rig.keys()  # never placed
+    stops = [c for c in rig.cs.calls() if c["key"] == "stop"]
+    assert [CSID in c["argv"] for c in stops] == [True]
+    row = the_retro(rig.corpus.home)
+    assert (row["state"], row["reason"]) == ("canceled", "interrupted")
+    assert [r["cleanup_state"] for r in rows(rig.corpus.home, "retro_sessions")] == ["done"]
+    assert [r["teardown_state"] for r in rows(rig.corpus.home, "retro_agents")] == ["done"]
+    assert touching_calls(rig) == ["stop", "forget", "teardown"]
 
 
 def test_a_signal_during_place_reaches_the_child_and_the_run_is_canceled(
@@ -101,17 +135,3 @@ def test_a_signal_during_place_reaches_the_child_and_the_run_is_canceled(
     assert (row["state"], row["reason"]) == ("canceled", "interrupted")
     assert [r["teardown_state"] for r in rows(rig.corpus.home, "retro_agents")] == ["done"]
     assert [r["cleanup_state"] for r in rows(rig.corpus.home, "retro_sessions")] == ["done"]
-
-
-def test_a_signal_at_16b_stops_the_pending_run_by_id(
-    rig: Rig, capsys: pytest.CaptureFixture[str]
-) -> None:
-    rig.corpus_ready(capsys)
-    rig.script_run("blocked")
-    fire_before(rig, "status")
-    result = rig.run(capsys)
-    assert result.code == 143
-    assert "place" not in rig.keys()  # never placed
-    assert "stop" in rig.cs_keys()
-    row = the_retro(rig.corpus.home)
-    assert (row["state"], row["reason"]) == ("canceled", "interrupted")
