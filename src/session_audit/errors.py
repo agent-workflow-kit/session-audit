@@ -56,8 +56,9 @@ DETAIL_KEYS = {
     "hook",
     "outcome",
     "end_reason",
+    "publication_id",
 }
-_HOOKS = {"pre-retro", "post-retro", "post-attention"}
+_HOOKS = {"pre-retro", "post-retro", "post-attention", "pre-publish", "post-publish"}
 
 # code -> the reasons it may carry (a code that is absent has none, except usage, below).
 REASONS: dict[str, set[str]] = {
@@ -72,6 +73,15 @@ REASONS: dict[str, set[str]] = {
         "already_running",
         "in_use",
         "cron_block_malformed",
+        # retro publish (issue #42)
+        "publish_disabled",
+        "unattended_disabled",
+        "target_unsafe",
+        "not_publishable",
+        "payload_too_large",
+        "payload_changed",
+        "previous_unknown",
+        "publish_limit",
     },
     "failed": {
         "claude_session_missing",
@@ -88,6 +98,8 @@ REASONS: dict[str, set[str]] = {
         "claude_session_error",
         "crontab_unavailable",
         "ingest_busy",
+        "publish_failed",
+        "publish_unknown",
     },
     "artifact_invalid": {
         "no_artifact",
@@ -115,7 +127,7 @@ REQUIRED: dict[str, set[str]] = {
 _MESSAGE_MAX = 2048
 _MATCHES_MAX = 20
 _DELETED_MAX = 1000
-_STRING_KEYS = {"retro_id", "id", "field", "outcome", "end_reason"}
+_STRING_KEYS = {"retro_id", "id", "field", "outcome", "end_reason", "publication_id"}
 _ID_MAX = 128
 # The patterns of schemas/defs.json (error.details, retro_id, token); ``fullmatch`` ends at the
 # true end of the string, as the schema's ``(?![\s\S])`` does (``$`` would allow a newline).
@@ -124,6 +136,7 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     "retro_id": re.compile(r"ra-[a-z2-7]{8}"),
     "outcome": re.compile(r"[a-z][a-z0-9_-]{0,63}"),
     "end_reason": re.compile(r"[a-z][a-z0-9_]{0,63}"),
+    "publication_id": re.compile(r"pb-[a-z2-7]{8}"),
 }
 
 

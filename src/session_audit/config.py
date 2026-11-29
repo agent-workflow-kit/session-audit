@@ -66,6 +66,7 @@ from .grammar import (
     parse_size,
     parse_time_zone,
 )
+from .publishdefs import DEFAULT_INCLUDE, INCLUDE_PARTS, TARGET_TYPES
 
 __all__ = [
     "BUNDLED_PRICES",
@@ -113,6 +114,21 @@ _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}", _ASCII)
 _AS_OF = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", _ASCII)
 _TOKEN = re.compile(r"[a-z][a-z0-9_-]{0,63}", _ASCII)
 _DROPIN_NAME = re.compile(r"[^/\x00]{1,200}")
+_TARGET_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}", _ASCII)
+# Interface, Retro publish, Targets: variable names a publish command never gets from the
+# environment (loader and interpreter hooks, git, the ssh agent and proxy settings), and the
+# prefix of the four variables the tool sets itself.
+_ENV_DENIED = re.compile(
+    r"LD_.*|DYLD_.*|.*_PRELOAD|PYTHON.*|BASH_ENV|ENV|IFS|NODE_OPTIONS|PERL5LIB|RUBYOPT|GIT_.*"
+    r"|SSH_AUTH_SOCK|.*_[Pp][Rr][Oo][Xx][Yy]",
+    _ASCII,
+)
+_ENV_OWN_PREFIX = "SESSION_AUDIT_"
+MAX_TARGETS = 16
+MAX_ARGV = 32
+TARGET_TIMEOUT_MAX = timedelta(seconds=300)
+TARGET_BYTES_MAX = 1 << 20
+DEFAULT_TARGET_ENV = ("PATH", "HOME", "LANG")
 
 
 # --- errors ---------------------------------------------------------------------------------
@@ -759,6 +775,97 @@ class HookSettings(_Model):
     post_attention: Annotated[tuple[PostHook, ...], BeforeValidator(_hook_list)] = Field(
         default=(), alias="post-attention"
     )
+    # retro publish (issue #42): run by ``retro publish`` only (the hooks of its later issue).
+    pre_publish: Annotated[tuple[PreHook, ...], BeforeValidator(_hook_list)] = Field(
+        default=(), alias="pre-publish"
+    )
+    post_publish: Annotated[tuple[PostHook, ...], BeforeValidator(_hook_list)] = Field(
+        default=(), alias="post-publish"
+    )
+
+
+# --- publish targets (interface, Retro publish, Targets) ------------------------------------------
+
+
+def _target_path(value: object, info: ValidationInfo) -> str:
+    """An absolute path, or one that starts with exactly ``~/`` (expanded to the home directory),
+    of 1 to 4096 characters without control characters and with no ``.`` or ``..`` segment.
+    ``~`` alone and ``~user`` are refused."""
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 4096
+        or not _PLAIN_TEXT.fullmatch(value)
+    ):
+        _fail()
+    if not (value.startswith("/") or value.startswith("~/")):
+        _fail()
+    path = _expand(value, _home_of(info))
+    if _has_dot_segment(path):
+        _fail()
+    return path
+
+
+def _argv(value: object, info: ValidationInfo) -> tuple[str, ...]:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_ARGV:
+        _fail()
+    items = [_item_text(4096)(v) for v in value]
+    items[0] = _target_path(items[0], info)
+    return tuple(items)
+
+
+def _env_name(value: object) -> str:
+    name = _item_text(64, _ENV_NAME)(value)
+    if name.startswith(_ENV_OWN_PREFIX) or _ENV_DENIED.fullmatch(name):
+        _fail()
+    return name
+
+
+def _include_part(value: object) -> str:
+    return _enum_item(value, INCLUDE_PARTS)
+
+
+_INCLUDE = _items(_include_part, maximum=len(INCLUDE_PARTS), minimum=1)
+_TARGET_BYTES = _size("publish.targets.max_bytes", TARGET_BYTES_MAX)
+
+
+class CommandTarget(_Model):
+    type: Literal["command"]
+    argv: Annotated[tuple[str, ...], BeforeValidator(_argv)]
+    timeout: Annotated[timedelta, _duration("publish.targets.timeout", TARGET_TIMEOUT_MAX)] = (
+        timedelta(seconds=30)
+    )
+    env_allowlist: Annotated[tuple[str, ...], _items(_env_name, maximum=64)] = DEFAULT_TARGET_ENV
+    include: Annotated[tuple[str, ...], _INCLUDE] = DEFAULT_INCLUDE
+    max_bytes: Annotated[int, _TARGET_BYTES] = 64 * 1024
+
+
+class FileTarget(_Model):
+    type: Literal["file"]
+    directory: Annotated[str, BeforeValidator(_target_path)]
+    include: Annotated[tuple[str, ...], _INCLUDE] = DEFAULT_INCLUDE
+    max_bytes: Annotated[int, _TARGET_BYTES] = 64 * 1024
+
+
+Target = Annotated[CommandTarget | FileTarget, Field(discriminator="type")]
+
+
+def _targets(value: object) -> object:
+    if not isinstance(value, dict) or len(value) > MAX_TARGETS:
+        _fail()
+    for name in value:
+        if not isinstance(name, str) or not _TARGET_NAME.fullmatch(name):
+            _fail()
+    return value
+
+
+class PublishSettings(_Model):
+    """``publish.*``: off until a target is configured. ``targets`` is an exec-bearing key (a
+    ``command`` target runs a program): like ``harness.claude_session_cmd`` it is not honored under
+    an unsafe config, and ``validate`` never runs it (it only checks it, see Retro publish)."""
+
+    targets: Annotated[dict[str, Target], BeforeValidator(_targets)] = Field(default_factory=dict)
+    allow_yes: Annotated[bool, _bool()] = False
+    per_day: Annotated[int, _int(1, 1000)] = 10
 
 
 class MeSettings(_Model):
@@ -794,7 +901,8 @@ class Settings(_Model):
 
     Under an unsafe config (``LoadedConfig.issues`` not empty) the exec-bearing keys
     (``harness.claude_session_cmd``, ``harness.agent_spawn_cmd``, ``harness.review_run_cmd``,
-    ``hooks``, ``retro.plugin_dirs``, ``retro.permission_profile``) are still applied here.
+    ``hooks``, ``retro.plugin_dirs``, ``retro.permission_profile``, ``publish.targets``) are
+    still applied here.
     """
 
     # A command that executes these keys must not honor them while ctx.config_issues is
@@ -815,6 +923,7 @@ class Settings(_Model):
     schedule: ScheduleSettings = Field(default_factory=ScheduleSettings)
     hooks: HookSettings = Field(default_factory=HookSettings)
     me: MeSettings = Field(default_factory=MeSettings)
+    publish: PublishSettings = Field(default_factory=PublishSettings)
 
     def zone(self) -> ZoneInfo:
         return ZoneInfo(self.time_zone)
@@ -1047,10 +1156,47 @@ _PRICES_FIELD = ("prices", "models")
 _SCOPE_FIELD = ("schedule", "retro", "scope")
 
 
+_PUBLISH_TARGETS = ("publish", "targets")
+# The model fields of a publish target (the only target key text that is ever echoed as known).
+_TARGET_FIELDS = frozenset(
+    {"type", "argv", "timeout", "env_allowlist", "include", "max_bytes", "directory"}
+)
+
+
+def _publish_loc(loc: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Pydantic puts the union tag (``command`` or ``file``) between a target's name and its key;
+    the config has no such level, so it is dropped."""
+    if (
+        tuple(loc[:2]) == _PUBLISH_TARGETS
+        and len(loc) >= 4
+        and isinstance(loc[3], str)
+        and loc[3] in TARGET_TYPES
+    ):
+        return (*loc[:3], *loc[4:])
+    return loc
+
+
+def _publish_field(loc: tuple[Any, ...], kind: str) -> str:
+    """``publish.targets``, then the target's name and its key when each is known to be safe to
+    print: the name only when it fits the name grammar and the key only when it is a field of the
+    model (an unknown key is reported as its parent by ``_unknown_key_path``)."""
+    parts = list(loc)
+    if kind == "extra_forbidden" and parts:
+        parts.pop()
+    names: list[str] = list(_PUBLISH_TARGETS)
+    if len(parts) >= 3 and isinstance(parts[2], str) and _TARGET_NAME.fullmatch(parts[2]):
+        names.append(parts[2])
+        if len(parts) >= 4 and isinstance(parts[3], str) and parts[3] in _TARGET_FIELDS:
+            names.append(parts[3])
+    return ".".join(names)
+
+
 def _field_of(loc: tuple[Any, ...], kind: str) -> str | None:
     """The config key of a Pydantic error: its location up to the first list index or odd
     segment. An unknown key is reported as its parent (its text is untrusted), and everything
     under ``prices.models`` and ``schedule.retro.scope`` is reported as that key."""
+    if tuple(loc[:2]) == _PUBLISH_TARGETS:
+        return _publish_field(loc, kind)
     parts = [str(p) if isinstance(p, str) else None for p in loc]
     if kind == "extra_forbidden" and parts:
         parts.pop()
@@ -1090,13 +1236,14 @@ def _unknown_key_path(loc: tuple[Any, ...]) -> str | None:
 def _from_validation(error: ValidationError) -> CliError:
     first = error.errors(include_url=False, include_context=False, include_input=False)[0]
     kind = first["type"]
-    field = _field_of(first["loc"], kind)
+    location = _publish_loc(first["loc"])
+    field = _field_of(location, kind)
     if field is not None and field.split(".")[0:2] == ["prices", "models"]:
         field = "prices.models"
     hint = "See config.example.yaml for every key and its range."
     if kind == "extra_forbidden":
         message = "the config has a key that is not known"
-        field = _unknown_key_path(first["loc"]) or field
+        field = _unknown_key_path(location) or field
     elif kind == "missing":
         message = "the config lacks a required key"
     else:
