@@ -96,8 +96,27 @@
           "minLength": 1,
           "maxLength": 256,
           "pattern": "^[A-Za-z0-9._/+-]{1,256}(?![\\s\\S])",
-          "description": "Binding A command name of agent-spawn (only retro run --mode interactive and the cleanup of its agents call it).",
+          "description": "Binding A command name of agent-spawn (retro run --mode interactive, the cleanup of its agents and, when records lists agent-spawn, the record collection of ingest call it).",
           "default": "agent-spawn"
+        },
+        "review_run_cmd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9._/+-]{1,256}(?![\\s\\S])",
+          "description": "Binding A command name of review-run (only the record collection of ingest, when records lists review-run, and validate --probe call it).",
+          "default": "review-run"
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["agent-spawn", "review-run"]
+          },
+          "uniqueItems": true,
+          "maxItems": 2,
+          "description": "Record sources ingest collects (agent-spawn, review-run); empty means no record collection. A later drop-in's list replaces the earlier one.",
+          "default": []
         }
       },
       "required": [],
