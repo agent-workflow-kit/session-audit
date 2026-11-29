@@ -13,7 +13,7 @@ session-audit analyzes Claude Code sessions after the fact. It has two halves th
 
 The tool takes no external action: it does not post, push, merge, create tickets or write notes. Another tool (self-improve, later) may read a stored retro through `retro show --json`; session-audit does not know that tool exists.
 
-Dependencies: claude-session (binding A; optional for the deterministic half, required for `retro run`) and agent-spawn (binding A; only for `retro run --mode interactive`, see Interactive retro; a missing agent-spawn is a reported state). Only a pending `retro_agents` row, which exists only after an interactive run, makes housekeeping (`retro run` step 5 and `prune`) call agent-spawn, and `validate` reads `agent-spawn --version` for its `agent_spawn_too_old` warning; with no such row a headless run and `prune` make no agent-spawn call. Nothing else. Third-party Python packages: `pyyaml` and `pydantic` only.
+Dependencies: claude-session (binding A; optional for the deterministic half, required for `retro run`) and agent-spawn (binding A; only for `retro run --mode interactive`, see Interactive retro; a missing agent-spawn is a reported state). Only a pending `retro_agents` row, which exists only after an interactive run, makes housekeeping (`retro run` step 5 and `prune`) call agent-spawn, and `validate` reads `agent-spawn --version` for its `agent_spawn_too_old` warning; with no such row a headless run and `prune` make no agent-spawn call. From the 1.x release of [Record enrichment](#record-enrichment), and only when the user lists a source in `harness.records` (default empty), `ingest` also reads agent-spawn (`--version`, `list --no-liveness`, `show --no-liveness`) and review-run (binding A, optional: `--version`, `list`); a missing one is a reported state. Nothing else. Third-party Python packages: `pyyaml` and `pydantic` only.
 
 ## Concepts
 
@@ -22,6 +22,7 @@ Dependencies: claude-session (binding A; optional for the deterministic half, re
 - **Agent**: a subagent transcript linked to its parent session by the path of its directory; its parent tool call is the `toolUseId` of its `agent-<id>.meta.json`. An agent file read before its parent's main file creates the session row from the path.
 - **Event**: one counted fact (a message's tokens, a tool call, a tool error, a denial, an interruption, a turn duration, a compaction) with its 15-minute UTC slot, session, agent (or main), model and tool. Everything `usage`, `sessions` and `show` print is aggregated from counted events at query time (see Counting rules). The counted events of an old session whose transcripts are gone may be stored as rolled-up 15-minute totals instead, which give the same output (Counting rules 9, `rollup`).
 - **Harness snapshot**: facts copied from claude-session for a run whose Claude Code session ids include the session, joined to the session at query time (see Harness enrichment). Tagged `source: harness`.
+- **Record snapshot** (1.x, opt-in): facts copied from an agent-spawn agent record or a review-run run record, joined to a session at query time only through ids those tools recorded (see Record enrichment). Tagged `source: agent-spawn` or `source: review-run`.
 - **Retro**: a stored result of `retro run`, identified by `ra-` followed by 8 lowercase base32 characters (`^ra-[a-z2-7]{8}$`).
 - **Digest**: the bounded, redacted, fenced text built from the store and transcripts for one retro. Items have ids `s<N>.i<NNN>` (session number within the retro, item number); metrics have ids `s<N>.<metric>` and `total.<metric>` (see Digest, Numbering).
 - **Id and label grammars**: what users type is a session id prefix, a retro id prefix and a label. Label keys are `^[a-z0-9][a-z0-9_.-]{0,63}$` and label values 0 to 256 characters from `A-Za-z0-9._:/#@+=,-` (claude-session's grammar). Actors are `human:<name>` or `auto:<name>`. A claude-session session id is `^cs-[a-z2-7]{8}$`. Every other id grammar is exact in [`schemas/defs.json`](../schemas/defs.json); the event id (`^ev-[a-z2-7]{26}$`) is exact in the hook schemas (`schemas/hooks/*.json`).
@@ -114,7 +115,7 @@ Reads new transcript bytes into the store and, when claude-session is installed,
 - `--since`: a session's files are all considered when any of them (main or subagent) was modified at or after the time (see Time arguments). Default: every file under the roots. An unsafe entry (a symlink, a hard-linked or foreign file) cannot be attributed to a session, so `--since` never leaves it out: it is counted in `files.seen` and `files.unsafe` whatever the time.
 - `--path`: restrict to files under this root (repeatable; resolved by components below a configured root; a path outside every root exits 2 naming `--path`).
 - `--session CSESSION_ID`: takes a claude-session id (other commands take Claude Code session ids). The id must match `^cs-[a-z2-7]{8}$` (else exit 2 naming `--session`, with a hint when the value is a Claude Code session id). Runs `claude-session status --json` (no lease needed) and stores the snapshot (`upsert_harness_run` in Harness enrichment); exit 10 when claude-session reports the id unknown, and exit 12 (`claude_session_missing`, `claude_session_too_old`, `claude_session_error`) when claude-session is not usable. Then, when the ingest lease is free, it reads the transcript files of the snapshot's Claude session ids; when the lease is held it exits 0 with `files_deferred: true` (the running or next full ingest reads them). `--dry-run` with `--session` exits 2 (a dry run never calls claude-session). This is the target of the hook recipe in Harness enrichment.
-- `--no-harness`: skip claude-session entirely for this run (not even `--version`).
+- `--no-harness`: skip claude-session entirely for this run (not even `--version`), and the record collection of Record enrichment with it.
 - `--rebuild`: re-read every transcript still on disk from the start and rebuild its events (see Upgrades). Rows of transcripts no longer on disk are kept. Requires `--yes` when stdin is not a terminal (`--dry-run` changes nothing and needs none). With `--path`, `--since` or `--session` it exits 2 (`details.field`: `--rebuild`); with `--dry-run` it prints how many files would be reread (`files.rewritten`); under a held lease it exits 0 `already_running` with a warning naming `--rebuild`.
 - `--budget`: overall time budget for the run (default `ingest.budget`, 300 s). A run that hits it stops cleanly, exits 0 with `complete: false`, and the next run resumes.
 - `--dry-run`: reads and parses but writes nothing and never calls claude-session; prints what would change. Combined with `--session` it exits 2 (`details.field`: `--dry-run`).
@@ -150,7 +151,7 @@ Lists stored sessions, newest first by default, filtered as in Session filters. 
 
 `session-audit usage --by DIM[,DIM] [filters as in Session filters] [--include-self-improve] [--tz ZONE] [--limit N] [--json]`
 
-Deterministic analytics over counted events (see Counting rules). Dimensions: `day`, `week`, `month`, `project`, `model`, `kind`, `entrypoint`, `tool`, `session`, `label=<key>`. At most two dimensions, each at most once. `--tz` overrides `time_zone` for day, week and month bucketing; a null slot gives a null `day`, `week` or `month` key. Output: `{"by": [...], "rows": [...], "totals": {...}, "truncated": bool, "window_rounded": bool, "store": {...}}` (`schemas/cli/usage.json`; `window_rounded` is printed from the release that adds `rollup`, and a reader treats a missing key as false). `key` is an array with one entry per dimension in `by` (null when a value is missing), in the same order, never a joined string. `totals` has the row fields without `key`.
+Deterministic analytics over counted events (see Counting rules). Dimensions: `day`, `week`, `month`, `project`, `model`, `kind`, `entrypoint`, `tool`, `session`, `label=<key>`, and from the 1.x release of Record enrichment `review_repo` and `review_state` (see Record enrichment, Outputs). At most two dimensions, each at most once. `--tz` overrides `time_zone` for day, week and month bucketing; a null slot gives a null `day`, `week` or `month` key. Output: `{"by": [...], "rows": [...], "totals": {...}, "truncated": bool, "window_rounded": bool, "store": {...}}` (`schemas/cli/usage.json`; `window_rounded` is printed from the release that adds `rollup`, and a reader treats a missing key as false). `key` is an array with one entry per dimension in `by` (null when a value is missing), in the same order, never a joined string. `totals` has the row fields without `key`.
 
 - Rows aggregate counted events in the filter set; `totals` are computed once over the same filter set (distinct sessions), never as the sum of rows.
 - Per row: `sessions` is the distinct count of sessions contributing; `tokens` the four counters of message events; `tool_calls`, `tool_errors`, `denials` and `interruptions` counts of those events; `active_seconds` the sum of turn events (null when the row has none); `cost.estimated_usd` from each message event's tokens and the price table; `cost.unknown_tokens` tokens of models with no price; `cost.reported_usd` as in Counting rules 2 (a sum over the contributing sessions, all-or-null, null under `--since` or `--until` and when a dimension splits a session); `flags` the union of the contributing sessions' flags.
@@ -212,7 +213,7 @@ Deletes retros, their `retro_artifacts` rows and their digests, in one transacti
 
 `session-audit prune [--dry-run] [--actor ACTOR] [--json]`
 
-Applies the retention rules (see Retention), runs the rollup pass when `rollup.enabled` is true (see `rollup`), and runs the housekeeping step of Retro lifecycle (recovery, cleanup retries). It runs without claude-session: retention and local deletes still run, and recovery and cleanup wait with the warning `recovery_deferred`. It calls agent-spawn only for pending `retro_agents` rows (and defers them with `recovery_deferred` without it); no further `retro_agents` retry starts after housekeeping's 120 s; a call already started ends within its own timeout (`show` 60 s, `teardown` 120 s). Retention is configured policy, so it does not ask for confirmation; automation may run it. `prune --dry-run` lists planned recoveries and touches nothing. Output `schemas/cli/prune.json`: `{dry_run, tables, recoveries, warnings, rollup}`. `tables` counts deleted rows per table (`sessions`, `agents`, `events`, `files`, `harness_runs`, `retros`, `digests`, `log_entries`, `retro_starts`, `retro_sessions`, `retro_agents`, `pruned_sessions`, and `rollups`: rolled-up rows of pruned sessions; events rolled up by the pass are not in `tables.events`); `recoveries` lists the retro ids recovered (or, with `--dry-run`, to be recovered); `warnings` is a closed set (`ingest_busy`, `recovery_deferred`). Warnings go to stderr in `retro run` and to `warnings` here.
+Applies the retention rules (see Retention), runs the rollup pass when `rollup.enabled` is true (see `rollup`), and runs the housekeeping step of Retro lifecycle (recovery, cleanup retries). It runs without claude-session: retention and local deletes still run, and recovery and cleanup wait with the warning `recovery_deferred`. It calls agent-spawn only for pending `retro_agents` rows (and defers them with `recovery_deferred` without it); no further `retro_agents` retry starts after housekeeping's 120 s; a call already started ends within its own timeout (`show` 60 s, `teardown` 120 s). Retention is configured policy, so it does not ask for confirmation; automation may run it. `prune --dry-run` lists planned recoveries and touches nothing. Output `schemas/cli/prune.json`: `{dry_run, tables, recoveries, warnings, rollup}`. `tables` counts deleted rows per table (`sessions`, `agents`, `events`, `files`, `harness_runs`, `retros`, `digests`, `log_entries`, `retro_starts`, `retro_sessions`, `retro_agents`, `pruned_sessions`, and `rollups`: rolled-up rows of pruned sessions; events rolled up by the pass are not in `tables.events`; from the 1.x release of Record enrichment also `agent_records` and `review_records`); `recoveries` lists the retro ids recovered (or, with `--dry-run`, to be recovered); `warnings` is a closed set (`ingest_busy`, `recovery_deferred`). Warnings go to stderr in `retro run` and to `warnings` here.
 
 The rollup pass runs right after session retention, inside the same ingest lease (so `ingest_busy` skips both), bounded by `rollup.budget`; a pass the budget stops is resumed by the next `prune`. `rollup` is null when `rollup.enabled` is false or the lease was busy, and otherwise the counts object of `rollup` (`{complete, sessions, waiting, events, rows}`, `defs.json#/$defs/rollup_counts`; with `--dry-run`, what the pass would do now). For `prune` the waiting counts are in `rollup.waiting`; no stderr hint and no prune warning is added for `no_clean_ingest`. `prune` never vacuums and asks no confirmation: an enabled rollup is configured policy, like retention. `tables.rollups` and `rollup` are printed from the release that adds `rollup`; a reader treats missing keys as 0 and null. The prune log entry is unchanged; a pass that rolled anything writes its own `rollup` log entry.
 
@@ -266,7 +267,7 @@ Prints store rows as JSON lines (one object per line, oldest first, no limit; th
 
 `session-audit validate [--probe] [--json]`
 
-Offline and read-only by default; never prompts and never recovers or changes anything. Checks the config and its ownership, the transcript roots, the store (opened read-only; a pending migration is reported, never applied), the price table age (warns when `as_of` is older than 180 days), the permission profile file, the bundled plugin directory and whether claude-session is installed and at least MIN_CS (see Retro launch). Output `{"ok": bool, "checks": [{"name", "ok", "reason"}], "warnings": [...]}` (`schemas/cli/validate.json`). It prints its document on exits 0, 2 and 12. With a config that does not parse the `config` check fails, `store` and `claude_session` still run with built-in defaults, and the checks that need config are reported `ok: false` with reason `config_invalid`. Check names: `config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and under `--probe` also `probe_kinds` and `probe_sandbox`; the `plugin` check runs `skill_preflight` for `retro.skill` (reasons `plugin_missing`, `unsafe_plugin_dir`). `reason` is null when the check is ok and otherwise one of `config_invalid`, `config_unsafe`, `no_readable_roots`, `store_unreadable`, `store_newer`, `permission_profile_missing`, `plugin_missing`, `unsafe_plugin_dir`, `claude_session_missing`, `claude_session_too_old`, `probe_failed`, `sandbox_unavailable`; a check has no message field. With `harness.enabled: on` and no claude-session the `claude_session` check fails; with `auto` it passes. `warnings` is a closed enum: `price_table_old`, `migration_pending`, `root_unusable`, `ingest_stale` (`last_complete_ingest_at` is null, not a whole number of milliseconds (digit text counts, as in `store`) or older than max(24 h, 2 x the ingest interval recorded in `meta` by `cron install`) while a managed block exists), `retros_unrecovered` (a non-final retro whose lease is not live exists), `cleanup_incomplete` (a `retro_sessions` row is `pending` or `incomplete` for more than a day), `sandbox_lowered`, `env_file_unsafe`, `claude_session_missing` (only when `schedule.retro` is set and `harness.enabled` is `auto`), `agent_spawn_too_old` (agent-spawn is installed and its version is unparseable or below `MIN_AS`; never while `MIN_AS` is unset or agent-spawn is missing; it is a warning of this closed set, not the exit 12 reason of the same name). Exit 0 for ok (including warnings), 2 for an invalid config, 12 for a failed check. `--probe` additionally runs `claude-session kinds --json` and the sandbox availability check.
+Offline and read-only by default; never prompts and never recovers or changes anything. Checks the config and its ownership, the transcript roots, the store (opened read-only; a pending migration is reported, never applied), the price table age (warns when `as_of` is older than 180 days), the permission profile file, the bundled plugin directory and whether claude-session is installed and at least MIN_CS (see Retro launch). Output `{"ok": bool, "checks": [{"name", "ok", "reason"}], "warnings": [...]}` (`schemas/cli/validate.json`). It prints its document on exits 0, 2 and 12. With a config that does not parse the `config` check fails, `store` and `claude_session` still run with built-in defaults, and the checks that need config are reported `ok: false` with reason `config_invalid`. Check names: `config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and under `--probe` also `probe_kinds` and `probe_sandbox`; the `plugin` check runs `skill_preflight` for `retro.skill` (reasons `plugin_missing`, `unsafe_plugin_dir`). `reason` is null when the check is ok and otherwise one of `config_invalid`, `config_unsafe`, `no_readable_roots`, `store_unreadable`, `store_newer`, `permission_profile_missing`, `plugin_missing`, `unsafe_plugin_dir`, `claude_session_missing`, `claude_session_too_old`, `probe_failed`, `sandbox_unavailable`; a check has no message field. With `harness.enabled: on` and no claude-session the `claude_session` check fails; with `auto` it passes. `warnings` is a closed enum: `price_table_old`, `migration_pending`, `root_unusable`, `ingest_stale` (`last_complete_ingest_at` is null, not a whole number of milliseconds (digit text counts, as in `store`) or older than max(24 h, 2 x the ingest interval recorded in `meta` by `cron install`) while a managed block exists), `retros_unrecovered` (a non-final retro whose lease is not live exists), `cleanup_incomplete` (a `retro_sessions` row is `pending` or `incomplete` for more than a day), `sandbox_lowered`, `env_file_unsafe`, `claude_session_missing` (only when `schedule.retro` is set and `harness.enabled` is `auto`), `agent_spawn_too_old` (agent-spawn is installed and its version is unparseable or below `MIN_AS`; never while `MIN_AS` is unset or agent-spawn is missing; it is a warning of this closed set, not the exit 12 reason of the same name). Exit 0 for ok (including warnings), 2 for an invalid config, 12 for a failed check. `--probe` additionally runs `claude-session kinds --json` and the sandbox availability check. The 1.x release of Record enrichment adds the warning `records_unusable` and the `--probe` check `probe_records` (see Record enrichment, Retention, prune and validate).
 
 How each check decides (`validate` never writes, migrates, recovers, prompts or runs a hook; the human output, without `--json`, is one `name: ok` or `name: failed (reason)` line per check and one `warning: NAME` line per warning):
 
@@ -573,7 +574,192 @@ session.harness = the harness_runs row whose ids contain the session id, newest 
 - Each ingest lists claude-session sessions over a fixed window and captures every one whose listed `updated_at` is strictly newer, as an instant, than the stored snapshot's (a stored value that is not a timestamp ranks lowest), so a session left over by the per-run cap of 500 is captured by a later run and nothing is skipped for good. A snapshot is refreshed whenever claude-session's `updated_at` moves forward; a session listed by several claude-session sessions shows the newest. A listed or status `updated_at` more than 1 day after the run's clock counts as an invalid entry or document (one error): a row is replaced only by a newer value, so a far-future value would otherwise pin its row for good. Such an entry or document is never stored and never fetched, so it counts one error on every run it appears in, and that noise persists until claude-session stops listing it. Accepted pathological case: a session whose status document is older than its list entry (claude-session disagrees with itself) is fetched again at every run and never stored over the newer row. The capture window is `retention.sessions` rounded up to whole days while `prune` uses the exact retention cutoff, so a row pruned just inside a rounded day can be captured again (bounded churn, one extra call per such session). `status` and `list` may finalize claude-session runs through their liveness check, and may create claude-session's state directory and `state.db` and migrate an older schema on first use (`--version` does not); the tool calls them only in a real ingest (never in `--dry-run`), so a first ingest on a machine with claude-session installed but never used can create that state.
 - Labels are stored as claude-session prints them, an array of `key=value` strings (a multiset), at most 64. They are unauthenticated hints and are shown as such. A transcript with no match is a plain session with no harness data. A missing claude-session is not an error for `ingest` unless `harness.enabled` is `on` (exit 12 `claude_session_missing`); with `auto` it reports `harness.enabled: false`.
 - `session-audit` never resumes, forks, stops or labels a harness session other than its own retro sessions.
+- Record snapshots of agent-spawn agents and review-run runs, joined through recorded ids too, are the 1.x addition of [Record enrichment](#record-enrichment).
 - Optional hook recipe (documented, not installed): wire claude-session's `post-state-change` hook, for final events only, to `session-audit ingest --session <csession id>` so a session that is forgotten within the cron interval is still captured; it writes the snapshot even while a cron ingest runs. In claude-session's config the hook is one command that receives the event on stdin; the JSON payload arrives on stdin, so a wrapper script reads `object_id` (the claude-session id), `final` and `launch_kind` from it, skips the kind `audit` (the retro's own sessions) and, for a final event whose `object_id` matches `^cs-[a-z2-7]{8}$`, runs `session-audit ingest --session "$id" --budget 15s --quiet` with the id as its only argument (a value from the event is never put in a shell string). `--budget 15s` bounds the whole run including the `status` call (its timeout is cut to the remaining budget; with under 1 s left the call is not made and the run exits 12 `claude_session_error`); the 10 s `--version` check plus the 15 s budget stay under claude-session's default hook timeout of 30 s, the run stops cleanly at the budget, and the next ingest finishes what is left. The tool installs nothing and has no knowledge of the caller.
+
+## Record enrichment
+
+Status: 1.x, issue #43; designed, not implemented. Nothing in this section applies before the release that implements it, and with `harness.records` at its default (`[]`) nothing here runs after it either: no agent-spawn or review-run call is made for enrichment, no record row is written, and every output keeps today's values plus the new keys in their empty state. The reasons are in design.md, [Record enrichment](design.md#record-enrichment-1x-43) (D27).
+
+Optional, opt-in enrichment: `ingest` copies a few facts from agent-spawn's agent records and review-run's run records into the store, and `sessions`, `show`, `export sessions` and `usage` join them to sessions at query time, through ids those tools recorded and nothing else. A missing, old or failing sibling is a reported state, never an error: no exit code of any command changes because of a record source.
+
+### Sources
+
+| Source | Program | Floor | Calls (argv is fixed tokens, the window in days and grammar-checked ids only) |
+|---|---|---|---|
+| `agent-spawn` | `harness.agent_spawn_cmd` (the existing key) | `MIN_AS_RECORDS`, agent-spawn 0.38.0: the first release with `list --no-liveness` and `show --no-liveness` | `--version`; `list --no-liveness --status launching --status live --status parked --status tearing_down --status torn_down --since <D>d --json`; `show <agent_id> --no-liveness --json` |
+| `review-run` | `harness.review_run_cmd` (new, default `review-run`) | `MIN_RR`: the review-run release whose `schemas/cli/list.json` is pinned under `tests/schemas/review-run/` (0.24.0 when this was written; the implementing PR records the exact value in design.md, Uses) | `--version`; `list --since <D>d --limit 10000 --json` |
+
+`<D>` is `window_days(retention.sessions)`, the window of the claude-session capture. Neither sibling is called by any other command for enrichment: `sessions`, `show`, `usage`, `export`, `prune` and `rollup` read the store only; `validate` runs a source's `--version` only under `--probe` (see `validate` below). The `--no-liveness` reads are agent-spawn's documented side-effect-free reads (its interface, Read without liveness: no liveness check, no lower-tool call, no write to its state, no log line); review-run's `list` "does not refresh runs" (its interface, `list`), and whether its first use creates review-run's state directory is an unverified point (design.md, Record enrichment, Live verification).
+
+### Collection
+
+When `ingest` runs its harness step (`harness.enabled` is not `off`, no `--no-harness`, no `--dry-run`, no `--session`, the lease was taken), it collects the sources listed in `harness.records` after the claude-session capture, still holding the ingest lease and inside the same run budget, `agent-spawn` first, then `review-run`. It does so whether or not claude-session was usable in this run. `ingest --session` (the hook path) never collects records: its 15 s budget belongs to the snapshot, and the next full ingest collects them. A collection never changes the exit code of `ingest`, also with `harness.enabled: on` (which concerns claude-session only).
+
+Collection (copy):
+
+```text
+collect(source):                                   # once per source in harness.records, in the order agent-spawn, review-run
+  remaining = deadline - now_monotonic; remaining < 1 s: state skipped; stop
+  v = run(cmd, "--version")                        # min(10 s, remaining); stdout cap 64 KiB
+  program not found: state absent; stop
+  call failed (non-zero exit, timeout, signal): state failed; stop
+  first line not "<source> X.Y.Z", 0.0.0, or below the floor: state too_old; stop
+  agent-spawn:
+    L = run(cmd, "list", "--no-liveness", "--status", s... (all five), "--since", f"{D}d", "--json")   # min(60 s, remaining); cap 16 MiB
+    non-zero exit, over the cap, not one strict JSON object with an "agents" array: state failed; stop
+    each entry: agent_id matches ^ag-[a-z2-7]{8}$ and updated is a timestamp no more than 1 day after the run's clock,
+        else errors += 1 and the entry is dropped; an agent_id listed twice keeps its newest updated
+    todo = [e for e in L if e.agent_id not in agent_records or instant(e.updated) > agent_records[e.agent_id].updated_at]
+    for e in sorted(todo, key=(updated, agent_id), reverse=True)[:500]:
+        remaining < 1 s: state partial; stop
+        S, rc = run(cmd, "show", e.agent_id, "--no-liveness", "--json")   # min(30 s, remaining); cap 1 MiB
+        rc == 10: continue (deleted since the list)
+        rc != 0, unparseable, S.agent.agent_id != e.agent_id, or any kept field out of grammar: errors += 1; continue
+        upsert_agent_record(S)                     # one short transaction: the agent row and its run rows; newer updated only
+  review-run:
+    L = run(cmd, "list", "--since", f"{D}d", "--limit", "10000", "--json")                              # min(60 s, remaining); cap 16 MiB
+    non-zero exit, over the cap, not one strict JSON object with a "runs" array: state failed; stop
+    L.truncated is true: warning records_truncated: review-run (the newest 10000 runs are used)
+    each entry: run_id matches ^rr-[a-z2-7]{8}$ and every kept field is in grammar, else errors += 1 and the entry is dropped;
+        a run_id listed twice: the second is an error and is dropped
+    upsert the entries in transactions of at most 500 rows, checking remaining >= 1 s before each (else state partial; stop);
+        a row is written when it is new or any stored column differs (review-run's terminal runs never change)
+  no stop reached: state ok (partial keeps what was written)
+  on every path above ("stop" included): write meta records.<source> = {state, checked_at: now, last_ok_at: now when state is ok
+      else the stored value, version: the parsed version or null} in one short transaction
+```
+
+- Every document is parsed strictly (`strict_loads`: no duplicate keys, no `NaN`, nesting bounded by the parser), an unknown member is ignored (a sibling may add fields) and a missing kept member is an error. The ids, tokens, timestamps and numbers kept are checked against their grammar before anything is stored; nothing a sibling printed is echoed on stdout, stderr, in a warning or in the log.
+- An agent id taken from a `list` document reaches argv only after it matched `^ag-[a-z2-7]{8}$`; no other value from a sibling document reaches argv or the environment.
+- A source that is skipped, partial or failed leaves its stored rows as they were and is tried again by the next ingest; nothing is skipped for good, because an agent row is replaced only by a strictly newer `updated` and a review row whenever it differs.
+- `upsert_agent_record` and the review batches are short transactions that never need the ingest lease (they are idempotent and newer-only), like `upsert_harness_run`; they run while the ingest holds it.
+
+### What is stored
+
+Only ids, closed or token states, timestamps, counts and costs; no name, prompt, path, label, summary, reason text or artifact of either sibling (Data model in design.md, migration 4300).
+
+| Row | Kept from the sibling document |
+|---|---|
+| `agent_records` (one per agent id) | From `show --no-liveness` `agent`: `agent_id`, `csession_id`, `status`, `kind`, `run_kind`, `mode`, `placement`, `park_reason`, `needs_attention`, `last_outcome`, `last_end_reason`, `run` (the current or last run number), `forked_from`, `ephemeral`, `created`, `updated`, `torn_down_at` |
+| `agent_record_runs` (at most the 64 highest run numbers per agent) | From `show --no-liveness` `runs[]`: `run`, `csession_id`, `run_kind`, `mode`, `promoted`, `auto_resumed`, `adopted_at`, `ended_at`, and from its `outcome` (null while the run is live or pending): `claude_session_id` (agent-spawn's "latest captured Claude Code session id" of that run), `outcome`, `end_reason`, `exit_code`, `cost_usd` |
+| `review_records` (one per run id) | From `list` `runs[]`: `run_id`, `agent_id`, `csession_id`, `state`, `phase`, `reason`, `exit_code`, `mode`, `skill`, `repo`, `pr`, `previous_run`, `created_at`, `escalated_at`, `finished_at`, `teardown`, `warnings` (closed codes), and from `summary` (null until stored): `verdict`, `risk`, `severity_counts`, `coverage_status` |
+
+Grammar of what is kept: ids by their grammars (`^ag-[a-z2-7]{8}$`, `^cs-[a-z2-7]{8}$`, `^rr-[a-z2-7]{8}$`, the lowercase UUID for `claude_session_id`); every state, kind, mode, placement, outcome, reason, verdict, risk, status and warning value as a lowercase token `^[a-z][a-z0-9_-]{0,63}$` owned by its tool, not an enum here (a sibling may add values); `last_end_reason` and `end_reason` as `^[a-z][a-z0-9_-]{0,127}$`; integers in range (`run` 1 to 1000000, `exit_code` 0 to 255, severity counts 0 to 2^31); `cost_usd` finite and non-negative; times as ISO 8601 instants with `Z` or an offset, stored as epoch milliseconds. `skill` must match review-run's `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, `repo` its repo-id grammar (at most 255 characters) and `pr` its `host/<project path>#N` grammar (at most 266 characters); these three are untrusted text, checked by grammar, never used to decide anything and sanitized (`one_line`) in human output. An entry with any kept value out of grammar is dropped whole and counted in `errors`. `ephemeral`, `promoted` and `auto_resumed` are booleans. `meta` holds `records.agent-spawn` and `records.review-run`: compact JSON `{"state": <collection state>, "checked_at": ms, "last_ok_at": ms or null, "version": "X.Y.Z" or null}`.
+
+### The join
+
+The join happens at query time, so the order of transcript reads, claude-session captures and record collections does not matter (copy):
+
+```text
+records(S) for a session S (S.session_id is its transcript file name), with h = S.harness (Harness enrichment) or null:
+  agents(S) = agent_records a where
+        some agent_record_runs r of a has r.claude_session_id = S.session_id            # via session_id: agent-spawn recorded it
+     or (h is not null and a.csession_id = h.csession_id)                               # via csession_id: claude-session recorded it
+  agent = the newest updated_at, then the smallest agent_id; agent_spawn.matches = |agents(S)|
+  agent_spawn.via = session_id, csession_id or both (how the chosen agent matched)
+  K = {h.csession_id, agent.csession_id} without nulls
+  reviews(S) = review_records v where (agent is not null and v.agent_id = agent.agent_id) or v.csession_id in K
+  review = the newest created_at, then the smallest run_id; review_run.matches = |reviews(S)|
+  review_run.via = agent_id, csession_id or both
+  a slot with no match: state unmatched when meta records.<source>.last_ok_at is set, else not_collected
+no path, directory name, working directory, project, label, agent name, prompt, repo or pr is ever compared
+```
+
+- `via` makes the evidence explicit. The direct link (`session_id`) survives claude-session's `forget`, which agent-spawn's `teardown` runs, so a review session whose claude-session snapshot was never captured is still joined; the `csession_id` link also covers a transcript whose Claude Code session id changed inside a run (agent-spawn keeps only the latest id of a run, claude-session keeps them all).
+- A transcript that matches nothing is a plain session; both slots say why (`unmatched` or `not_collected`) and `store.records` says how fresh the collection is.
+- Labels are not used: claude-session's labels of an agent's session carry `agent=<agent_id>` (agent-spawn adds it), but a label is an unauthenticated hint and D8 joins on recorded ids only.
+
+### Outputs
+
+The Session object (every command that prints it: `sessions`, `show`, `export sessions`) gains `records`, always printed from the release that adds it (optional in the schema; a reader treats a missing key as both slots `not_collected`):
+
+```json
+{
+  "records": {
+    "agent_spawn": {
+      "state": "matched", "via": "both", "matches": 1,
+      "record": {
+        "agent_id": "ag-abcdefgh", "csession_id": "cs-ijklmnop", "status": "torn_down", "kind": "review", "run_kind": "review",
+        "mode": "headless", "placement": null, "park_reason": "done", "needs_attention": null, "last_outcome": "done",
+        "last_end_reason": null, "run": 2, "forked_from": null, "ephemeral": false,
+        "created_at": "2026-11-20T09:00:00.000Z", "updated_at": "2026-11-20T09:14:02.000Z", "torn_down_at": "2026-11-20T09:14:02.000Z",
+        "runs": [
+          {"run": 2, "csession_id": "cs-ijklmnop", "claude_session_id": "0b9a3c1e-4d5f-4a6b-8c7d-9e0f1a2b3c4d", "run_kind": "review",
+           "mode": "headless", "promoted": false, "auto_resumed": true, "adopted_at": "2026-11-20T09:10:30.000Z",
+           "ended_at": "2026-11-20T09:13:58.000Z", "outcome": "done", "end_reason": null, "exit_code": 0, "cost_usd": 0.0412}
+        ],
+        "run_count": 2,
+        "source": "agent-spawn"
+      }
+    },
+    "review_run": {
+      "state": "matched", "via": "both", "matches": 1,
+      "record": {
+        "run_id": "rr-qrstuvwx", "agent_id": "ag-abcdefgh", "csession_id": "cs-ijklmnop", "state": "done", "phase": null,
+        "reason": null, "exit_code": 0, "mode": "headless", "skill": "review-run:review-pr", "repo": "git.example.com/team/app",
+        "pr": "git.example.com/team/app#42", "previous_run": null, "verdict": "comment", "risk": "low",
+        "severity_counts": {"blocker": 0, "major": 1, "minor": 2, "nit": 0, "info": 1, "unspecified": 0},
+        "coverage_status": "full", "teardown": "done", "warnings": [],
+        "created_at": "2026-11-20T09:00:00.000Z", "escalated_at": null, "finished_at": "2026-11-20T09:14:01.000Z",
+        "source": "review-run"
+      }
+    }
+  }
+}
+```
+
+- A slot is `{state, via, matches, record}`: `state` is `matched`, `unmatched` or `not_collected`; `via` and `record` are null and `matches` is 0 unless `matched`.
+- The agent record's `runs` holds only the stored runs whose `claude_session_id` is this session's id (empty when the agent matched only through `csession_id`), oldest first; `run_count` is the number of runs stored for the agent (at most 64). `cost_usd` of a run is claude-session's cost of that run as agent-spawn relays it (null for an interactive run), shown as given and never added to `cost`, like `harness.cost_usd`.
+- `verdict` and `risk` are the review session's own claims as review-run stored them; `skill`, `repo` and `pr` are untrusted text. `severity_counts` keeps review-run's six keys and is null when review-run's `summary` is null.
+- `store` of `sessions` and `show` gains `records` (optional in the schema): `{"agent_spawn": {"state", "checked_at", "last_ok_at"}, "review_run": {...}}`, the last stored collection of each source (`state` one of `skipped`, `absent`, `too_old`, `failed`, `partial`, `ok`; `state` and both times null when it never ran), so a reader can tell a stale collection from a real non-match. `export sessions` lines carry `records` but no `store`.
+- `show` human output adds at most two lines after the harness line, `agent-spawn: <agent_id> <status> (<park_reason or ->) via <via>` and `review-run: <run_id> <state> <verdict or -> <repo>` (sanitized once with `one_line`); `sessions` human output is unchanged.
+- `usage --by` gains two dimensions: `review_repo` (the matched review record's `repo`) and `review_state` (its `state`). A session without a matched review record contributes to the row whose key entry is null. Each is one value per session, so rows never overlap; they combine with any other dimension (at most two), fold rolled-up totals exactly like `kind` (Counting rules 9) and follow the order rule of `usage` (they are not time dimensions). `reported_usd` is not nulled by them (they do not split a session).
+- The digest, the retro key, the manifest, the artifact and the bundled skill do not change in 1.x: records are not digest items (design.md, D27), so an unchanged set of sessions keeps its retro key.
+- No new Session filter in 1.x (`--label`, `--kind` and `--outcome` keep reading the harness snapshot).
+
+`ingest --json` gains `records` (optional in the schema; always printed from the release): `{"agent_spawn": {"state", "listed", "captured", "errors"}, "review_run": {...}}`. `state` is `off` (the source is not in `harness.records`), `not_run` (this ingest has no harness step: `--dry-run`, `--no-harness`, `--session`, `harness.enabled: off` or `already_running`), `skipped`, `absent`, `too_old`, `failed`, `partial` or `ok`; `listed` counts the valid entries of the list document, `captured` the rows written (agents or runs) and `errors` the dropped entries and failed `show` calls (a failed `--version` or `list` is the state, not an error count). A source in `harness.records` that ends `absent`, `too_old` or `failed` adds the warning `records_unusable: <source>: <state>`; `skipped` and `partial` add `records_capture_skipped: <source>` and `records_capture_partial: <source>`.
+
+### Retention, prune and validate
+
+- `prune` removes `agent_records` rows whose own `updated_at` is older than `retention.sessions`, with their `agent_record_runs` rows, and `review_records` rows whose `coalesce(finished_at, escalated_at, created_at)` is older than `retention.sessions`, right after `harness_runs` (Retention). A record lives by its own age, never by the age of a session it joins, and never by its sibling's retention (agent-spawn deletes tombstones after `tombstone_days`, review-run prunes terminal runs after its `retention`; the copies here outlive both, which is the point). `prune.tables` gains `agent_records` (the agent rows; their run rows go with them) and `review_records` (optional; a reader treats a missing key as 0). `rollup` does not touch record rows.
+- `validate` runs no record-source program without `--probe`. It warns `records_unusable` (a new value of its closed warning set) when a source listed in `harness.records` has a stored `meta records.<source>` whose `state` is `absent`, `too_old` or `failed` (read from the store, nothing executed). With `--probe` and a non-empty `harness.records` it adds the check `probe_records`: each listed source's `--version` (10 s) must start and be at least its floor, else `probe_failed`; with an empty `harness.records` the check passes and runs nothing; under an unsafe config it is `config_unsafe` and runs nothing (as the other probes).
+- `harness.review_run_cmd` is an exec-bearing key, like `harness.claude_session_cmd` and `harness.agent_spawn_cmd`: under an unsafe config `ingest` refuses (exit 20 `config_unsafe`, as today) and `validate` honors none of them.
+
+### Schema changes
+
+Each is additive: a new optional property, a new enum value, a new pattern alternative or a new key; no existing field changes meaning. The schema files change in the same PR as the code (the parity tests pin them to the code), as for the interactive retro (design.md, I11):
+
+```text
+schemas/defs.json   + $defs/record_agent: the agent record object above (additionalProperties false; every member required; tokens as
+                        {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"} or null; agent_id and forked_from written inline as
+                        ^ag-[a-z2-7]{8}$ because $defs/agent_id is the transcript-agent grammar; runs: array of $defs/record_agent_run, maxItems 64;
+                        run_count integer 0..64; source const "agent-spawn")
+                    + $defs/record_agent_run: the run item above (claude_session_id: $defs/session_id or null; cost_usd number >= 0 or null)
+                    + $defs/record_review: the review record object above (run_id and previous_run inline ^rr-[a-z2-7]{8}$; skill, repo, pr with
+                        x-untrusted true and the maxLength values of What is stored; severity_counts: object of the six integer keys or null;
+                        warnings: array of tokens, maxItems 16; source const "review-run")
+                    + $defs/record_slot: {state: enum [matched, unmatched, not_collected], via: enum [session_id, csession_id, agent_id, both] or null,
+                        matches: integer >= 0, record: object or null}, with an allOf: state matched requires via and record non-null
+                    $defs/session: + "records": {"type": "object", "properties": {"agent_spawn": record_slot with record $defs/record_agent,
+                        "review_run": record_slot with record $defs/record_review}, "required": [both], "additionalProperties": false}
+                        (optional; always printed; the required list of $defs/session is unchanged)
+                    $defs/store_fresh: + "records": {"agent_spawn": {state: collection state or null, checked_at: timestamp or null,
+                        last_ok_at: timestamp or null}, "review_run": the same} (optional)
+                    $defs/prune_tables: + "agent_records", "review_records" (integer >= 0; optional properties)
+schemas/cli/sessions.json, show.json, export-sessions.json   pick up records through $ref (no change of their own)
+schemas/cli/usage.json      by item pattern: + review_repo|review_state among the alternatives
+schemas/cli/ingest.json     + "records": {"agent_spawn": {state: enum [off, not_run, skipped, absent, too_old, failed, partial, ok],
+                                listed, captured, errors: integer >= 0}, "review_run": the same} (optional; the required list is unchanged)
+schemas/cli/validate.json   checks.name enum + "probe_records"; warnings enum + "records_unusable"
+schemas/cli/prune.json      tables: refs $defs/prune_tables: no change of its own
+schemas/config.json         harness: + "records": {"type": "array", "items": {"enum": ["agent-spawn", "review-run"]}, "uniqueItems": true,
+                                "maxItems": 2, "default": []}
+                            harness: + "review_run_cmd": the shape of claude_session_cmd, default "review-run"
+schemas/log.json            unchanged (the ingest entry does not carry record counts)
+```
+
+Exit codes: none added and none changed. Error envelope: unchanged (no record source ever produces an error envelope).
 
 ## Digest
 
@@ -1546,7 +1732,7 @@ Schemas live in [`schemas/cli/`](../schemas/cli/), the slot schemas in [`schemas
 
 The schemas hold the field lists; this section keeps only rules a schema cannot express.
 
-- **Session object.** `project` is the first non-empty `cwd` of the main file (capped at 4096); when none, the project directory name with flag `project_from_dir`. `entrypoint` is `cli` mapped to `interactive`, a value starting `sdk-` to `headless`, anything else or missing to `unknown`, from the first line that has the key; `version` is the last seen. `harness` is null or the snapshot (`run` and `updated_at` included; `kind` is the launch kind; `labels` is an array of `key=value` strings; `outcome` and `end_reason` are lowercase tokens owned by claude-session, not enums here; `cost_usd` is claude-session's cost of that run, never added to `cost`; `source` is always `harness`). Counters include agents; `tokens` is the main agent's with `tokens.subagents` separate; `cost` includes agents. Aggregation: a `usage` or totals `active_seconds` is null when every contributing session's is null; `ended_at >= started_at` holds by construction; `tool_errors` may exceed `tool_calls` (an error whose call sits in a file that was pruned or never read).
+- **Session object.** `project` is the first non-empty `cwd` of the main file (capped at 4096); when none, the project directory name with flag `project_from_dir`. `entrypoint` is `cli` mapped to `interactive`, a value starting `sdk-` to `headless`, anything else or missing to `unknown`, from the first line that has the key; `version` is the last seen. `harness` is null or the snapshot (`run` and `updated_at` included; `kind` is the launch kind; `labels` is an array of `key=value` strings; `outcome` and `end_reason` are lowercase tokens owned by claude-session, not enums here; `cost_usd` is claude-session's cost of that run, never added to `cost`; `source` is always `harness`). From the 1.x release of Record enrichment the object also carries `records` (two slots, `agent_spawn` and `review_run`; see Record enrichment, Outputs). Counters include agents; `tokens` is the main agent's with `tokens.subagents` separate; `cost` includes agents. Aggregation: a `usage` or totals `active_seconds` is null when every contributing session's is null; `ended_at >= started_at` holds by construction; `tool_errors` may exceed `tool_calls` (an error whose call sits in a file that was pruned or never read).
 - **Retro object.** `key` is computed as in Retro lifecycle (Key). `key` and `coverage` are set when the row is inserted (Order of checks step 13) and are never null. `csession_id`, `cost_usd`, `num_turns`, `outcome`, `sandbox_active`, `cleanup`, `summary`, `model` and `finished_at` are nullable. `scope` is descriptive: `{sessions, labels, project, since, until, kind, outcome}` as given, with `sessions` resolved to full ids, `since` and `until` kept as typed (a duration stays a duration) and the resolved times in `scope_resolved: {since, until}`. `counts` is `{sessions, skipped, over_cap, items, findings, candidates}`. `metrics` maps metric ids (`s1.tool_calls`, `total.denials`) to numbers. A metric whose value is null has no key (a finding may still cite it as evidence: check 7 accepts every metric id of the digest); a reader treats a missing key as null. `estimated_usd` is stored rounded half up to 4 decimals, as the digest shows it. `dropped` is `{findings, candidates}`. `skipped` rows are `{session_id, reason}` with reason `live`, `transcript_missing`, `transcript_changed` or `empty` (at most 1000 rows; `counts.skipped` is the total; candidates never reached are in `counts.over_cap`). `sessions` is `[{ref, session_id, csession_id}]` (the kept sessions, `csession_id` from the harness snapshot or null), kept for the retro's life. `cleanup` is the `retro_sessions` row's state (`pending`, `done`, `incomplete`, `skipped`), null when the retro never got a csession id. `warnings` is a closed set: `transcripts_kept`, `recovery_skipped`, `ingest_busy`. `redacted` counts redactions in model text. `outcome` is a lowercase token from claude-session. `reason` and `state` are coupled (see the schema `allOf`): non-final states carry null; `done` null with a non-null `summary`; `failed` a failure reason; `escalated` `hook_escalated`, `session_blocked` or `session_needs_input`; `canceled` `interrupted` or `hook_vetoed`. `superseded` is optional: printed by `retro show` and `export retros`; `retro run` does not print it (a reader accepts it). True when a later `done` retro with the same key exists (only a `done` retro with an artifact row and a valid summary counts).
 - **Untrusted fields.** Fields that carry transcript or model text are marked `x-untrusted` in the schemas: Retro `summary`, finding `title` and `detail`, candidate `target_hint` and `proposal`, harness `labels`, `skill` and `repo`, session `project`, `version`, agent `agent_type`, model names, usage keys, ingest `warnings` and the `retro show` `digest`. A consumer must treat all of them as untrusted.
 - **Display.** Every non-JSON output passes every string that is not one of the tool's own constants through the sanitizer at print time: every field marked `x-untrusted`, every path, model, tool and label value, every `warnings` string, and every error message, hint and detail (stderr included). `--json` output is ASCII (`ensure_ascii=True`), so control and bidi characters are escaped.
@@ -1612,7 +1798,9 @@ Loading rules. `--config PATH` names the one file and reads no drop-ins; the fil
 | `ingest.fail_threshold` | `3` | Consecutive failed full ingests before `ingest_failing` |
 | `harness.enabled` | `auto` | `auto` (use claude-session when installed), `on` (a missing claude-session makes `ingest` exit 12 `claude_session_missing` and `validate` fail the check), `off` |
 | `harness.claude_session_cmd` | `claude-session` | Binding A command name |
-| `harness.agent_spawn_cmd` | `agent-spawn` | Binding A command name of agent-spawn, used only by `retro run --mode interactive` and by the cleanup of its agents (Interactive retro); an exec-bearing key like `harness.claude_session_cmd` |
+| `harness.agent_spawn_cmd` | `agent-spawn` | Binding A command name of agent-spawn, used only by `retro run --mode interactive` and by the cleanup of its agents (Interactive retro); an exec-bearing key like `harness.claude_session_cmd`; from the 1.x release of Record enrichment also by `ingest` when `harness.records` lists `agent-spawn` |
+| `harness.records` | `[]` | 1.x, Record enrichment: the record sources `ingest` collects, a subset of `agent-spawn` and `review-run`; empty means no record collection |
+| `harness.review_run_cmd` | `review-run` | 1.x, Record enrichment: Binding A command name of review-run, used only by `ingest` when `harness.records` lists `review-run` and by `validate --probe`; an exec-bearing key like `harness.claude_session_cmd` |
 | `prices` | bundled, with `as_of` | USD per million tokens per model |
 | `cost.mismatch_margin` | `0.10` | Fraction for the `cost_mismatch` flag |
 | `retention.sessions` | `400d` | Sessions, agents, events, harness runs (also the window of the harness capture) |
@@ -1699,6 +1887,8 @@ when rollup.enabled is true, the rollup pass runs after session retention under 
 ingest skips a file of a pruned session unless its mtime > pruned_at (then it is read from the start as a new session)
 pruned_sessions rows older than 2 x retention.sessions are removed
 harness_runs rows with their own updated_at < now - retention.sessions are removed (not the session age)
+agent_records rows with their own updated_at < now - retention.sessions are removed with their agent_record_runs rows (1.x, Record enrichment)
+review_records rows with coalesce(finished_at, escalated_at, created_at) < now - retention.sessions are removed (1.x, Record enrichment)
 prune retros with created_at < now - retention.retros, only in a final state (with their retro_artifacts row and digest)
 retro_sessions rows are removed when cleanup is done, incomplete or skipped AND (no transcript root holds the row's project_dir
     (lexists, checked at prune) OR created_at < now - 400 days) AND (cleanup is not skipped OR no pending retro_agents row has its csession_id)
@@ -1729,7 +1919,7 @@ retro_sessions: project_dir is looked up by name, one path component, below ever
     present); a root that cannot be examined (other than missing) keeps every row younger than 400 days
 log: entries with ts below the cutoff go; a line that is not a dated entry (a torn line) is kept byte for byte
 a files row goes with the session's last event only when no event, rolled-up row, agent or session refers to it
-order of a real run: sessions (ingest lease), the rollup pass when enabled (same lease), harness_runs, retros and digests, retro_starts, retro_sessions, retro_agents, log rewrite, the prune log
+order of a real run: sessions (ingest lease), the rollup pass when enabled (same lease), harness_runs, agent_records and review_records (1.x), retros and digests, retro_starts, retro_sessions, retro_agents, log rewrite, the prune log
     entry, wal_checkpoint(TRUNCATE) (a busy checkpoint is exit 12 retryable; it is also attempted when a step failed)
 ```
 
@@ -1784,6 +1974,7 @@ Linux and WSL (Ubuntu) are tested. macOS is expected to work: the roots, `flock`
 
 ## Residual risks
 
+- Record enrichment (1.x, opt-in): a same-user process that controls the program named by `harness.agent_spawn_cmd` or `harness.review_run_cmd`, or that can write agent-spawn's or review-run's state, chooses the records the tool stores, within their grammars and caps, and so what `show` prints and how `usage --by review_repo|review_state` groups sessions; a forged agent record whose run names a victim session's Claude Code session id joins that session. Records never reach the digest, the retro key or any decision, so they cannot change a retro or its confinement; they are hints of the same standing as harness labels, and `via` shows which recorded id produced each match.
 - Redaction is best effort; a secret in a shape the patterns do not know can reach the digest. The sandbox (no network, no write beyond the artifact) limits what a leaked value can do inside the session. claude-session's artifact check catches only literal values of its own `claude_auth_env` and `secret_env` (8 characters or more); session-audit redacts the artifact text again before storing, which is still best effort.
 - Findings are model opinions about untrusted text. Evidence references prove only that the cited item exists in the digest, not that the finding is right. Runs of the same digest vary. Identity echoes, the marker and evidence references are integrity checks against mistakes; an injected session can satisfy all of them.
 - Claude Code's own bundled skills remain loadable through `Skill` (claude-session: `Skill(...)` rules do not restrict skills); `--tools Read Write Bash Skill` removes the tools a skill would need to act, and the live test lists the offered tools and skills of a retro session.
