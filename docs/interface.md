@@ -539,7 +539,7 @@ section_sha256 is computed over the section lines between the two fence lines (S
 
 **Metrics.** The metric names are `tool_calls`, `tool_errors`, `denials`, `interruptions`, `compactions`, `agents`, `active_seconds`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `estimated_usd`; `total.<name>` is the sum over kept sessions.
 
-**Items**, per session, in time order: `prompt` (the user's prompt, cut to `digest.prompt_chars`, default 500), `assistant` (cut to `digest.assistant_chars`, default 300), `tool_call` (tool name plus a one-line argument summary, below), `tool_error`, `denial`, `interruption` and `rejection` (text only for these: cut to `digest.error_chars`, default 300), `compaction`, `subagent` (a summary item with the agent type, tool counts and tokens). Successful tool output is never included, only its byte size. The manifest `items` lists only kept items. Item sources, times and turns are (copy):
+**Items**, per session, in time order: `prompt` (the user's prompt, cut to `digest.prompt_chars`, default 500), `assistant` (cut to `digest.assistant_chars`, default 300), `tool_call` (tool name plus a one-line argument summary, below), `tool_error`, `denial`, `interruption` and `rejection` (text only for these: cut to `digest.error_chars`, default 300), `compaction`, `subagent` (a summary item with the agent type, tool counts and tokens), and, from `DIGEST_FORMAT` 4, `turn` (the counts of one turn, computed from the store), `outcome` (the session's harness outcome, from the stored snapshot) and `agent_error` (a subagent's tool error, denial, rejection or interruption text, read from its transcript); the three are defined under Format 4 items. Successful tool output is never included, only its byte size. The manifest `items` lists only kept items. Item sources, times and turns are (copy):
 
 ```text
 items come from the session's main file; each agent adds one subagent item at its parent tool call's time:
@@ -563,15 +563,100 @@ turns: items before the first prompt form turn 0; each prompt item starts a turn
 
 Item details (conservative readings the implementation fixes): a `tool_error` item exists for every error `tool_result` block and takes that block's text; a `denial` or `rejection` item takes the text of the first error `tool_result` block (`is_error` JSON true), empty when there is none (a successful result's output is never used); a denial line with `toolDenialKind: user-rejected` gives a `rejection` item instead of a `denial` item; an `interruption` item takes the line's text; a denial, rejection or interruption line is never also a prompt; a `compaction` item has no text. A `tool_call` item reads as the tool name, then its summary (every summary is cut to `digest.arg_chars`). The assistant text blocks of one message id are joined while no item of another message intervenes between them. An agent whose parent call is not in the main file, or that has none, has a `subagent` item with time `-` placed after every other item; several agents of one parent call all sit at that call's time. Sessions with more than 1,000 agents get `subagent` items only for the first 1,000 (by tokens descending, then agent id, as in `sessions show`); the `agents` metric still counts all. A turn is the prompts before an item by line offset; a turn costs the tokens of its counted messages and a turn of cost 0 is never one of the three most expensive. The `tokens` metrics are the main agent's (Counting rules 8), the other counters include agents.
 
+**Format 4 items.** `turn`, `outcome` and `agent_error` are built from data the tool already holds: `turn` and `outcome` from the same read snapshot of the store as the metrics (no transcript byte is read for them), `agent_error` from a bounded read of subagent transcripts through the same safe reader and freshness checks as the main file. The store gains no column and no text. A control character becomes an 8-byte `<U+XXXX>` marker, so an item can be up to about 8 times its character cap in bytes (a NUL-filled 128-character skill is about 1 KB); the budget counts rendered bytes. Their sources and text are (copy):
+
+```text
+turn: one item per turn that starts with a prompt item (turn 0 has none), unless all six values below are 0 or null
+  range   = [the prompt's line offset, the next prompt's line offset) of the main file (as for turn cost, Items)
+  counted = counted events of the session's main file with agent_id null and line_offset in range
+  tokens         = input + output + cache_read + cache_write of counted message events (the turn cost of Items)
+  tool_calls     = count of counted tool_call events;  tool_errors = count of counted tool_error events
+  active_seconds = sum of counted turn events' seconds, in the metrics' seconds format; "null" when there is none
+  agents         = agents with a subagent item whose parent call lies in range;  agent_tokens = the sum of their
+                   input + output + cache_read + cache_write (as the subagent item's tokens)
+  text  = "tokens=<n> agent_tokens=<n> agents=<n> tool_calls=<n> tool_errors=<n> active_seconds=<s|null>"
+  time  = the prompt item's time; order: directly after its prompt item (before any other item of the prompt's line)
+  turn  = the turn it summarizes (so a turn item of a hot turn has priority 1, Budget)
+outcome: one item per session that has a harness snapshot (session.harness of Harness enrichment), none otherwise
+  text  = "kind=<k> outcome=<o> end_reason=<r> turns=<n> skill=<s>"
+          k, o, r, s: the snapshot's kind, outcome, end_reason and skill, each through digest_text with cap 128,
+          then leading and trailing spaces removed; when that is empty k is "unknown" and o, r and s are "-"
+          (as Snapshot.shown_kind gives "unknown" for a null kind), otherwise every remaining run of spaces is
+          replaced by one "_"; n: the snapshot's num_turns, "-" when null
+  time  = "-"; order: after every other item of the session (also after subagent items with no parent call time)
+  turn  = none; labels, repo, cost_usd, run and updated_at of the snapshot are never shown
+agent_error: from the subagent transcripts, only of agents that have a subagent item (the first 1,000, Item details)
+          and whose stored counters have tool_errors + denials + interruptions > 0 (a rejection is counted as a
+          denial in the stored counters); no other agent file is opened. An agent whose errors are all uncounted
+          copies gets no agent_error item
+  read    = the agent's stored file row (agents.file_id joined to files, as _Run.live does; AgentValues has no
+            file id; a null file_id or a missing row is unread), opened with Discovery.open and checked like the main file (Freshness:
+            identity, head and tail hashes, read only up to the stored offset, no line straddling it), parsed with
+            the same digest parser as the main file (agent mode: no cost-state line counts)
+  sources = the denial, rejection and interruption items of that file, and every tool_error item that is not the
+            companion of a denial or rejection (a denial or rejection line also produces a tool_error item with
+            the same text; the companion is not taken, the denial or rejection item carries the same text), with
+            the text rules of Item details (a successful result's output is never used); prompts, assistant text,
+            tool calls and compactions of agent files are never items. The caps below then count failures
+  caps    = per agent the first 5 in file order (line offset, then block); per session at most 20, taking agents in
+            the subagent item order (tokens descending, then agent id); applied before numbering, never by the budget
+  reads   = bounded cost: agents are tried in subagent item order and at most 50 agent files are opened per session
+            (an unreadable file counts); an agent not tried gets neither items nor a marker, because the
+            cap is a source cap; an agent file's read stops after its 5th agent_error item, and no more files are
+            tried once 20 items are collected for the session; pass 2 stops at the same point; the 50-open cap
+            counts opens per session across all passes and restarts; a restart reuses pass 1's tried set (an
+            agent marked unread keeps its slot and no agent that pass 1 did not try is opened); at most 2
+            restarts per session, after which every agent whose file still differs is marked unread without
+            another restart
+  text  = "<agent_type> <source> <text>": agent_type through digest_text with cap 128, leading and trailing spaces
+          removed, "unknown" when empty after that (null included), otherwise every remaining run of spaces
+          replaced by one "_"; source is the fixed word tool_error, denial, rejection or interruption, so it
+          follows the agent_type token and cannot be forged; text through digest_text with cap
+          digest.error_chars, then leading and trailing spaces removed, its internal spaces kept (it is the last
+          field after a fixed source word, so it cannot forge a field); when empty after that the line ends after
+          <source> with no trailing space
+  time  = the line's ts, else the agent file's last usable timestamp so far (Counting rules 3), else the time of
+          its subagent item
+  order: merged with the other items by time; at an equal time after every main-file item of that time; among
+          agent_error items of an equal time by subagent item order, then line offset, then block; an item whose
+          time is "-" sits directly after its subagent item, in file order
+  unread: an agent file that is selected but has no file row (or a null file_id), cannot be opened, changed,
+          has files.rereading set on its row, or straddles its offset gives no agent_error item, and its subagent
+          item text ends with " transcript=unread"; the session is not skipped for it (only the main file decides
+          transcript_missing and transcript_changed; a main file with files.rereading set keeps transcript_changed)
+  pass 2: a selected agent file that no longer gives exactly the items of pass 1 restarts the build of that session
+          with that agent marked unread (no agent_error items, transcript=unread), at most once per agent and
+          within the restart bound of reads (at most 2 per session); only a main-file change restarts the
+          build without the session (transcript_changed)
+names and numbers: every value that comes from a transcript, a meta file or a snapshot goes through digest_text
+  (Text pipeline), then leading and trailing spaces are removed; if that is empty the value renders as "-"
+  ("unknown" for an agent_type, and for a null snapshot kind as above), otherwise every remaining run of spaces
+  is replaced by one "_"; so an outcome value, a skill name and an agent_type never contain a space and text
+  that looks like another field ("x outcome=ok") is part of the value. This also applies to the existing
+  subagent item's agent_type (a format 4 rendering change). The agent_error text is the one exception (last
+  field, above). The field names, the "=" signs, the source words, " transcript=unread" and every number
+  are the tool's own text, joined after the pipeline (as the subagent item's counts are), so a redaction pattern
+  never rewrites a count
+```
+
+A `turn`, `outcome` or `agent_error` item is an item like any other: it has an `s<N>.i<NNN>` id numbered in time order before any drop, it is listed in the manifest `items` when kept, it may be cited as evidence, and it lies inside the session's fence and section hash. The `empty` skip is decided without `outcome` items: a session whose only item would be its `outcome` item is skipped `empty`. A session's item counts in `coverage` include the format 4 items. The metric names do not change (a format 4 digest has the same 12 metrics).
+
 **Budget.** A total cap (`digest.max_bytes`, default 200 KB) and a per-session cap (`digest.session_max_bytes`) apply. Per-session header bytes count toward both caps; a session whose header alone exceeds the per-session cap keeps only its header. Items are kept in this priority order (copy):
 
 ```text
-priority(item) = 0 if kind in {tool_error, denial, interruption, rejection}
-               = 1 if item lies in one of the session's 3 most expensive turns
+priority(item) = 0 if kind in {tool_error, denial, interruption, rejection, outcome}
+               = 1 if kind is agent_error, or item lies in one of the session's 3 most expensive turns
+               = 3 if kind is turn (and its turn is not one of the 3 most expensive)
                = 2 otherwise
-turn and turn cost: as defined under Items
-per session: sort items by (priority, newest first); an agent with no parent call time counts as newest; keep while session bytes + rendered size <= digest.session_max_bytes
-total: sort every kept item of every session by (priority, newest first, ref); an agent with no parent call time counts as newest; keep while total + size <= digest.max_bytes
+turn and turn cost: as defined under Items; a turn item lies in the turn it summarizes
+per session: sort items by (priority, newest first); an item with no time at all (an outcome item, an agent with
+    no parent call time, an agent_error whose subagent item has none) counts as newest; keep while session bytes
+    + rendered size <= digest.session_max_bytes
+total: sort every kept item of every session by (priority, newest first, ref); the same items count as newest;
+    keep while total + size <= digest.max_bytes
+per session, "newest first" is the reverse of the time order under Items; in the total cap, "newest first"
+    compares the item's effective time as under Items (an agent_error takes the time its time rule gives it);
+    only an item with no time at all counts as newest, and equal times keep ref order
 render each session's kept items in time order; coverage counts the drops per cap
 ```
 
@@ -635,7 +720,7 @@ Redaction is best effort and documented as such. The retro session is confined (
 **Key.** The key is computed over the digested sessions, never over the scope or the digest bytes (copy):
 
 ```text
-DIGEST_FORMAT = 3                                  # bumped by the tool in every release that changes the digest rendering or the bundled skill
+DIGEST_FORMAT = 4                                  # bumped by the tool in every release that changes the digest rendering or the bundled skill (4: format 4 items)
 def retro_key(kept_sessions, skill, model, mode="headless"):
     # kept_sessions: the sessions that are digested (after every skip), each with its section_sha256
     parts = sorted((s.session_id, s.section_sha256) for s in kept_sessions)
@@ -646,7 +731,7 @@ def retro_key(kept_sessions, skill, model, mode="headless"):
     return sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
 ```
 
-A changed transcript, changed digest settings or a changed redaction list change the key; the scope does not enter it. The mode enters it only for an interactive run, so a stored headless retro never answers `--mode interactive` and a human-steered retro never answers a headless run, while every existing headless key stays as it was. A custom skill that changes does not change the key: use `--again`. A stored `done` retro with the same key is returned without a model call unless `--again`. The dry-run key and the `pre-retro` payload `key` equal the key a real run computes over the same transcript bytes.
+A changed transcript, changed digest settings or a changed redaction list change the key; the scope does not enter it. The mode enters it only for an interactive run, so a stored headless retro never answers `--mode interactive` and a human-steered retro never answers a headless run, while every existing headless key stays as it was. A refreshed harness snapshot changes the key of its session when its `outcome` item text changes. A custom skill that changes does not change the key: use `--again`. A retro stored under an older `DIGEST_FORMAT` keeps its key, stays listed and shown, and is never reused or superseded by a run under the new format (the keys differ), so the first run of a scope after an upgrade that bumps the format is a model run. A stored `done` retro with the same key is returned without a model call unless `--again`. The dry-run key and the `pre-retro` payload `key` equal the key a real run computes over the same transcript bytes.
 
 **Leases.** A retro lease is `(holder_pid, holder_start_time, expires_at)` on the retro row; the ingest lease uses the same rule on `meta` (the row `ingest_lease`; design guide §4.3). The holder renews it every 30 s in its own short transaction while it works, including while it waits for `claude-session` and for hooks (a renewal thread), and a process that took a lease over for recovery renews it the same way until the recovery ends; it expires 120 s after the last renewal (copy):
 
@@ -1290,7 +1375,7 @@ The marker is the single line of `plugin/skills/audit/references/marker.txt` (pa
 **Inputs** under `$CSESSION_DIR/inputs/<run>/`:
 
 - `digest.md`: the fenced digest (Digest).
-- `manifest.json`: `{"retro_id", "run_token", "digest_sha256", "sessions": [{"ref", "csession_id" or null, "items": [ids]}], "coverage": {...}, "limits": {"max_findings", "max_candidates", "text_limits"}, "finding_categories", "target_classes"}` (`schemas/slot/manifest.json`). `coverage` is the object defined in Digest (Budget). `csession_id` is null for a session with no harness match. `items` lists the kept item ids of the session (at most 500 sessions). Every metric name (Digest, Metrics) is valid for every `s<N>` and for `total`; a ref whose value is null is still valid. `text_limits` has `summary`, `title`, `detail`, `target_hint` and `proposal`. `digest_sha256` is the SHA-256 of `digest.md` only (see Digest). The manifest holds ids, counts and enums only; there is no `project`.
+- `manifest.json`: `{"retro_id", "run_token", "digest_sha256", "sessions": [{"ref", "csession_id" or null, "items": [ids]}], "coverage": {...}, "limits": {"max_findings", "max_candidates", "text_limits"}, "finding_categories", "target_classes", "digest_format", "item_kinds"}` (`schemas/slot/manifest.json`). `coverage` is the object defined in Digest (Budget). `digest_format` is the `DIGEST_FORMAT` the digest was built under and `item_kinds` the item kinds that format can hold, in the order of Digest, Items (`prompt`, `assistant`, `tool_call`, `tool_error`, `denial`, `interruption`, `rejection`, `compaction`, `subagent`, `turn`, `outcome`, `agent_error` for format 4), whether or not the digest has an item of each kind; both are written by every tool release from format 4 on and are optional in the schema (a manifest written under format 3 has neither). `csession_id` is null for a session with no harness match. `items` lists the kept item ids of the session (at most 500 sessions). Every metric name (Digest, Metrics) is valid for every `s<N>` and for `total`; a ref whose value is null is still valid. `text_limits` has `summary`, `title`, `detail`, `target_hint` and `proposal`. `digest_sha256` is the SHA-256 of `digest.md` only (see Digest). The manifest holds ids, counts and enums only; there is no `project`.
 
 **Output**: one artifact named `audit.json` in `$CSESSION_DIR/artifacts/`, attached with `claude-session report done --summary-file ... --artifact audit.json`. The skill must use literal absolute paths in the report command and must read its inputs with the Read tool (Bash is denied for anything but the report command).
 
@@ -1604,6 +1689,7 @@ Linux and WSL (Ubuntu) are tested. macOS is expected to work: the roots, `flock`
 - Findings are model opinions about untrusted text. Evidence references prove only that the cited item exists in the digest, not that the finding is right. Runs of the same digest vary. Identity echoes, the marker and evidence references are integrity checks against mistakes; an injected session can satisfy all of them.
 - Claude Code's own bundled skills remain loadable through `Skill` (claude-session: `Skill(...)` rules do not restrict skills); `--tools Read Write Bash Skill` removes the tools a skill would need to act, and the live test lists the offered tools and skills of a retro session.
 - A forged transcript (a same-user process can write into `~/.claude/projects`) can add sessions with chosen counts and chosen text. The store treats every transcript as untrusted data; nothing it holds is an authorization. Every numeric field is validated (finite, non-negative, capped) before it is stored, so a forged line cannot overflow a sum, store infinity or NaN, print invalid JSON, wedge ingest or make a session unprunable; it can still add counts and costs within the caps. The owner order cannot authenticate a copy: a forged copy of an event key with a larger `output_tokens` becomes its owner and moves that event to the forger's session, and one duplicated event in a victim's main file makes that session's `reported_usd` null and hides `cost_mismatch`.
+- An `outcome` digest item repeats the stored snapshot's kind, outcome, end reason, turns and skill (see the next two risks): a hostile claude-session that wins the join chooses that text, within the text pipeline and its caps, and an `agent_error` item carries a subagent's error text, which can hold third-party content like any main-file error; both are inside the fence and are data to the retro session. An agent type and the text of an agent file are attacker-chosen like any transcript text; values are space-free (Format 4 items), so one cannot imitate another field.
 - Harness labels are unauthenticated, and a snapshot is a copy at one moment. Strings copied from claude-session (`skill`, `repo`, labels, kinds) are stored as received, capped, with lone surrogates replaced and nothing else removed (an ESC or NUL character stays in the stored text); they are made safe where they are printed, not where they are stored.
 - A hostile or buggy claude-session, or any same-user process that can run a command named by `claude_session_cmd` or forge its output, can list another run's Claude session id in `claude_session_ids` and pick its own `updated_at`, so it can win the join for that session (the newest `updated_at`) and replace its `kind`, `outcome`, cost and labels, hide it from the default view with the label `owner=self-improve` (labels are only a convenience, never a boundary), pin its own row (a row is replaced only by a newer value, within the 1-day future bound), or push other labels out of the 64 kept. The joined ids are always stored UUIDs, so no hostile id reaches output. The join is a convenience, not a boundary.
 - `remove_run_transcripts` deletes files in Claude Code's store; it removes only the transcript project directory of the tool's own retro session, matched by its exact name, with fd-based checks.

@@ -900,6 +900,23 @@
       "additionalProperties": false,
       "description": "Per session: items that existed, items kept and how many were dropped by which cap."
     },
+    "item_kind": {
+      "enum": [
+        "prompt",
+        "assistant",
+        "tool_call",
+        "tool_error",
+        "denial",
+        "interruption",
+        "rejection",
+        "compaction",
+        "subagent",
+        "turn",
+        "outcome",
+        "agent_error"
+      ],
+      "description": "A digest item kind (interface.md Digest, Items). turn, outcome and agent_error exist from DIGEST_FORMAT 4."
+    },
     "evidence": {
       "type": "object",
       "properties": {
