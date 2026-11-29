@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import asversion
 from .csversion import Presence, VersionCheck
-from .gateway import CallResult, Gateway
+from .gateway import CallResult, CallStatus, Gateway
 from .harness import (
     FUTURE_SLACK,
     LIST_OUTPUT_LIMIT,
@@ -530,7 +530,7 @@ def _is_ms(value: object) -> bool:
 
 # --- the failure cache and the rotation cursor ------------------------------------------------
 
-Key = tuple[int, str]  # the ordering key of a todo entry: (min(updated, now), agent_id)
+Key = tuple[int, str]  # the ordering key of a todo entry: (updated, agent_id)
 
 
 def _load_failed(conn: sqlite3.Connection, now_ms: int) -> dict[str, tuple[int, int]]:
@@ -610,6 +610,8 @@ class _Collection:
         self.cache: dict[str, tuple[int, int]] = {}
         self.cursor: Key | None = None
         self.cursor_changed = False
+        self.cache_loaded = False  # META_FAILED is written only after this run loaded it
+        self.show_cut_short = False  # a show ended by the run budget, not by its own limit
 
     # -- helpers ------------------------------------------------------------------------------
 
@@ -647,7 +649,7 @@ class _Collection:
                     }
                 ),
             )
-            if (
+            if self.cache_loaded and (
                 self.cache
                 or conn.execute("SELECT 1 FROM meta WHERE key = ?", (META_FAILED,)).fetchone()
             ):
@@ -709,6 +711,7 @@ class _Collection:
         stored = dict(conn.execute("SELECT agent_id, updated_at FROM agent_records"))
         rows = len(stored)
         self.cache = _load_failed(conn, self.now_ms)
+        self.cache_loaded = True
         self.cursor = _load_cursor(conn)
         # A failure is remembered only for the same ``updated``; one that moved gets another try.
         listed_updated = {e.agent_id: e.updated_ms for e in entries}
@@ -736,7 +739,15 @@ class _Collection:
             if self.remaining() < MIN_CALL_SECONDS:
                 budget_ended = True
                 break
-            rows += self.fetch(entry, allow_new=rows < ROW_CAP)
+            if rows >= ROW_CAP and entry.agent_id not in stored:
+                # todo(#43): a capped table recovers only as rows age out; PR 5 owns the
+                # remediation (prune by source and age). No show: its upsert would be refused.
+                self.capped = True
+            else:
+                rows += self.fetch(entry, allow_new=rows < ROW_CAP)
+                if self.show_cut_short:  # the budget ended inside the show: retry it next run
+                    budget_ended = True
+                    break
             self.set_cursor(self.key(entry) if position + 1 < len(order) else None)
         if budget_ended or self.capped:
             self.finish(PARTIAL)
@@ -744,9 +755,9 @@ class _Collection:
             self.finish(OK)
 
     def key(self, entry: ListEntry) -> Key:
-        """Newest first by ``min(updated, now)`` (a future-dated ``updated`` cannot jump the queue
-        for good), ties by the larger id."""
-        return (min(entry.updated_ms, self.now_ms), entry.agent_id)
+        """Newest first by ``(updated, agent_id)``: independent of the clock, so the cursor means
+        the same thing in every run (``updated`` is validated at most a day past the clock)."""
+        return (entry.updated_ms, entry.agent_id)
 
     def set_cursor(self, key: Key | None) -> None:
         if key != self.cursor:
@@ -759,11 +770,15 @@ class _Collection:
 
     def fetch(self, entry: ListEntry, *, allow_new: bool) -> int:
         """``show`` one agent and store it. Returns 1 when a new row was added, else 0."""
+        limit = min(SHOW_TIMEOUT, self.remaining())
         shown = self.run_call(
             [self.command, "show", entry.agent_id, "--no-liveness", "--json"],
-            SHOW_TIMEOUT,
+            limit,
             SHOW_OUTPUT_LIMIT,
         )
+        if shown.status is CallStatus.TIMEOUT and limit < SHOW_TIMEOUT:
+            self.show_cut_short = True  # the run budget ended it: not the agent's failure
+            return 0
         if shown.exit_is(10):
             return 0  # deleted since the list
         if not shown.ok:

@@ -831,7 +831,7 @@ def test_a_tampered_cursor_or_cache_is_ignored(gw: Script, store: Store, value: 
     assert counts.agent_spawn.captured == 3 and gw.show_calls() == [aid(3), aid(2), aid(1)]
 
 
-def test_a_future_dated_updated_cannot_jump_the_queue_for_good(
+def test_a_future_dated_updated_is_attempted_once_then_the_cursor_moves_on(
     gw: Script, store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(records, "CAP_PER_RUN", 2)
@@ -841,8 +841,111 @@ def test_a_future_dated_updated_cannot_jump_the_queue_for_good(
     for n, u in agents:
         gw.shows[aid(n)] = CallResult(CallStatus.EXITED, 12) if n >= 3 else shown(n, updated=u)
     collect(gw, store)
+    assert gw.show_calls() == [aid(4), aid(3)]  # attempted once, newest first
     collect(gw, store)
-    assert rows(store) == [aid(1), aid(2)]  # the real ones were fetched on the second run
+    assert gw.show_calls()[2:] == [aid(2), aid(1)]  # the cursor moved on (and the cache holds 3, 4)
+    assert rows(store) == [aid(1), aid(2)]
+
+
+def test_a_failing_future_dated_set_is_fully_attempted_while_the_clock_advances(
+    gw: Script, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cap = 2
+    monkeypatch.setattr(records, "CAP_PER_RUN", cap)
+    monkeypatch.setattr(records, "FAILED_CACHE", 1)  # the cache cannot carry the set
+    count = 6
+    base = NOW + timedelta(hours=20)
+    agents = [
+        (n, (base + timedelta(minutes=n)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        for n in range(1, count + 1)
+    ]
+    gw.listing = list_doc([entry(n, updated=u) for n, u in agents])
+    for n, _ in agents:
+        gw.shows[aid(n)] = CallResult(CallStatus.EXITED, 12)
+    for _ in range(-(-count // cap)):
+        collect(gw, store)
+        gw.clock.advance(60)  # the clock moves between runs: the order must not
+    assert set(gw.show_calls()) == {aid(n) for n, _ in agents}
+
+
+def test_early_exits_leave_the_stored_failure_cache_and_cursor_untouched(
+    gw: Script, store: Store
+) -> None:
+    cache = json.dumps(
+        [[aid(1), NOW_MS - DAY_MS, NOW_MS - 1000], [aid(2), NOW_MS - DAY_MS, NOW_MS - 500]]
+    )
+    cursor = json.dumps([NOW_MS - DAY_MS, aid(5)])
+
+    def seed() -> None:
+        with store.transaction() as conn:
+            for key, value in ((records.META_FAILED, cache), (records.META_CURSOR, cursor)):
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
+
+    def same() -> None:
+        assert meta_value(store, records.META_FAILED) == cache
+        assert meta_value(store, records.META_CURSOR) == cursor
+
+    seed()
+    gw.version_result = CallResult(CallStatus.EXITED, 1)  # a failing --version
+    assert collect(gw, store).agent_spawn.state == "failed"
+    same()
+    gw.version_result = None
+    gw.listing = CallResult(CallStatus.EXITED, 1)  # a failing list
+    assert collect(gw, store).agent_spawn.state == "failed"
+    same()
+    gw.listing = "not json"  # a list that does not parse
+    assert collect(gw, store).agent_spawn.state == "failed"
+    same()
+    assert collect(gw, store, budget=0.5).agent_spawn.state == "skipped"  # a too-small budget
+    same()
+
+
+def test_a_show_cut_short_by_the_budget_is_partial_not_a_cached_failure(
+    gw: Script, store: Store
+) -> None:
+    publish(gw, [1])
+    gw.shows[aid(1)] = CallResult(CallStatus.TIMEOUT)
+    counts = collect(gw, store, budget=20.0)  # the show gets under SHOW_TIMEOUT (30 s)
+    assert counts.agent_spawn.state == "partial" and counts.agent_spawn.errors == 0
+    assert meta_value(store, records.META_FAILED) is None
+    assert meta_value(store, records.META_CURSOR) is None  # still before the entry: retried
+    assert rows(store) == []
+
+
+def test_a_show_that_times_out_with_its_full_limit_is_a_cached_failure(
+    gw: Script, store: Store
+) -> None:
+    publish(gw, [1])
+    gw.shows[aid(1)] = CallResult(CallStatus.TIMEOUT)
+    counts = collect(gw, store, budget=300.0)
+    assert counts.agent_spawn.state == "ok" and counts.agent_spawn.errors == 1
+    assert json.loads(meta_value(store, records.META_FAILED))[0][0] == aid(1)
+
+
+def test_at_the_row_cap_a_new_id_costs_no_show_but_a_stored_one_is_refreshed(
+    gw: Script, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(records, "ROW_CAP", 2)
+    publish_many(gw, 2)
+    collect(gw, store)
+    stored = rows(store)
+    gw.calls.clear()
+    newer = stamp(0.1)
+    publish_many(gw, 4)
+    gw.listing = list_doc(
+        [entry(n, updated=newer if aid(n) in stored else stamp(0.5)) for n in range(1, 5)]
+    )
+    for n in range(1, 5):
+        gw.shows[aid(n)] = shown(n, updated=newer if aid(n) in stored else stamp(0.5))
+    counts = collect(gw, store)
+    assert sorted(gw.show_calls()) == sorted(stored)  # the two new ids were never shown
+    assert counts.agent_spawn.state == "partial"
+    assert "records_capped: agent-spawn" in counts.warnings
+    assert rows(store) == stored
 
 
 def test_failures_beyond_the_cache_cannot_starve_real_agents(

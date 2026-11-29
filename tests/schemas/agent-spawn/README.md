@@ -1,6 +1,6 @@
 # Pinned agent-spawn schemas
 
-Source: agent-spawn 0.38.3 (tag `v0.38.3`, commit `1d674da58c2d611f8f8231116962ed6d62c274b4`; `schemas/` is identical to v0.38.2, which the first copy came from). agent-spawn is MIT licensed and in the same organization.
+Source: agent-spawn 0.38.3 (tag `v0.38.3`, commit `e142f03e413af6554e66e1a3dfceb1a7ecacce4f`; `schemas/` is identical to v0.38.2, which the first copy came from). agent-spawn is MIT licensed and in the same organization.
 
 Copied by hand from `agent-spawn/schemas/` and never imported: `defs.json` and `cli/launch.json`, `cli/launch-dry-run.json`, `cli/show.json`, `cli/teardown.json` and `cli/error.json`, the documents of the interactive retro's calls, and `cli/list.json` (record enrichment, #43: `list --no-liveness`, taken from the release's own `schemas/cli/list.json`, not written from its docs). To update, copy the files again from a newer tag and change this text and `AGENT_SPAWN_PINNED_VERSION` in `tests/schemas.py`.
 
