@@ -128,7 +128,8 @@
         "no_timestamps",
         "old_rules",
         "project_from_dir",
-        "cost_invalid"
+        "cost_invalid",
+        "rolled_up"
       ]
     },
     "category": {
@@ -1973,6 +1974,11 @@
         "pruned_sessions": {
           "type": "integer",
           "minimum": 0
+        },
+        "rollups": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Rolled-up rows of pruned sessions (printed from the release that adds rollup; a reader treats a missing key as 0)."
         }
       },
       "required": [
@@ -2357,6 +2363,96 @@
           }
         }
       ]
+    },
+    "rollup_counts": {
+      "type": "object",
+      "properties": {
+        "complete": {
+          "type": "boolean",
+          "description": "False when the budget stopped the pass (the next pass resumes) or the ingest lease was busy."
+        },
+        "sessions": {
+          "type": "object",
+          "properties": {
+            "rolled": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "remaining": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "rolled",
+            "remaining"
+          ],
+          "additionalProperties": false,
+          "description": "rolled: sessions the pass finished; remaining: candidates the budget left for later."
+        },
+        "waiting": {
+          "type": "object",
+          "properties": {
+            "present": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "first_seen_gone": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "no_clean_ingest": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rereading": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "present",
+            "first_seen_gone",
+            "no_clean_ingest",
+            "rereading"
+          ],
+          "additionalProperties": false,
+          "description": "Candidates the gate held back, by the first reason that applied (interface, Counting rules 9): present (also a transcript root that lists no project directory), first_seen_gone, no_clean_ingest (no clean full ingest has finished since a file was first seen absent), rereading."
+        },
+        "events": {
+          "type": "object",
+          "properties": {
+            "rolled": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "kept": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "rolled",
+            "kept"
+          ],
+          "additionalProperties": false,
+          "description": "rolled: event rows replaced by totals; kept: counted events of finished sessions that stay events."
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Rolled-up rows written (or, in a dry run, that would be written)."
+        }
+      },
+      "required": [
+        "complete",
+        "sessions",
+        "waiting",
+        "events",
+        "rows"
+      ],
+      "additionalProperties": false,
+      "description": "What one rollup pass did (or, in a dry run, would do now)."
     }
   }
 }
