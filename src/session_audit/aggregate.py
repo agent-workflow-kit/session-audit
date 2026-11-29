@@ -44,6 +44,7 @@ from .sessionquery import (
     session_json,
     snapshot_index,
 )
+from .store import has_rollups
 
 CHUNK = 500  # session ids per statement (SQLite builds before 3.32 allow 999 variables)
 KEY_MAX = 4096  # the schema's cap on a key text
@@ -78,6 +79,58 @@ def usage_sql(*, model: str, tool: bool, marks: int, window: bool) -> str:
         "SUM(e.cache_write_5m_tokens), SUM(e.cache_write_1h_tokens), COUNT(*), SUM(e.seconds_ms) "
         f"FROM {derive.COUNTED_EVENTS_SQL} e WHERE {where} "
         "GROUP BY e.session_id, e.slot, 3, 4, e.kind"
+    )
+
+
+def _window_sql(prefix: str = "") -> str:
+    """The window rule of a rolled-up bucket (design.md, Rollup, Query changes), over ``:S`` and
+    ``:U`` as six positional parameters bound S, U, S, U, S, U (``window_params``): a bucket
+    whose first and last event are both inside counts, one with both outside does not, and one
+    that straddles a bound counts by its slot start, as if the bounds were rounded up to the next
+    15 minutes. A bucket with no ``ts`` never matches (``timed = 0``)."""
+    p = prefix
+    return (
+        f"{p}timed = 1 AND (({p}min_ts >= ? AND {p}max_ts < ?) OR "
+        f"(NOT ({p}max_ts < ? OR {p}min_ts >= ?) AND {p}slot * 900000 >= ? "
+        f"AND {p}slot * 900000 < ?))"
+    )
+
+
+def window_params(bounds: tuple[int, int]) -> list[int]:
+    """The six parameters of ``_window_sql``: S, U, S, U, S, U."""
+    since, until = bounds
+    return [since, until, since, until, since, until]
+
+
+def rollup_usage_sql(*, model: str, tool: bool, marks: int, window: bool) -> str:
+    """``usage_sql`` over ``rollups``: the same columns and grouping. The rolled-up ``model`` and
+    ``tool`` are already resolved, so the expressions are the columns; ``COUNT(*)`` is
+    ``SUM(events)``."""
+    model_expr = {
+        "dimension": "e.model",
+        "messages": "CASE WHEN e.kind = 'message' THEN e.model END",
+        "none": "NULL",
+    }[model]
+    tool_expr = "e.tool" if tool else "NULL"
+    where = f"e.session_id IN ({','.join('?' * marks)})"
+    if window:
+        where += " AND " + _window_sql("e.")
+    return (
+        f"SELECT e.session_id, e.slot, {model_expr}, {tool_expr}, e.kind, "
+        "SUM(e.input_tokens), SUM(e.output_tokens), SUM(e.cache_read_tokens), "
+        "SUM(e.cache_write_5m_tokens), SUM(e.cache_write_1h_tokens), SUM(e.events), "
+        "SUM(e.seconds_ms) "
+        f"FROM rollups e WHERE {where} "
+        "GROUP BY e.session_id, e.slot, 3, 4, e.kind"
+    )
+
+
+# True when a bound falls between the first and last event of a timed bucket of the sessions
+# (``window_rounded``). The open end of a window is a sentinel no ``ts`` reaches.
+def window_rounded_sql(marks: int) -> str:
+    return (
+        f"SELECT 1 FROM rollups WHERE session_id IN ({','.join('?' * marks)}) AND timed = 1 "
+        "AND ((min_ts < ? AND ? <= max_ts) OR (min_ts < ? AND ? <= max_ts)) LIMIT 1"
     )
 
 
@@ -244,6 +297,7 @@ class UsageResult:
     rows: list[dict[str, object]]
     totals: dict[str, object]
     truncated: bool
+    window_rounded: bool = False
 
 
 def window_bounds(since: datetime | None, until: datetime | None) -> tuple[int | None, int | None]:
@@ -298,6 +352,7 @@ def usage(
     bucketer = derive.Bucketer(q.zone)
     rows: dict[tuple[str | None, ...], Acc] = {}
     totals = Acc(derive.CostAccumulator(prices))
+    rounded = False
     if conn is not None:
         sql_model = "dimension" if "model" in q.dims else ("none" if q.tool_view else "messages")
         window = q.time_filtered
@@ -306,10 +361,14 @@ def usage(
             q.until_ms if q.until_ms is not None else 2**62,
         )
         buffer: list[Meta] = []
+        rolled = has_rollups(conn)
 
         def flush() -> None:
+            nonlocal rounded
             if buffer:
-                _chunk(conn, buffer, q, rows, totals, bucketer, sql_model, window, bounds)
+                rounded |= _chunk(
+                    conn, buffer, q, rows, totals, bucketer, sql_model, window, bounds, rolled
+                )
                 buffer.clear()
 
         # A per-session attribute read before the event fold (like ``kind``), so it composes with
@@ -349,7 +408,7 @@ def usage(
     totals_doc = totals.to_json(
         tool_view=q.tool_view, time_filtered=q.time_filtered, splits_session=False
     )
-    return UsageResult(out_rows, totals_doc, truncated)
+    return UsageResult(out_rows, totals_doc, truncated, rounded)
 
 
 def _chunk(
@@ -362,7 +421,11 @@ def _chunk(
     sql_model: str,
     window: bool,
     bounds: tuple[int, int],
-) -> None:
+    rolled: bool = False,
+) -> bool:
+    """Fold one chunk of sessions into ``rows`` and ``totals`` (events, then rolled-up buckets
+    through the same loop: every figure is additive). Returns whether a window bound fell inside
+    a rolled-up bucket of these sessions."""
     by_id = {m.session_id: m for m in metas}
     prices = totals.cost._prices  # noqa: SLF001 - one price table for every accumulator
     sql = usage_sql(model=sql_model, tool=q.tool_view, marks=len(by_id), window=window)
@@ -373,7 +436,23 @@ def _chunk(
     model_sums: dict[tuple[tuple[str | None, ...], str | None], TokenSums] = {}
     total_sums: dict[str | None, TokenSums] = {}
     tool_view = q.tool_view
-    for row in conn.execute(sql, params):
+    cursors = [conn.execute(sql, params)]
+    rounded = False
+    if rolled:
+        rsql = rollup_usage_sql(model=sql_model, tool=q.tool_view, marks=len(by_id), window=window)
+        rparams: list[Any] = list(by_id)
+        if window:
+            rparams.extend(window_params(bounds))
+        cursors.append(conn.execute(rsql, rparams))
+        if window:
+            since, until = bounds
+            rounded = (
+                conn.execute(
+                    window_rounded_sql(len(by_id)), [*by_id, since, since, until, until]
+                ).fetchone()
+                is not None
+            )
+    for row in itertools.chain.from_iterable(cursors):
         sid, slot, model, tool, kind = row[:5]
         meta = by_id[sid]
         n, seconds = row[10], row[11]
@@ -405,6 +484,7 @@ def _chunk(
         totals.contribute(meta)
         for key in keys:
             rows[key].contribute(meta)
+    return rounded
 
 
 # --- export -------------------------------------------------------------------------------------
@@ -430,18 +510,35 @@ def session_lines(
             yield session_json(values, index.get(values.session_id), joined)
 
 
-_EXPORT_SQL = (
-    "SELECT e.slot, e.session_id, e.agent_id, e.model, "
+_EXPORT_CASES = (
     "SUM(CASE WHEN e.kind = 'message' THEN e.input_tokens ELSE 0 END), "
     "SUM(CASE WHEN e.kind = 'message' THEN e.output_tokens ELSE 0 END), "
     "SUM(CASE WHEN e.kind = 'message' THEN e.cache_read_tokens ELSE 0 END), "
     "SUM(CASE WHEN e.kind = 'message' "
     "THEN e.cache_write_5m_tokens + e.cache_write_1h_tokens ELSE 0 END), "
-    "SUM(e.kind = 'tool_call'), SUM(e.kind = 'tool_error'), SUM(e.kind = 'denial'), "
+)
+_EXPORT_SQL = (
+    "SELECT e.slot, e.session_id, e.agent_id, e.model, "
+    + _EXPORT_CASES
+    + "SUM(e.kind = 'tool_call'), SUM(e.kind = 'tool_error'), SUM(e.kind = 'denial'), "
     "SUM(e.kind = 'interruption'), SUM(CASE WHEN e.kind = 'turn' THEN e.seconds_ms END) "
     f"FROM {derive.COUNTED_EVENTS_SQL} e WHERE e.session_id IS NOT NULL{{bound}} "
-    "GROUP BY e.slot, e.session_id, e.agent_id, 4 ORDER BY e.slot IS NULL, e.slot"
+    "GROUP BY e.slot, e.session_id, e.agent_id, 4"
 )
+# The rollup arm: the same columns, a bucket counting ``events`` times.
+_EXPORT_ROLLUP_SQL = (
+    "SELECT e.slot, e.session_id, e.agent_id, e.model, "
+    + _EXPORT_CASES
+    + ", ".join(
+        f"SUM(CASE WHEN e.kind = '{k}' THEN e.events ELSE 0 END)"
+        for k in ("tool_call", "tool_error", "denial", "interruption")
+    )
+    + ", SUM(CASE WHEN e.kind = 'turn' THEN e.seconds_ms END) "
+    "FROM rollups e WHERE e.session_id IS NOT NULL{bound} "
+    "GROUP BY e.slot, e.session_id, e.agent_id, 4"
+)
+# Both arms in one slot-ordered stream (a key present in both arms is folded by the caller).
+_EXPORT_ALL_SQL = "SELECT * FROM ({events} UNION ALL {rollups}) ORDER BY slot IS NULL, slot"
 
 
 @dataclass
@@ -510,7 +607,14 @@ def usage_lines(
             yield usage_line(day, sid, agent, model, acc)
 
     bound = "" if min_slot is None else " AND e.slot >= ?"
-    cursor = conn.execute(_EXPORT_SQL.format(bound=bound), () if min_slot is None else (min_slot,))
+    arms = 2 if has_rollups(conn) else 1
+    if arms == 2:
+        sql = _EXPORT_ALL_SQL.format(
+            events=_EXPORT_SQL.format(bound=bound), rollups=_EXPORT_ROLLUP_SQL.format(bound=bound)
+        )
+    else:
+        sql = _EXPORT_SQL.format(bound=bound) + " ORDER BY e.slot IS NULL, e.slot"
+    cursor = conn.execute(sql, () if min_slot is None else (min_slot,) * arms)
     for row in cursor:
         slot, sid = row[0], row[1]
         if sid in skipped:

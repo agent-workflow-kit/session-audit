@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import sqlite3
@@ -42,6 +43,7 @@ from .store import (
     StaleRead,
     check_read,
     disturbed,
+    has_rollups,
     open_read_only,
     read_consistent,
     stale_read,
@@ -518,6 +520,22 @@ USAGE_SQL = (
     "FROM events e WHERE e.session_id = ? AND e.counted = 1 "
     "GROUP BY e.slot, e.agent_id, 3"
 )
+# The rollup twin: the same columns from the rolled-up buckets (model already resolved; a bucket
+# counts ``events`` times).
+ROLLUP_USAGE_SQL = (
+    "SELECT e.slot, e.agent_id, e.model, "
+    "SUM(CASE WHEN e.kind = 'message' THEN e.input_tokens ELSE 0 END), "
+    "SUM(CASE WHEN e.kind = 'message' THEN e.output_tokens ELSE 0 END), "
+    "SUM(CASE WHEN e.kind = 'message' THEN e.cache_read_tokens ELSE 0 END), "
+    "SUM(CASE WHEN e.kind = 'message' "
+    "THEN e.cache_write_5m_tokens + e.cache_write_1h_tokens ELSE 0 END), "
+    "SUM(CASE WHEN e.kind = 'tool_call' THEN e.events ELSE 0 END), "
+    "SUM(CASE WHEN e.kind = 'tool_error' THEN e.events ELSE 0 END), "
+    "SUM(CASE WHEN e.kind = 'denial' THEN e.events ELSE 0 END), "
+    "SUM(CASE WHEN e.kind = 'interruption' THEN e.events ELSE 0 END), "
+    "SUM(CASE WHEN e.kind = 'turn' THEN e.seconds_ms END) "
+    "FROM rollups e WHERE e.session_id = ? GROUP BY e.slot, e.agent_id, e.model"
+)
 
 
 @dataclass
@@ -537,7 +555,10 @@ def usage_rows(
     limit = USAGE_ROW_MAX if limit is None else limit
     bucketer = derive.Bucketer(zone)
     merged: dict[tuple[str | None, str | None, str | None], _Acc] = {}
-    for row in conn.execute(USAGE_SQL, (session_id,)):
+    cursors = [conn.execute(USAGE_SQL, (session_id,))]
+    if has_rollups(conn):
+        cursors.append(conn.execute(ROLLUP_USAGE_SQL, (session_id,)))
+    for row in itertools.chain.from_iterable(cursors):
         slot, agent_id, model = row[0], row[1], row[2]
         key = (bucketer.key(slot, "day"), agent_id, model)
         acc = merged.setdefault(key, _Acc())

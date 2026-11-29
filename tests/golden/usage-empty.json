@@ -39,5 +39,6 @@
     "tool_calls": 0,
     "tool_errors": 0
   },
-  "truncated": false
+  "truncated": false,
+  "window_rounded": false
 }

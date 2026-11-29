@@ -110,6 +110,10 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         return aggregate.usage(conn, ctx, session_filters, query), freshness(conn, listed)
 
     result, store = read_store(ctx, read)
+    if result.window_rounded:
+        ctx.note(
+            "note: rolled-up totals were windowed by 15-minute slot at a --since/--until bound"
+        )
     if ctx.json:
         ctx.emit_json(
             {
@@ -117,6 +121,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
                 "rows": result.rows,
                 "totals": result.totals,
                 "truncated": result.truncated,
+                "window_rounded": result.window_rounded,
                 "store": store,
             }
         )
