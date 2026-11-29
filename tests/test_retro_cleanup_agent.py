@@ -20,6 +20,7 @@ from .fake_agent_spawn import (
     show_doc,
     teardown_doc,
     tombstone_doc,
+    version_step,
 )
 from .fake_agent_spawn import step as as_step
 from .ingesthelp import Corpus, connect
@@ -278,3 +279,47 @@ def test_a_malformed_row_is_skipped_without_a_call(
         conn.close()
     assert run(gw, corpus, agent_id=agent_id) == "skipped"
     assert ag.calls() == []
+
+
+# --- housekeeping retries the pending rows ------------------------------------------------------
+
+
+def housekeeping(gw: RetroGateway, corpus: Corpus) -> None:
+    from .recoveryhelp import housekeep
+
+    housekeep(gw, corpus)
+
+
+def test_housekeeping_tears_down_a_pending_agent_row_of_a_deleted_retro(
+    gw: RetroGateway, corpus: Corpus, ag: FakeAgentSpawn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from session_audit import asversion
+
+    monkeypatch.setattr(asversion, "MIN_AS", (0, 99, 0))
+    ag.script("--version", version_step())
+    plant_agent(corpus.home)
+    ag.script("show", as_step(parked()))
+    ag.script("teardown", as_step(teardown_doc()))
+    housekeeping(gw, corpus)
+    assert state_of(corpus) == "done"
+    assert ag.keys() == ["show", "teardown"]
+
+
+def test_housekeeping_leaves_the_row_alone_when_agent_spawn_is_not_offered(
+    gw: RetroGateway, corpus: Corpus, ag: FakeAgentSpawn
+) -> None:
+    plant_agent(corpus.home)  # MIN_AS is None in the build: no call at all
+    housekeeping(gw, corpus)
+    assert state_of(corpus) == "pending" and ag.calls() == []
+
+
+def test_housekeeping_defers_the_row_when_agent_spawn_is_older_than_the_floor(
+    gw: RetroGateway, corpus: Corpus, ag: FakeAgentSpawn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from session_audit import asversion
+
+    monkeypatch.setattr(asversion, "MIN_AS", (0, 99, 0))
+    ag.script("--version", version_step("0.50.0"))
+    plant_agent(corpus.home)
+    housekeeping(gw, corpus)
+    assert state_of(corpus) == "pending" and ag.keys() == []  # only the version was asked
