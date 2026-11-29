@@ -63,6 +63,7 @@ retention:
 # it replaces per-event rows for good. Every output stays exact; only a usage --since/--until
 # bound inside a rolled-up 15-minute bucket is rounded to the bucket's slot (and reported).
 # A session rolls up only when it is older than after and its transcripts are gone from disk.
+# With after at or above retention.sessions a session is pruned before it can be rolled.
 # The rollup command runs a pass whatever enabled says; enabled makes the daily prune run one.
 # rollup:
 #   enabled: false

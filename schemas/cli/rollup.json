@@ -70,6 +70,35 @@
             "bytes_before",
             "bytes_after"
           ],
+          "if": {
+            "properties": {
+              "ran": {
+                "const": true
+              }
+            },
+            "required": [
+              "ran"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "incomplete",
+                  "retro_running",
+                  "too_large",
+                  "no_space"
+                ]
+              }
+            }
+          },
           "additionalProperties": false,
           "description": "reason is null exactly when ran is true; bytes are page_count x page_size."
         },
