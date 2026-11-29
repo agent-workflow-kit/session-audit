@@ -97,7 +97,7 @@ class Stored:
     def manifest(self) -> dict[str, Any]:
         return json.loads((self.dir / "manifest.json").read_text("ascii"))  # type: ignore[no-any-return]
 
-    def rewrite_manifest(self, change: Callable[[dict[str, Any]], None]) -> None:
+    def rewrite_manifest(self, change: Callable[[dict[str, Any]], object]) -> None:
         """A manifest changed by ``change`` whose hashes are made consistent in the context and
         the row, so only its content can fail."""
         manifest = self.manifest()
@@ -109,7 +109,7 @@ class Stored:
         context["manifest_sha256"] = hashlib.sha256(data).hexdigest()
         reanchor(self.corpus.home, self.id, context)
 
-    def rewrite_context(self, change: Callable[[dict[str, Any]], None]) -> None:
+    def rewrite_context(self, change: Callable[[dict[str, Any]], object]) -> None:
         context = context_of(self.corpus.home, self.id)
         change(context)
         reanchor(self.corpus.home, self.id, context)

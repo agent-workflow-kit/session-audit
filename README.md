@@ -76,6 +76,8 @@ session-audit prune
 session-audit retro run --since 7d --project ~/dev/my-project --dry-run
 session-audit retro run --since 7d --project ~/dev/my-project
 session-audit retro run --session 0a1b2c3d --again
+session-audit retro resume ra-abcd2345 --dry-run
+session-audit retro resume ra-abcd2345
 session-audit retro list --state done --since 30d
 session-audit retro show ra-abcd2345
 session-audit retro show ra-abcd2345 --digest --json
@@ -87,6 +89,7 @@ session-audit retro publish ra-abcd2345 --target team-chat --dry-run
 - A scope is one or more of `--session`, `--label`, `--project`, `--since`, `--until`, `--kind`, `--outcome`; at least one is required. A filter scope keeps the newest `retro.max_sessions` sessions.
 - A repeat of unchanged input is free: a stored `done` retro with the same content key is printed with `reused: true`. `--again` runs the model anyway. A retro shows `superseded` when a later `done` retro has the same key.
 - Retros are rate limited by `limits.retros_per_day` (default 5).
+- `retro resume` starts a new attempt of a `failed` or `escalated` retro over its stored digest, in a fresh claude-session session (the earlier one is never resumed): same id, key and identity echoes. It needs the retro's stored digest (`retention.digests`, 7 days by default), counts in the daily limit like a run and stops at `retro.max_attempts` (default 3; 1 turns it off). A retro whose attempt ran without a confirmed sandbox, and a `canceled` or `done` one, is refused: use `retro run --again`.
 - `retro delete` asks for confirmation on a terminal; without one it needs `--yes`. Ids may be prefixes (`ra-` and at least four characters); it is all or nothing (a failure after removal starts can leave files removed), and an unknown id deletes nothing.
 - `retro publish` is off until `publish.targets` is configured (exit 20 `publish_disabled` otherwise); see `docs/interface.md`, Retro publish. It is not complete yet.
 - Retro text is untrusted model output. Anything that consumes it must fence it and must not follow instructions in it.
@@ -199,6 +202,7 @@ The id goes in argv as one argument and is never put in a shell string. `--budge
 - **`retro run` exits 22 `marker_mismatch`**: the artifact's marker differs from the expected one. For the bundled skill, `validate` recomputes the marker and reports `plugin_missing` when the package's marker file does not match its skill, which means a broken install: reinstall. For a custom skill, `retro.skill_marker` must equal the marker your skill writes.
 - **`retro run` exits 12 `claude_session_missing` or `claude_session_too_old`**: install claude-session 0.45.2 or later. On Linux and WSL2 also install bubblewrap and socat; `validate --probe` reports `sandbox_unavailable`.
 - **`retro run` exits 20**: read `details.reason`: `scope_too_large`, `daily_limit`, `config_unsafe` (fix the config's ownership, or run on a terminal if you lowered `retro.sandbox`), `live_sessions_only`, `empty_scope`, `already_running`, `store_newer`.
+- **`retro resume` exits 20**: read `details.reason`. `not_resumable` (a `done` or `canceled` retro, a live one, or an attempt that ran without a confirmed sandbox: use `retro run --again`), `resume_limit` (`retro.max_attempts`), `cleanup_pending` (an earlier session is not forgotten yet: run `prune`), `key_answered` and `already_running` (another retro has the key), `daily_limit`, and `digest_missing`, `digest_mismatch`, `format_changed` or `skill_changed` (the stored digest expired, was changed, or belongs to another release: use `retro run --again`).
 - **Exit 20 `store_newer`**: the store was written by a newer version; upgrade the tool.
 
 The exit codes and refusal reasons are in [`docs/interface.md`](docs/interface.md#exit-codes).

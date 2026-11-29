@@ -5,6 +5,7 @@ run files check under the lease (S5), the transition rows (R12) and the outputs.
 from __future__ import annotations
 
 import json
+import re
 import signal
 import sqlite3
 from pathlib import Path
@@ -17,6 +18,7 @@ from session_audit import retrofiles, retrolaunch, retroresume
 from session_audit.errors import CliError
 
 from .fake_claude_session import FakeClaudeSession
+from .golden import assert_golden
 from .ingesthelp import Corpus, connect, state_dir_of
 from .resumehelp import (
     CSID1,
@@ -33,7 +35,7 @@ from .resumehelp import (
     set_row,
     stage_inputs,
 )
-from .retrohelp import RetroGateway, retro_ctx
+from .retrohelp import RetroGateway, add_retro, live_lease, retro_ctx
 from .schemas import validate
 from .test_retro_launch import (
     SESSION_ROWS,
@@ -266,6 +268,27 @@ def test_a_signal_before_a_session_cancels_the_resumed_retro_and_removes_its_dig
     assert (ended["state"], ended["attempt"]) == ("canceled", 2)
     # no longer resumable; the attempt number is consumed
     error_of(resume(failed.capsys, failed.gw, failed.id), 20, "not_resumable")
+
+
+def test_a_canceled_attempt_never_removes_a_digest_that_failed_the_check(
+    failed: Failed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ownership flag is set only after the R13 check passed: a signal that lands with a
+    damaged digest on disk ends the attempt canceled and leaves that directory alone."""
+    Hooks(failed)
+    next_attempt(failed, CSID2)
+    real = retroresume.begin_attempt
+
+    def begin(ctx: Any, store: Any, expected: Any) -> Any:
+        (digest_dir(failed.corpus.home, failed.id) / "digest.md").write_bytes(b"swapped")
+        return firing(real, signal.SIGINT)(ctx, store, expected)
+
+    monkeypatch.setattr(retroresume, "begin_attempt", begin)
+    result = resume(failed.capsys, failed.gw, failed.id)
+    assert (result.code, result.out) == (SIGS[signal.SIGINT], "")
+    row = retro_row(failed.corpus.home, failed.id)
+    assert (row["state"], row["reason"]) == ("canceled", "interrupted")
+    assert (digest_dir(failed.corpus.home, failed.id) / "digest.md").read_bytes() == b"swapped"
 
 
 def test_a_signal_after_the_session_was_recorded_keeps_the_digest(
@@ -764,12 +787,7 @@ def test_a_crash_after_r12_is_recovered_and_the_retro_resumes_again(
     row = retro_row(failed.corpus.home, failed.id)
     assert (row["state"], row["reason"], row["attempt"]) == ("failed", "runner_lost", 2)
     freeze_resume(monkeypatch, failed.tmp)
-    script_attempt(
-        failed.cs, failed.tmp, CSID2 if where != "start" else "cs-aaaaaaae", "done", artifact=True
-    )
-    stage_inputs(
-        failed.tmp, failed.corpus.home, failed.id, CSID2 if where != "start" else "cs-aaaaaaae"
-    )
+    next_attempt(failed, CSID2, "done", artifact=True)
     again = resume(failed.capsys, failed.gw, failed.id)
     assert again.code == 0, again.err
     assert json.loads(again.out)["attempt"] == 3
@@ -900,3 +918,70 @@ def test_a_retro_run_of_the_key_is_refused_while_a_resume_is_live(failed: Failed
         held.release()
         ctx.close()
     assert keys(failed.cs)[-1:] != ["start"] or True
+
+
+# --- golden files ------------------------------------------------------------------------------
+
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def volatile(value: Any) -> Any:
+    """Replace what differs between runs: retro ids, instants, hashes, tokens and temp paths."""
+    if isinstance(value, dict):
+        return {k: volatile(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [volatile(v) for v in value]
+    if isinstance(value, str):
+        value = re.sub(r"ra-[a-z2-7]{8}", "ra-XXXXXXXX", value)
+        value = re.sub(r"\b[0-9a-f]{64}\b", "<sha256>", value)
+        value = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z", "<time>", value)
+        value = value.replace(str(REPO), "<repo>")
+        return re.sub(r"/[^ ]*/pytest-[^ ]*", "<tmp>", value)
+    return value
+
+
+def test_the_resumed_retro_and_the_plan_match_their_golden_files(
+    failed: Failed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = json.loads(resume(failed.capsys, failed.gw, "--dry-run", failed.id).out)
+    assert_golden(plan, "retro-resume-plan", normalize=volatile)
+    freeze_resume(monkeypatch, failed.tmp)
+    next_attempt(failed, CSID2, "done", artifact=True)
+    document = json.loads(resume(failed.capsys, failed.gw, failed.id).out)
+    assert_golden(document, "retro-resume-done", normalize=volatile)
+
+
+def test_a_resume_and_a_run_at_the_limit_start_exactly_the_limit(failed: Failed) -> None:
+    """The limit is checked under the write lock, and a live ``digesting`` retro holds a place."""
+    write_config(failed.corpus.home, "limits: {retros_per_day: 2}\n")
+    ctx = retro_ctx(failed.gw, failed.corpus)
+    ctx.settings = ctx.settings.model_copy(
+        update={"limits": ctx.settings.limits.model_copy(update={"retros_per_day": 2})}
+    )
+    store = ctx.store()
+    conn = connect(failed.corpus.home)
+    try:
+        snapshot = retroresume.read_snapshot(ctx, conn, failed.id)
+    finally:
+        conn.close()
+    add_retro(
+        failed.corpus.home,
+        "b" * 64,
+        retro_id="ra-bbbbbbbb",
+        state="digesting",
+        summary=None,
+        lease=live_lease(failed.gw),
+    )
+    try:  # attempt 1 holds one place, the live digesting retro the other: the resume is refused
+        with pytest.raises(CliError) as lost:
+            retroresume.begin_attempt(ctx, store, snapshot)
+        assert lost.value.details["reason"] == "daily_limit"
+        assert rows(failed.corpus.home, "retro_attempts") == []
+        set_row(failed.corpus.home, "ra-bbbbbbbb", state="failed", reason="session_failed")
+        held = retroresume.begin_attempt(ctx, store, snapshot)  # now there is room for exactly one
+        # and a run now sees the resume as the second place: nothing is left for it
+        assert retro_mod.reserved(ctx, store.conn, retro_mod.local_day(ctx)) == 2
+        held.release()
+    finally:
+        ctx.close()
