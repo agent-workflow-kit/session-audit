@@ -52,7 +52,7 @@ Errors go to stderr. With `--json` they are also printed on stdout as `{"error":
 | 22 | The retro session finished but its artifact is missing or invalid (retro state `failed`); `details.reason` is one of the validation reasons (`no_artifact`, `artifact_invalid`, `identity_mismatch`, `marker_mismatch`, `no_valid_findings`) and `details.retro_id` names the retro |
 | 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM after stopping its own work cleanly |
 
-**`retro publish` exits** (from the release that adds it; the table rows above keep their meaning, and this paragraph adds what the command uses; see Retro publish, Order of checks): 2 also for `retro publish` without the interactive confirmation and without `--yes` (`details.reason: confirmation_required`, also for a confirmation answered with anything but `yes`), `--yes` without `--expect-payload` (`details.field`: `--expect-payload`), an unknown `--target`, or no `--target` while more than one target is configured (`details.field`: `--target`); 10 for an unknown retro or one `retro show` would refuse; 11 when a `pre-publish` hook vetoed (`details.reason: hook_vetoed`, `details.publication_id`); 12 with `details.reason` `publish_failed` (the target definitely received nothing; `retryable: true`, except the reason `link_unsupported`, which needs a different directory), `publish_unknown` (the command may have delivered the payload; `retryable: false`; check the target, then `--again`) or `store_unwritable` (also when the `attempted` audit record cannot be written, nothing is sent, or when the claim transaction cannot take the write lock within 5 s, nothing is stored; `retryable: true`), with `details.publication_id` once the publication row exists; 13 when a `pre-publish` hook escalated (`details.reason: hook_escalated`); 20 with the publish Refusal reasons; 21 for an ambiguous retro prefix. The error envelope's `details` gains the key `publication_id` (`^pb-[a-z2-7]{8}$`), and `hook` may also be `pre-publish` or `post-publish`.
+**`retro publish` exits** (from the release that adds it; the table rows above keep their meaning, and this paragraph adds what the command uses; see Retro publish, Order of checks): 2 also for `retro publish` without the interactive confirmation and without `--yes` (`details.reason: confirmation_required`, also for a confirmation answered with anything but `yes`), `--yes` without `--expect-payload` (`details.field`: `--expect-payload`), an unknown `--target`, or no `--target` while more than one target is configured (`details.field`: `--target`); 10 for an unknown retro or one `retro show` would refuse; 11 when a `pre-publish` hook vetoed (`details.reason: hook_vetoed`, `details.publication_id`); 12 with `details.reason` `publish_failed` (the target definitely received nothing; `retryable: true`, except the reason `link_unsupported`, which needs a different directory), `publish_unknown` (the command may have delivered the payload; `retryable: false`; check the target, then `--again`) or `store_unwritable` (also when the `attempted` audit record cannot be written, nothing is sent, or when the claim transaction cannot take the write lock within 5 s, nothing is stored; `retryable: true`), with `details.publication_id` once the publication row exists; 13 when a `pre-publish` hook escalated (`details.reason: hook_escalated`); 20 with the publish Refusal reasons; a canceled row exits by its reason: `hook_vetoed` 11, `hook_escalated` 13, `audit_failed` 12 `store_unwritable` (retryable), `lease_lost` 12 `publish_failed` (retryable: the lease was lost or too short before anything was sent, so the target definitely received nothing), `target_unsafe` 20 `target_unsafe`, `interrupted` 128 plus the signal; 21 for an ambiguous retro prefix. The error envelope's `details` gains the key `publication_id` (`^pb-[a-z2-7]{8}$`), and `hook` may also be `pre-publish` or `post-publish`.
 
 **Prefixes.** Prefixes are case-insensitive (lowercased). Exit 21 `details.matches` lists at most 20 ids (sorted) and `details.matched` gives the total.
 
@@ -1694,15 +1694,17 @@ group     its own process group; ended (SIGTERM, 5 s, SIGKILL) at the timeout, w
           exited 0 the outcome stays published, with a stderr note naming how many members were ended
 stdout    at most 64 KiB; stderr at most 64 KiB, never printed (with --verbose its first 4 KiB is printed sanitized,
           after the line "command stderr (untrusted):")
-exit 0    published, only when every payload byte was written to stdin and stdin closed cleanly (a broken pipe, a short
-          write or a close error is unknown/stdin_incomplete, exit 12 publish_unknown). stdout may be empty or one strict JSON object (no duplicate keys, no NaN, depth <= 4) with an
+exit 0    with the payload fully written and stdin closed cleanly: published; exit 0 otherwise (a broken pipe, a short
+          write or a close error): unknown/stdin_incomplete, exit 12 publish_unknown. stdin_incomplete applies only to
+          an exit 0: exit 75, any other exit, a timeout, a signal and the stdout cap keep their own states and reasons
+          whether or not stdin was fully written. stdout may be empty or one strict JSON object (no duplicate keys, no NaN, depth <= 4) with an
           optional "ref" string matching ^[A-Za-z0-9._~:/?#@!$&'()*+,;=%\[\]-]{1,512}$ (where the payload landed,
           such as a URL or a message id; other keys are ignored); anything else keeps the publication published
           with ref null and the warning publish_ref_ignored
-exit 75   failed/not_sent: the command states that it delivered nothing (EX_TEMPFAIL); exit 12 publish_failed, retryable
+exit 75   failed/not_sent: the command states that it delivered nothing (EX_TEMPFAIL), whether or not it read stdin; exit 12 publish_failed, retryable
 spawn     failed/spawn_failed (the program never ran); exit 12 publish_failed
 else      any other exit, a timeout, a signal or stdout past the cap: unknown (command_failed, command_timeout,
-          command_signaled, output_limit, stdin_incomplete); exit 12 publish_unknown, not retryable: the command may have delivered
+          command_signaled, output_limit); exit 12 publish_unknown, not retryable: the command may have delivered
 ```
 
 The command reads its own credentials (its own config, a file, or a variable named in `env_allowlist`); session-audit never reads, stores or prints a credential, and never prints `argv` beyond `argv[0]` (so a webhook address placed in `argv` is not echoed, though it is better kept in the command's own config).
@@ -1756,19 +1758,24 @@ unknown    may have been delivered (command_failed, command_timeout, command_sig
            interrupted, runner_lost); final
 canceled   never sent (hook_vetoed, hook_escalated, interrupted, audit_failed, target_unsafe, lease_lost, runner_lost); final
 
-send_started_at is set by one compare-and-set on the lease after the attempted audit record is synced, immediately before
-the spawn or the link: it marks "the send began". A row without it never sent anything.
+send_started_at is set by one compare-and-set on the lease at P17, after the attempted audit record is synced and the
+target checks are repeated, with no step between it and the spawn or the link: it marks "the send began". A row without
+it never sent anything, and a canceled row never carries it (a failed compare-and-set leaves it null).
 
 the pair is (retro_id, target name); for a pair, at P11 and again inside the claim transaction (P14):
-  a sending row whose lease is not live is resolved first (actor auto:recover; P11 inspects and hashes outside the write
+  a sending row whose lease is not live is resolved first and recovery ALWAYS appends an outcome record (actor auto:recover; P11 inspects and hashes outside the write
   lock, P14 only moves the row by compare-and-set to the state P11 decided):
-      no send_started_at          -> canceled/runner_lost, no audit record
+      no send_started_at          -> canceled/runner_lost, and a failed outcome record with reason runner_lost is
+                                     appended (the attempted record may be missing: a crash before P16, or between P16
+                                     and the compare-and-set of P17)
       command target              -> unknown/runner_lost
       file target                 -> unknown/runner_lost without touching the file system when the row's target_sha256
                                      differs from the current target's; otherwise published when
                                      <directory>/<retro_id>-<id>.md exists as a regular file of the user whose size and
                                      SHA-256 equal the row's, failed/runner_lost when no entry has that name,
-                                     unknown/runner_lost otherwise; the row's stale .pb-*.tmp is unlinked
+                                     unknown/runner_lost otherwise; the row's stale .<id>.tmp is unlinked
+                                     by P11's inspection step (outside the lock, never inside it; a failed unlink is
+                                     a stderr warning)
   a sending row with a live lease                -> exit 20 already_running (details.publication_id)
   a published row and no --again                 -> exit 0, already: true, the newest published row is printed; nothing is sent,
                                                     no hook runs, no audit record is written (a stderr note says so when the
@@ -1777,13 +1784,13 @@ the pair is (retro_id, target name); for a pair, at P11 and again inside the cla
   failed and canceled rows never block a new publication
   --again: again_of = the newest published or unknown row of the pair (null when there is none)
 daily limit: rows with day = today in time_zone that have send_started_at set (any state) or are sending, over all targets,
-  >= publish.per_day -> exit 20 publish_limit (a row canceled or failed before the send began is not counted)
+  >= publish.per_day -> exit 20 publish_limit (a row canceled or failed before the send began is not counted; a canceled row never has send_started_at)
 one BEGIN IMMEDIATE transaction (busy timeout 5 s, else exit 12 store_unwritable with nothing stored) holds the checks and
   the insert, so two concurrent runs for one pair never both send;
   a unique partial index on (retro_id, target) WHERE state = 'sending' is the second wall
 ```
 
-The audit outcome of a row (Audit) follows its state: `published` is `ok`, `failed` is `failed`, `unknown` is `unknown`. A `canceled` row that has an `attempted` record (interrupted after P16, `target_unsafe` at P17, `lease_lost`) gets a `failed` outcome record with the canceled reason; a `canceled` row with no `attempted` record (a hook veto or escalation, `audit_failed`, an interrupt before P16, a dead row without `send_started_at`) gets no audit record. A recovery record (actor `auto:recover`) carries only the inputs the row stores: `expect_payload`, `pipeline`, `stdin_tty` and `actor_source` are null and `decision_id` is `[]`.
+The audit outcome of a row (Audit) follows its state: `published` is `ok`, `failed` is `failed`, `unknown` is `unknown`. A `canceled` row that has an `attempted` record (interrupted after P16, `target_unsafe` at P17, `lease_lost`) gets a `failed` outcome record with the canceled reason; a `canceled` row with no `attempted` record (a hook veto or escalation, `audit_failed`, an interrupt before P16) gets no audit record. A dead row without `send_started_at` is the one exception: it ends `canceled/runner_lost` and recovery appends a `failed` outcome record with reason `runner_lost` even though an `attempted` record may not precede it (a crash before P16 leaves none, one between P16 and the compare-and-set of P17 leaves one with no outcome). A consumer pairs records by `attempt_id` and ignores an outcome that has no `attempted` record. A recovery record (actor `auto:recover`) carries only the inputs the row stores: `expect_payload`, `pipeline`, `stdin_tty` and `actor_source` are null and `decision_id` is `[]`.
 
 The lease is renewed in the background while the row is `sending`; the renewal stops after `timeout` + 600 s plus the timeouts of the `pre-publish` hooks since the claim, or when the main thread's heartbeat is more than 60 s old, so a wedged process cannot hold a pair forever. A file write is bounded by the same wall clock. Exit 75 is the command's own word (Targets): a command that exits 75 after it delivered produces duplicates the tool cannot detect, because the `failed` row blocks nothing.
 
@@ -1825,9 +1832,10 @@ retro publish:
  P16 append the attempted audit record and fsync it; failure -> canceled/audit_failed, exit 12 store_unwritable (retryable),
      nothing sent. Then renew the lease by compare-and-set on (holder pid, start): rowcount 0, or less than timeout + 30 s
      of lease left -> canceled/lease_lost, exit 12 publish_failed (retryable), nothing sent
- P17 set send_started_at by compare-and-set (immediately before the spawn or the link; a failure is lease_lost as in P16),
-     then send the bytes built at P14 (equal by hash to the confirmed ones): the command (after its checks, repeated
-     right before the spawn) or the file
+ P17 repeat the target checks (command: argv[0], argv[1], the #! interpreter; file: the directory walk); failure ->
+     canceled/target_unsafe, exit 20 target_unsafe, nothing sent. Then set send_started_at by compare-and-set (a failure
+     is canceled/lease_lost as in P16) and, with no step in between, spawn the command or link the file, sending the
+     bytes built at P14 (equal by hash to the confirmed ones)
  P18 one compare-and-set write of the final state (published, failed or unknown, with ref and finished_at); append the outcome
      audit record (a failure is the warning audit_incomplete on stderr and in warnings; the exit code is unchanged); a file send whose compare-and-set fails
      after the link prints an error naming the note and leaves the row sending
@@ -1841,7 +1849,7 @@ The payload is built twice from the same stored rows (P9 for the confirmation, P
 
 Before P14 a signal raises at once (exit 128 plus the signal, nothing stored). From P14 on SIGTSTP is ignored and the handler only records the other signals (the deferred mode of `retro run`); the command acts on them at its next safe point:
 
-- P14 to P16 (before the send starts): the row ends `canceled/interrupted` and nothing is sent; a running `pre-publish` hook's group is ended (SIGTERM, 5 s, SIGKILL). When the `attempted` record already exists, the outcome record is `failed` with reason `interrupted`; otherwise there is no audit record.
+- P14 to P17 (before the send starts): the row ends `canceled/interrupted` and nothing is sent; a running `pre-publish` hook's group is ended (SIGTERM, 5 s, SIGKILL). When the `attempted` record already exists, the outcome record is `failed` with reason `interrupted`; otherwise there is no audit record. A signal between the compare-and-set of P17 and the spawn or the link is acted on only after the send starts (the row then ends `unknown/interrupted` for a command, or the file send completes), so a canceled row never carries `send_started_at`.
 - During a command send: its process group gets SIGTERM, 5 s later SIGKILL; the row ends `unknown/interrupted` and the outcome record is `unknown`. During a file send: the write finishes (it is bounded by the payload size) and its outcome stands.
 - After the send: the final write, the outcome record and the post hook run as usual, bounded by 30 s from the signal.
 - Every one of them exits 128 plus the signal and prints no envelope. A second signal exits at once with the same code: the row stays `sending` with its lease, which expires, and the next `retro publish` of the pair resolves it (Idempotency).
@@ -2103,7 +2111,7 @@ A `file` publish target writes its notes outside the state directory, in the dir
 
 ## Audit
 
-From the release that adds `retro publish`, `audit.jsonl` in the state directory records every publication (design guide §6): one `attempted` record before the send (P16, synced with `fsync` before the send starts; when it cannot be written nothing is sent) and one outcome record after it (P18; when it cannot be written the run warns `audit_incomplete` and keeps its exit code). Records are paired by `attempt_id`, the publication id. A row resolved after a crash (Retro publish, Idempotency) gets its outcome record then, with actor `auto:recover`. `audit.jsonl` and `audit.lock` are opened with `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC` and mode 0600 and checked with `fstat`: a regular file owned by the user with `st_nlink == 1`, else `audit_failed`; the first creation of `audit.jsonl` fsyncs the state directory. Appends take `audit.lock` (an exclusive `flock`, waited for at most 5 s), write one whole line with `ensure_ascii=True` (a missing final newline of the file is written first) and are never rewritten or pruned. Fields (copy):
+From the release that adds `retro publish`, `audit.jsonl` in the state directory records every publication (design guide §6): one `attempted` record before the send (P16, synced with `fsync` before the send starts; when it cannot be written nothing is sent) and one outcome record after it (P18; when it cannot be written the run warns `audit_incomplete` and keeps its exit code). Records are paired by `attempt_id`, the publication id. A row resolved after a crash (Retro publish, Idempotency) always gets an outcome record then, with actor `auto:recover`, also when the row never reached the send: a dead row without `send_started_at` gets a `failed` outcome with reason `runner_lost`, which may have no `attempted` record before it. A consumer pairs records by `attempt_id` and ignores an outcome that has no `attempted` record. `audit.jsonl` and `audit.lock` are opened with `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC` and mode 0600 and checked with `fstat`: a regular file owned by the user with `st_nlink == 1`, else `audit_failed`; the first creation of `audit.jsonl` fsyncs the state directory. Appends take `audit.lock` (an exclusive `flock`, waited for at most 5 s), write one whole line with `ensure_ascii=True` (a missing final newline of the file is written first) and are never rewritten or pruned. Fields (copy):
 
 ```text
 v             1
@@ -2124,7 +2132,7 @@ inputs        {retro_id, key, digest_sha256, payload_sha256, payload_bytes, payl
 result        attempted | ok | failed | unknown
 changed       null for attempted and unknown, true for ok, false for failed
 reason        null for attempted and ok, else the publication's reason token (the canceled reason for a canceled row
-              that has an attempted record)
+              that has an attempted record, and runner_lost for a recovered row that never began its send)
 ```
 
 `target_sha256` is the SHA-256 of the canonical JSON (as the payload) of the target's validated config object: for a command `type`, `include`, `max_bytes` in bytes, `timeout` in milliseconds, `env_allowlist`, `argv[0]` and the argument count only (`argv[1:]` is not covered, because it can hold an address); for a file `type`, `include`, `max_bytes` and `directory`. It is evidence of which program or directory was configured, not of its arguments. A record never holds payload text, model text, a path from a transcript, `argv`, the note's path, the command's output, `ref` or a credential. Example of a pair:
