@@ -20,8 +20,12 @@ state in the report and in ``meta``, never an exit code, and never touches ``com
 ``last_complete_ingest_at`` or ``clean_ingest_seq``. A store that cannot be written raises its
 ``CliError``, as for the claude-session capture.
 
-The ``review-run`` source belongs to a later change (TODO(#43): review-run collection, PR 3); the
-collection reports it as ``not_run`` until then.
+The ``review-run`` source is one ``list --limit 2000`` call (review-run has no ``show`` and no
+update time), parsed with the same strictness, whose runs are compared with their stored rows and
+written in batches of ``REVIEW_BATCH`` only when a column differs. Its identity columns never change
+once stored, except that an ``agent_id`` or ``csession_id`` that was NULL (review-run records them
+when it launches the agent, after the run exists) may be set once; a finished run keeps its final
+columns. A violation is one error and leaves the stored row as it was.
 """
 
 from __future__ import annotations
@@ -35,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from . import asversion
+from . import asversion, rrversion
 from .csversion import Presence, VersionCheck
 from .gateway import CallResult, CallStatus, Gateway
 from .harness import (
@@ -73,7 +77,14 @@ FAILED_TTL = timedelta(hours=6)
 STATUSES = ("launching", "live", "parked", "tearing_down", "torn_down")
 COST_MAX = 1_000_000.0
 
-META_STATE = "records.agent-spawn"
+# review-run: one ``list`` call of at most this many runs (the newest of the window), written in
+# transactions of at most REVIEW_BATCH rows.
+REVIEW_LIMIT = 2000
+REVIEW_BATCH = 500
+COUNT_MAX = 2**31
+MAX_WARNINGS = 16
+SEVERITIES = ("blocker", "major", "minor", "nit", "info", "unspecified")
+
 META_FAILED = "records.agent-spawn.failed"
 META_CURSOR = "records.agent-spawn.cursor"
 
@@ -94,6 +105,13 @@ _UUID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     _ASCII,
 )
+_REVIEW_ID = re.compile(r"rr-[a-z2-7]{8}", _ASCII)
+# review-run's own grammars (``schemas/defs.json`` ``skill``, ``repo_id`` and ``pr`` of the pinned
+# release; ``tests/test_records_review.py`` pins these expressions to the files).
+_SKILL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", _ASCII)
+_HOST = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
+_REPO = re.compile(_HOST + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+", _ASCII)
+_PR = re.compile(_HOST + r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}", _ASCII)
 _TOKEN = re.compile(r"[a-z][a-z0-9_-]{0,63}", _ASCII)  # state, mode, outcome ... of a sibling
 _KIND = re.compile(
     r"[a-z0-9][a-z0-9_-]{0,63}", _ASCII
@@ -416,6 +434,179 @@ def _parse_run(obj: dict[str, Any], future_ms: int) -> tuple[RunRow, int]:
     return row, nulled
 
 
+# --- the review-run document ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReviewRecord:
+    """One run of ``review-run list``, the kept members only (``review_records`` columns)."""
+
+    run_id: str
+    agent_id: str | None
+    csession_id: str | None
+    previous_run: str | None
+    state: str
+    mode: str
+    phase: str | None
+    reason: str | None
+    verdict: str | None
+    risk: str | None
+    coverage_status: str | None
+    teardown: str | None
+    exit_code: int | None
+    skill: str
+    repo: str
+    pr: str
+    severity_counts: str | None  # compact JSON of the six counts, or None while summary is null
+    warnings: str  # compact JSON array of closed codes
+    created_at: int
+    escalated_at: int | None
+    finished_at: int | None
+    canonical: str = field(default="", compare=False, repr=False)  # the whole entry, for duplicates
+
+    def values(self) -> tuple[Any, ...]:
+        return tuple(getattr(self, name) for name in REVIEW_COLUMNS)
+
+    def age_ms(self) -> int:
+        """The instant retention measures: ``coalesce(finished_at, escalated_at, created_at)``."""
+        for value in (self.finished_at, self.escalated_at):
+            if value is not None:
+                return value
+        return self.created_at
+
+
+REVIEW_COLUMNS = (
+    "run_id",
+    "agent_id",
+    "csession_id",
+    "previous_run",
+    "state",
+    "mode",
+    "phase",
+    "reason",
+    "verdict",
+    "risk",
+    "coverage_status",
+    "teardown",
+    "exit_code",
+    "skill",
+    "repo",
+    "pr",
+    "severity_counts",
+    "warnings",
+    "created_at",
+    "escalated_at",
+    "finished_at",
+)
+# Never change once stored (review-run sets them when it creates the run).
+_REVIEW_IDENTITY = ("skill", "repo", "pr", "mode", "previous_run")
+# NULL until review-run launches the agent, then fixed: a value may be set once, never changed.
+_REVIEW_SET_ONCE = ("agent_id", "csession_id")
+# Final once the run is finished (``finished_at`` is stored); ``teardown`` and ``warnings`` still change.
+_REVIEW_FINAL = (
+    "state",
+    "exit_code",
+    "finished_at",
+    "verdict",
+    "risk",
+    "severity_counts",
+    "coverage_status",
+)
+
+
+def _severity_counts(value: object) -> str:
+    """The six counts as compact JSON in a fixed key order; any other shape is ``Invalid``."""
+    obj = _object(value)
+    if set(obj) != set(SEVERITIES):
+        raise Invalid("severity_counts is not the six counts")
+    counts = {key: _integer(obj[key], 0, COUNT_MAX) for key in SEVERITIES}
+    return _compact(counts)
+
+
+def _warning_codes(value: object) -> str:
+    if not isinstance(value, list) or len(value) > MAX_WARNINGS:
+        raise Invalid("warnings is not a short array")
+    return _compact([_text(item, _TOKEN, 64) for item in value])
+
+
+def _review_record(obj: dict[str, Any], future_ms: int) -> ReviewRecord:
+    summary = _member(obj, "summary")
+    verdict = risk = coverage = counts = None
+    if summary is not None:
+        done = _object(summary)
+        verdict = _text(_member(done, "verdict"), _TOKEN, 64)
+        risk = _text(_member(done, "risk"), _TOKEN, 64)
+        coverage = _text(_member(done, "coverage_status"), _TOKEN, 64)
+        counts = _severity_counts(_member(done, "severity_counts"))
+    created = _instant(_member(obj, "created_at"), future_ms)
+    assert created is not None
+    return ReviewRecord(
+        run_id=_text(_member(obj, "run_id"), _REVIEW_ID, _MAX_ID),
+        agent_id=_text(_member(obj, "agent_id"), _AGENT_ID, _MAX_ID, nullable=True),
+        csession_id=_text(_member(obj, "csession_id"), _CSESSION_ID, _MAX_ID, nullable=True),
+        previous_run=_text(_member(obj, "previous_run"), _REVIEW_ID, _MAX_ID, nullable=True),
+        state=_text(_member(obj, "state"), _TOKEN, 64),
+        mode=_text(_member(obj, "mode"), _TOKEN, 64),
+        phase=_text(_member(obj, "phase"), _TOKEN, 64, nullable=True),
+        reason=_text(_member(obj, "reason"), _TOKEN, 64, nullable=True),
+        verdict=verdict,
+        risk=risk,
+        coverage_status=coverage,
+        teardown=_text(_member(obj, "teardown"), _TOKEN, 64, nullable=True),
+        exit_code=_integer(_member(obj, "exit_code"), 0, 255, nullable=True),
+        skill=_text(_member(obj, "skill"), _SKILL, 128),
+        repo=_text(_member(obj, "repo"), _REPO, 255),
+        pr=_text(_member(obj, "pr"), _PR, 266),
+        severity_counts=counts,
+        warnings=_warning_codes(_member(obj, "warnings")),
+        created_at=created,
+        escalated_at=_instant(_member(obj, "escalated_at"), future_ms, nullable=True),
+        finished_at=_instant(_member(obj, "finished_at"), future_ms, nullable=True),
+        canonical=_canonical(obj),
+    )
+
+
+def parse_review_list(
+    text: str, *, now_ms: int, cutoff_ms: int
+) -> tuple[list[ReviewRecord], int, bool]:
+    """The valid runs of a ``review-run list`` document, the number of entries dropped as errors
+    and the document's ``truncated``. A document that is not one strict JSON object with a
+    ``runs`` array and a boolean ``truncated`` is ``Invalid``.
+
+    An entry is dropped whole, one error each, when any kept member is missing or out of grammar
+    or an instant is outside 1970 to one day past the clock; an entry whose
+    ``coalesce(finished_at, escalated_at, created_at)`` is older than ``cutoff_ms`` is dropped
+    without an error (``prune`` would delete its row at once). A ``run_id`` listed twice with
+    identical entries keeps one; entries of one id that differ in any member are all dropped, one
+    error per distinct form, so a forged duplicate can neither replace nor shadow the real run."""
+    doc = strict_loads(text)
+    if (
+        not isinstance(doc, dict)
+        or not isinstance(doc.get("runs"), list)
+        or not isinstance(doc.get("truncated"), bool)
+    ):
+        raise Invalid("not a review-run list document")
+    future_ms = now_ms + FUTURE_SLACK // _MS
+    errors = 0
+    by_id: dict[str, dict[str, ReviewRecord]] = {}
+    for item in doc["runs"]:
+        try:
+            record = _review_record(_object(item), future_ms)
+        except Invalid:
+            errors += 1
+            continue
+        if record.age_ms() < cutoff_ms:
+            continue
+        by_id.setdefault(record.run_id, {})[record.canonical] = record
+    kept: list[ReviewRecord] = []
+    for forms in by_id.values():
+        if len(forms) == 1:
+            kept.extend(forms.values())
+        else:
+            errors += len(forms)
+    return kept, errors, doc["truncated"]
+
+
 # --- the store --------------------------------------------------------------------------------
 
 
@@ -498,6 +689,32 @@ def upsert_agent_record(
         ],
     )
     return Upsert.INSERTED if current is None else Upsert.UPDATED
+
+
+def classify_review(stored: tuple[Any, ...] | None, record: ReviewRecord) -> Upsert | None:
+    """What to do with ``record`` given its stored row (the ``REVIEW_COLUMNS`` values) or None:
+    ``INSERTED`` (no stored row), ``UPDATED`` (rewrite), ``UNCHANGED``, or None for a violation of
+    the immutability rules (an error; the stored row stays as it is)."""
+    if stored is None:
+        return Upsert.INSERTED
+    now = record.values()
+    old = dict(zip(REVIEW_COLUMNS, stored, strict=True))
+    new = dict(zip(REVIEW_COLUMNS, now, strict=True))
+    if any(old[name] != new[name] for name in _REVIEW_IDENTITY):
+        return None
+    if any(old[name] is not None and old[name] != new[name] for name in _REVIEW_SET_ONCE):
+        return None
+    if old["finished_at"] is not None and any(old[name] != new[name] for name in _REVIEW_FINAL):
+        return None
+    return Upsert.UNCHANGED if stored == now else Upsert.UPDATED
+
+
+_REVIEW_UPSERT = (
+    f"INSERT INTO review_records ({', '.join(REVIEW_COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in REVIEW_COLUMNS)}) "
+    "ON CONFLICT (run_id) DO UPDATE SET "
+    + ", ".join(f"{name} = excluded.{name}" for name in REVIEW_COLUMNS[1:])
+)
 
 
 def _meta_text(conn: sqlite3.Connection, key: str) -> str | None:
@@ -585,7 +802,9 @@ def _version_text(version: tuple[int, int, int] | None) -> str | None:
 
 
 class _Collection:
-    """The state of one agent-spawn collection."""
+    """The state of one agent-spawn collection; ``_ReviewCollection`` is the review-run one."""
+
+    SOURCE = AGENT_SPAWN
 
     def __init__(
         self,
@@ -609,6 +828,7 @@ class _Collection:
         self.version: tuple[int, int, int] | None = None
         self.capped = False
         self.nulled = False
+        self.truncated = False  # review-run's list had more runs than the limit
         self.cache: dict[str, tuple[int, int]] = {}
         self.cursor: Key | None = None
         self.cursor_changed = False
@@ -625,23 +845,26 @@ class _Collection:
         short transaction (every path ends here, ``skipped`` and ``failed`` included)."""
         self.counts.state = state
         if state in (ABSENT, TOO_OLD, FAILED):
-            self.warnings.append(f"records_unusable: {AGENT_SPAWN}: {state}")
+            self.warnings.append(f"records_unusable: {self.SOURCE}: {state}")
         elif state == SKIPPED:
-            self.warnings.append(f"records_capture_skipped: {AGENT_SPAWN}")
+            self.warnings.append(f"records_capture_skipped: {self.SOURCE}")
         elif state == PARTIAL:
-            self.warnings.append(f"records_capture_partial: {AGENT_SPAWN}")
+            self.warnings.append(f"records_capture_partial: {self.SOURCE}")
+        if self.truncated:
+            self.warnings.append(f"records_truncated: {self.SOURCE}")
         if self.capped:
-            self.warnings.append(f"records_capped: {AGENT_SPAWN}")
+            self.warnings.append(f"records_capped: {self.SOURCE}")
         if self.nulled:
-            self.warnings.append(f"records_values_nulled: {AGENT_SPAWN}")
+            self.warnings.append(f"records_values_nulled: {self.SOURCE}")
+        meta_key = f"records.{self.SOURCE}"
         with self.store.transaction() as conn:
-            stored = _loads(_meta_text(conn, META_STATE))
+            stored = _loads(_meta_text(conn, meta_key))
             last_ok = stored.get("last_ok_at") if isinstance(stored, dict) else None
             if not (last_ok is None or _is_ms(last_ok)):
                 last_ok = None
             _set_meta(
                 conn,
-                META_STATE,
+                meta_key,
                 _compact(
                     {
                         "state": state,
@@ -667,16 +890,19 @@ class _Collection:
 
     # -- the steps ----------------------------------------------------------------------------
 
-    def run(self) -> None:
-        if self.remaining() < MIN_CALL_SECONDS:
-            self.finish(SKIPPED)
-            return
-        check: VersionCheck = asversion.check_version(
+    def check_version(self) -> VersionCheck:
+        return asversion.check_version(
             self.gateway,
             self.command,
             asversion.MIN_AS_RECORDS,
             timeout=min(asversion.VERSION_TIMEOUT, self.remaining()),
         )
+
+    def run(self) -> None:
+        if self.remaining() < MIN_CALL_SECONDS:
+            self.finish(SKIPPED)
+            return
+        check = self.check_version()
         self.version = check.version
         if check.presence is Presence.MISSING:
             self.finish(ABSENT)
@@ -685,9 +911,9 @@ class _Collection:
         elif check.presence is not Presence.OK:
             self.finish(TOO_OLD)
         else:
-            self.collect_agents()
+            self.collect_source()
 
-    def collect_agents(self) -> None:
+    def collect_source(self) -> None:
         if self.remaining() < MIN_CALL_SECONDS:
             self.finish(SKIPPED)
             return
@@ -810,6 +1036,82 @@ class _Collection:
         return 1 if outcome is Upsert.INSERTED else 0
 
 
+class _ReviewCollection(_Collection):
+    """One review-run collection: ``--version``, one ``list`` call, then the compare-and-write
+    batches. No failure cache and no cursor (there is no per-run call to fail or to rotate)."""
+
+    SOURCE = REVIEW_RUN
+
+    def check_version(self) -> VersionCheck:
+        return rrversion.check_version(
+            self.gateway, self.command, timeout=min(rrversion.VERSION_TIMEOUT, self.remaining())
+        )
+
+    def collect_source(self) -> None:
+        if self.remaining() < MIN_CALL_SECONDS:
+            self.finish(SKIPPED)
+            return
+        listed = self.run_call(
+            [
+                self.command,
+                "list",
+                "--since",
+                f"{self.days}d",
+                "--limit",
+                str(REVIEW_LIMIT),
+                "--json",
+            ],
+            LIST_TIMEOUT,
+            LIST_OUTPUT_LIMIT,
+        )
+        if not listed.ok:
+            self.finish(FAILED)
+            return
+        try:
+            found, dropped, self.truncated = parse_review_list(
+                listed.stdout, now_ms=self.now_ms, cutoff_ms=self.cutoff_ms
+            )
+        except Invalid:
+            self.finish(FAILED)
+            return
+        self.counts.errors += dropped
+        self.counts.listed = len(found)
+        # Newest first, so a table at its cap keeps the runs that matter most.
+        order = sorted(found, key=lambda r: (r.created_at, r.run_id), reverse=True)
+        budget_ended = False
+        for start in range(0, len(order), REVIEW_BATCH):
+            if self.remaining() < MIN_CALL_SECONDS:
+                budget_ended = True
+                break
+            with self.store.transaction() as conn:
+                self.write_batch(conn, order[start : start + REVIEW_BATCH])
+        self.finish(PARTIAL if budget_ended or self.capped else OK)
+
+    def write_batch(self, conn: sqlite3.Connection, batch: list[ReviewRecord]) -> None:
+        """Compare each run with its stored row (read in this transaction) and write what
+        differs; nothing else is written."""
+        marks = ", ".join("?" for _ in batch)
+        stored = {
+            row[0]: tuple(row)
+            for row in conn.execute(
+                f"SELECT {', '.join(REVIEW_COLUMNS)} FROM review_records WHERE run_id IN ({marks})",
+                [r.run_id for r in batch],
+            )
+        }
+        rows = conn.execute("SELECT COUNT(*) FROM review_records").fetchone()[0]
+        for record in batch:
+            verdict = classify_review(stored.get(record.run_id), record)
+            if verdict is None:
+                self.counts.errors += 1
+            elif verdict is Upsert.INSERTED and rows >= ROW_CAP:
+                # todo(#43): a capped table recovers only as rows age out (PR 5, prune).
+                self.capped = True
+            elif verdict is not Upsert.UNCHANGED:
+                conn.execute(_REVIEW_UPSERT, record.values())
+                self.counts.captured += 1
+                rows += 1 if verdict is Upsert.INSERTED else 0
+
+
 def collect(gateway: Gateway, store: Store, settings: Settings, deadline: float) -> RecordCounts:
     """The record collection of one real ingest, for the sources ``harness.records`` lists, after
     the claude-session capture and under the same lease and budget. Never raises for anything a
@@ -829,7 +1131,17 @@ def collect(gateway: Gateway, store: Store, settings: Settings, deadline: float)
         counts.agent_spawn = run.counts
         counts.warnings.extend(run.warnings)
     if REVIEW_RUN in listed:
-        counts.review_run.state = NOT_RUN  # TODO(#43): review-run collection (PR 3)
+        review = _ReviewCollection(
+            gateway,
+            store,
+            settings.harness.review_run_cmd,
+            window_days(settings.retention.sessions),
+            settings.retention.sessions,
+            deadline,
+        )
+        review.run()
+        counts.review_run = review.counts
+        counts.warnings.extend(review.warnings)
     return counts
 
 
@@ -837,14 +1149,19 @@ __all__ = [
     "AGENT_SPAWN",
     "CAP_PER_RUN",
     "FAILED_CACHE",
+    "REVIEW_BATCH",
+    "REVIEW_LIMIT",
     "ROW_CAP",
     "AgentRecord",
     "ListEntry",
     "RecordCounts",
+    "ReviewRecord",
     "RunRow",
     "SourceCounts",
+    "classify_review",
     "collect",
     "parse_list",
+    "parse_review_list",
     "parse_show",
     "upsert_agent_record",
 ]

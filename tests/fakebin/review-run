@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Fake review-run for tests. Scripted per test; the format is in tests/fake_review_run.py.
+
+Only what the record collection of session-audit calls exists: ``--version`` and ``list`` (review-run
+0.24.0, pinned under tests/schemas/review-run). Standard library only, so it runs under any
+python3. It prints exactly what the scenario says; the test helper validates every scripted
+document against review-run's pinned schemas when the scenario is written, and records what was
+printed in the call log.
+
+Environment:
+  FAKE_REVIEW_RUN_SCENARIO  path of the scenario JSON file (required)
+  FAKE_REVIEW_RUN_LOG       path of the call log, JSON lines (required)
+
+Scenario: {"<key>": [step, ...]} where key is ``list`` or ``--version``. The nth call with a key
+gets step n; calls past the last repeat the last step. A step is {"stdout": <json or text>,
+"stderr": text, "exit": int, "sleep": seconds (before printing), "sleep_after": seconds (after
+printing), "ignore_term": bool (SIGTERM is ignored), "pid_file": path (the pid is written there
+before the sleep)}.
+
+Grammar: argparse, built like review-run's own parser (cli.py ``build_parser``; the reference
+source is read-only and never imported): no abbreviations; ``--json`` before or after the
+subcommand; ``list`` takes ``--state S`` (repeatable), ``--pr``, ``--repo``, ``--label`` (repeatable),
+``--head``, ``--since`` (an integer with a unit ms, s, m, h or d, or an RFC 3339 timestamp) and
+``--limit N`` (a positive integer of at most 9 digits). A usage error is exit 2 with
+``review-run: error: ...`` on stderr and the error envelope on stdout when --json is in argv, logged
+under the key ``<usage>`` without consuming a step.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import signal
+import sys
+import time
+
+UNSCRIPTED = 99
+USAGE = 2
+PROG = "review-run"
+SINCE = re.compile(
+    r"(?:0|[0-9]+)(?:ms|s|m|h|d)?"
+    r"|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+    re.ASCII,
+)
+LIMIT = re.compile(r"[1-9][0-9]{0,8}", re.ASCII)
+
+
+class UsageFailure(Exception):
+    pass
+
+
+class VersionRequested(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        raise UsageFailure(message)
+
+    def exit(self, status=0, message=None):
+        raise UsageFailure("exit %s" % status)
+
+
+class VersionAction(argparse.Action):
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, **_):
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        raise VersionRequested
+
+
+def checked(pattern, what):
+    def convert(value):
+        if pattern.fullmatch(value) is None:
+            raise argparse.ArgumentTypeError("not a valid %s" % what)
+        return value
+
+    return convert
+
+
+def build_parser():
+    parser = Parser(prog=PROG)
+    parser.add_argument("--version", action=VersionAction)
+    parser.add_argument("--json", action="store_true")
+    commands = parser.add_subparsers(dest="command", required=True)
+    child = commands.add_parser("list", allow_abbrev=False)
+    child.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    child.add_argument("--state", action="append", choices=("running", "done", "escalated", "failed"))
+    child.add_argument("--pr")
+    child.add_argument("--repo")
+    child.add_argument("--label", action="append")
+    child.add_argument("--head")
+    child.add_argument("--since", type=checked(SINCE, "--since"))
+    child.add_argument("--limit", type=checked(LIMIT, "--limit"))
+    return parser
+
+
+def write_line(path, entry):
+    data = (json.dumps(entry) + "\n").encode("utf-8")
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+        finally:
+            os.close(fd)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def append(path, entry):
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_line(path, entry)
+
+
+def log_start(log_path, key, entry):
+    """Count the earlier calls with ``key`` and append this call's line, as one locked step."""
+    with open(log_path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        seen = 0
+        if os.path.exists(log_path):
+            with open(log_path, encoding="utf-8") as handle:
+                for line in handle:
+                    if json.loads(line).get("key") == key:
+                        seen += 1
+        write_line(log_path, entry)
+    return seen
+
+
+def refuse(log_path, argv, message):
+    envelope = {"error": {"code": "usage", "message": "invalid arguments"}}
+    sys.stderr.write("%s: error: %s\n" % (PROG, message))
+    text = ""
+    if "--json" in argv:
+        text = json.dumps(envelope) + "\n"
+        sys.stdout.write(text)
+    sys.stdout.flush()
+    append(
+        log_path,
+        {"key": "<usage>", "argv": argv, "pid": os.getpid(), "printed": {"stdout": text, "exit": USAGE}},
+    )
+    return USAGE
+
+
+def as_text(stdout):
+    return stdout if isinstance(stdout, str) else json.dumps(stdout) + "\n"
+
+
+def main(argv):
+    scenario_path = os.environ["FAKE_REVIEW_RUN_SCENARIO"]
+    log_path = os.environ["FAKE_REVIEW_RUN_LOG"]
+    with open(scenario_path, encoding="utf-8") as handle:
+        scenario = json.load(handle)
+    key = "--version"
+    try:
+        args = build_parser().parse_args(argv)
+        key = args.command
+    except VersionRequested:
+        pass
+    except UsageFailure as failure:
+        return refuse(log_path, argv, str(failure))
+    call_id = "%d-%d" % (os.getpid(), time.time_ns())
+    entry = {"key": key, "argv": argv, "pid": os.getpid(), "id": call_id, "printed": None}
+    steps = scenario.get(key)
+    if not steps:
+        entry["printed"] = {"stdout": "", "exit": UNSCRIPTED}
+        log_start(log_path, key, entry)
+        sys.stderr.write("fake review-run: no step scripted for %r\n" % key)
+        return UNSCRIPTED
+    seen = log_start(log_path, key, entry)
+    step = steps[min(seen, len(steps) - 1)]
+    text = as_text(step.get("stdout", ""))
+    if step.get("ignore_term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if step.get("pid_file"):
+        with open(step["pid_file"], "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+    if step.get("sleep"):
+        time.sleep(step["sleep"])
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    sys.stderr.write(step.get("stderr", ""))
+    sys.stderr.flush()
+    if step.get("sleep_after"):
+        time.sleep(step["sleep_after"])
+    append(log_path, {"done": call_id, "printed": {"stdout": text, "exit": step.get("exit", 0)}})
+    return step.get("exit", 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
