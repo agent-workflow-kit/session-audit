@@ -1706,17 +1706,17 @@ def review_key(
     conn: sqlite3.Connection, index: RecordIndex, session_id: str, snapshot: Any
 ) -> tuple[str | None, str | None] | None:
     """``(repo, state)`` of the matched review record, for ``usage --by review_repo|review_state``
-    (None without a match or while ``review-run`` is not listed). Each is read through its
-    grammar, so a stored value that does not fit is null (never a label of its own)."""
+    (None without a match or while ``review-run`` is not listed). The winner is read as the slot
+    reads it (``_review_doc``): a winner whose required fields are unusable leaves the slot
+    ``unmatched`` and the key None (fail-closed, no fallback to the next candidate); an optional
+    value that does not fit is null, never a label of its own."""
     review = _match_pair(index, session_id, snapshot)[1]
     if review is None:
         return None
-    row = conn.execute(
-        "SELECT repo, state FROM review_records WHERE run_id = ?", (review.record_id,)
-    ).fetchone()
-    if row is None:
+    doc = _review_doc(conn, review.record_id)  # the slot's own validation: fail-closed together
+    if doc is None:
         return None
-    return _read_text(row[0], _REPO, 255), _read_text(row[1], _TOKEN, 64)
+    return doc["repo"], doc["state"]
 
 
 @_decoding

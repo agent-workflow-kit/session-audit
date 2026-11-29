@@ -856,15 +856,89 @@ def test_a_stored_repo_none_is_the_null_group_not_a_forged_label(
     assert [r["key"] for r in doc["rows"]] == [[None]]
 
 
-def test_review_key_validates_repo_and_state_independently(
+def test_review_key_is_the_null_group_when_a_required_field_of_the_winner_is_unusable(
     home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """The slot is `unmatched` (fail-closed: no fallback to another candidate), so the key is the
+    null group for both dimensions, never a state read from a row the slot refused."""
     configure(home, BOTH)
     add_agent(home, A1, claude=S1)
     add_review(home, R1, agent=A1, state="done")
     tamper(home, f"UPDATE review_records SET repo = 'bad repo' WHERE run_id = '{R1}'")
+    assert slots(capsys, gw)["review_run"]["state"] == "unmatched"
     doc = usage(capsys, gw, "--by", "review_state,review_repo")
-    assert {tuple(r["key"]) for r in doc["rows"]} == {("done", None), (None, None)}
+    assert {tuple(r["key"]) for r in doc["rows"]} == {(None, None)}
+
+
+def test_a_newer_hostile_review_makes_the_slot_and_the_key_fail_closed_together(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(home, BOTH)
+    add_snapshot(home, C1, [S1])
+    add_agent(home, A1, csession=C1, claude=S1)
+    add_review(home, R1, agent=A1, csession=C1, state="done", created=T0)
+    add_review(home, R2, agent=A1, csession=C1, state="failed", created=T0 + 50)
+    tamper(home, f"UPDATE review_records SET pr = 'x y' WHERE run_id = '{R2}'")
+    assert slots(capsys, gw)["review_run"]["state"] == "unmatched"  # no fallback to R1
+    doc = usage(capsys, gw, "--by", "review_state")
+    assert {tuple(r["key"]) for r in doc["rows"]} == {(None,)}
+    sql(home, "DELETE FROM review_records WHERE run_id = ?", R2)  # the hostile row gone: R1 joins
+    assert slots(capsys, gw)["review_run"]["record"]["run_id"] == R1
+    assert {tuple(r["key"]) for r in usage(capsys, gw, "--by", "review_state")["rows"]} == {
+        ("done",),
+        (None,),
+    }
+
+
+def test_a_forged_agent_that_loses_ranking_still_lets_a_review_naming_it_join(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pinned consequence of the candidate-set exemption: a forged agent claiming the victim's
+    csession_id is a candidate even when it loses, so a forged review naming it and carrying the
+    victim's csession_id joins (by csession_id). It takes the slot only when no stronger direct
+    review exists."""
+    configure(home, BOTH)
+    add_snapshot(home, C1, [S1])
+    add_agent(home, A1, csession=C1, claude=S1)  # the real agent: wins (both)
+    add_agent(home, A2, csession=C1, claude=None, updated=T0 + 99)  # forged: loses on strength
+    add_review(home, R2, agent=A2, csession=C1)  # forged review naming the forged agent
+    got = slots(capsys, gw)
+    assert got["agent_spawn"]["record"]["agent_id"] == A1
+    assert (got["review_run"]["record"]["run_id"], got["review_run"]["via"]) == (R2, "csession_id")
+    add_review(home, R1, agent=A1, csession=None, created=T0 - 500)  # real, direct: stronger
+    got = slots(capsys, gw)
+    assert (got["review_run"]["record"]["run_id"], got["review_run"]["via"]) == (R1, "agent_id")
+
+
+def _without_flags(doc: dict[str, Any]) -> dict[str, Any]:
+    """The usage rows and totals minus the `rolled_up` flag (the one thing a rollup may add)."""
+    rows = [{k: v for k, v in r.items() if k != "flags"} for r in doc["rows"]]
+    return {"rows": rows, "totals": {k: v for k, v in doc["totals"].items() if k != "flags"}}
+
+
+def test_usage_by_review_state_and_repo_are_exact_over_rolled_up_sessions(
+    home: Path, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """D25: the dimension is a per-session attribute read before the event fold, so sessions whose
+    events were rolled up into 15-minute totals give the same rows as the events did."""
+    from .rolluphelp import roll_up
+
+    configure(home, BOTH)
+    seed_reviews(home)  # S1 done/app, S2 failed/lib, S3 no review
+    dims = ("review_state", "review_repo", "review_state,review_repo", "day,review_state")
+    before = {d: usage(capsys, gw, "--by", d) for d in dims}
+    assert before["review_state"]["totals"]["sessions"] == 3
+    assert sum(map(sum, (r["tokens"].values() for r in before["review_state"]["rows"]))) > 0
+    assert roll_up(home, (S1, S2, S3)) > 0
+    conn = db(home)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE counted = 1").fetchone()[0] == 0
+    finally:
+        conn.close()
+    for d in dims:
+        after = usage(capsys, gw, "--by", d)
+        assert _without_flags(after) == _without_flags(before[d]), d
+    assert "rolled_up" in usage(capsys, gw, "--by", "review_state")["totals"]["flags"]
 
 
 def test_usage_review_dimensions_with_a_limit_keep_the_totals(
