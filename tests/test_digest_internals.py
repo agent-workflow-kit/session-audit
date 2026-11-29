@@ -4,6 +4,7 @@ pass 2 over more than one file with the restart bookkeeping. None of them change
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import sqlite3
@@ -113,6 +114,31 @@ def test_newest_key_treats_every_item_with_no_time_of_its_own_as_newest() -> Non
     assert keys[2] == keys[3] < keys[0] < keys[1]
 
 
+def test_newest_key_of_a_rank_0_item_with_no_time_stays_the_oldest() -> None:
+    scan = new_scan()  # only rank >= 1 counts as newest; a main item with no time sorts oldest
+    scan.add(TC, 100, 1, 0, 10, 0)
+    scan.add(TC, None, 2, 0, 10, 0)
+    scan.add(SUB, None, 0, 0, 10, 1, 0, False)
+    keys = [scan.newest_key(seq) for seq in range(3)]
+    assert keys[1] == 1 and keys[0] < keys[1]  # -ts is -100 for the timed item, +1 for no time
+    assert keys[2] < keys[0]
+
+
+@pytest.mark.parametrize("column", ["block", "source"])
+@pytest.mark.parametrize("wide_first", [True, False])
+def test_a_key_field_at_its_width_is_clamped_not_masked_and_not_spilled(
+    column: str, wide_first: bool
+) -> None:
+    """A value at 1 << bits clamps to the top value and ties with it (then the sequence decides);
+    a mask would sort it first, a missing clamp would spill into the field above."""
+    top, wide = {"block": (1023, 1 << 10), "source": ((1 << 20) - 2, 1 << 20)}[column]
+    scan = new_scan()
+    for value in (wide, top) if wide_first else (top, wide):
+        block, source = (value, MAIN_SOURCE) if column == "block" else (0, value)
+        scan.add(SUB, 5, 7, block, 10, 0, source, False)
+    assert scan.time_order() == [0, 1]
+
+
 # --- the priority table --------------------------------------------------------------------------
 
 
@@ -198,10 +224,26 @@ def test_a_value_through_the_pipeline_then_trimmed_cannot_forge_a_field() -> Non
 # --- agent books ---------------------------------------------------------------------------------
 
 
+def test_the_open_limits_are_pinned() -> None:
+    assert digest.MAX_AGENT_OPENS == 50
+    assert digest.MAX_RESTARTS == 2
+    assert digest.PASS2_OPEN_RESERVE == 20
+
+
 def test_opens_are_capped_per_session() -> None:
     books = _AgentBooks()
-    opened = [books.take(i) for i in range(digest.MAX_AGENT_OPENS + 5)]
+    opened = [books.take(i, pass_two=True) for i in range(digest.MAX_AGENT_OPENS + 5)]
     assert opened.count(True) == digest.MAX_AGENT_OPENS and opened[-1] is False
+
+
+def test_pass_1_leaves_the_reserve_for_pass_2() -> None:
+    books = _AgentBooks()
+    first = digest.MAX_AGENT_OPENS - digest.PASS2_OPEN_RESERVE
+    assert all(books.take(i) for i in range(first))  # 30 agents with no item to keep
+    assert books.take(first) is False  # pass 1 may not touch the reserve
+    assert all(books.take(i, pass_two=True) for i in range(first, first + 20))
+    assert books.take(first + 20, pass_two=True) is False
+    assert books.opens == digest.MAX_AGENT_OPENS
 
 
 def test_an_unread_agent_is_not_opened_again_and_keeps_its_slot() -> None:
@@ -235,8 +277,8 @@ def test_cap_counts_opens_across_restarts() -> None:
     for i in range(30):
         assert books.take(i)
     books.fail([0])
-    spent = sum(books.take(i) for i in range(1, 30))
-    assert books.opens == 30 + spent and books.opens <= digest.MAX_AGENT_OPENS
+    spent = sum(books.take(i, pass_two=True) for i in range(1, 30))
+    assert spent == 20 and books.opens == digest.MAX_AGENT_OPENS  # stopped at the cap
 
 
 # --- pass 2 over more than one file --------------------------------------------------------------
@@ -392,6 +434,135 @@ def test_a_main_file_that_changed_stops_before_any_agent_is_opened(
         scan.agents.append(digest._Agent("agent", agent_path))
         Path(os.fsdecode(main_path)).write_bytes(b"y" * 400)
         out = digest._render_kept(run, scan, set(range(len(scan))))
-        assert out.main_changed and scan.books.opens == 0
+        assert not out.ok and out.main_changed and scan.books.opens == 0
+
+    with_run(corpus, gw, body)
+
+
+def test_a_scan_missing_an_item_of_the_agent_file_makes_the_agent_bad(
+    corpus: Corpus, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pass 2 maps the file's items to scan items by position: the scan must hold every item of
+    the file (format 3 does; issue 2 must keep that, or key by offset and block)."""
+    two_file_session(corpus, gw, capsys)
+
+    def body(run: digest._Run, conn: sqlite3.Connection) -> None:
+        scan, main_path, agent_path = two_file_scan(run, conn)
+        scan.agents.append(digest._Agent("agent", agent_path))
+        assert len(scan) == 4
+        scan.read[scan.main_items] = 0  # the agent's first (non-error) item is not in the scan
+        out = digest._render_kept(run, scan, {scan.main_items + 1})
+        assert out.bad_agents == (0,) and not out.ok and not out.texts
+
+    with_run(corpus, gw, body)
+
+
+def test_with_restarts_exhausted_a_bad_agent_stays_bad(
+    corpus: Corpus, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pinned for issue 2: a refused open (unread agent, restarts used up) is not told apart from
+    a changed file, and ``_Pass2.ok`` stays false."""
+    agent = two_file_session(corpus, gw, capsys)
+
+    def body(run: digest._Run, conn: sqlite3.Connection) -> None:
+        scan, main_path, agent_path = two_file_scan(run, conn)
+        scan.agents.append(digest._Agent("agent", agent_path))
+        scan.books.restarts = digest.MAX_RESTARTS
+        agent.write_bytes(b"x" * 400)
+        os.utime(agent, (OLD, OLD))
+        wanted = set(range(len(scan)))
+        first = digest._render_kept(run, scan, wanted)
+        assert first.bad_agents == (0,)
+        assert scan.books.fail(first.bad_agents) is False  # no restart left
+        again = digest._render_kept(run, scan, wanted)
+        assert not again.ok and again.bad_agents == (0,) and scan.books.opens == 1
+
+    with_run(corpus, gw, body)
+
+
+@pytest.mark.parametrize("swap", ["symlink", "hardlink", "fifo"])
+def test_an_agent_path_that_is_not_the_stored_file_is_bad_with_no_agent_text(
+    corpus: Corpus, gw: TickGateway, capsys: pytest.CaptureFixture[str], swap: str
+) -> None:
+    agent = two_file_session(corpus, gw, capsys)
+
+    def body(run: digest._Run, conn: sqlite3.Connection) -> None:
+        scan, main_path, agent_path = two_file_scan(run, conn)
+        scan.agents.append(digest._Agent("agent", agent_path))
+        main = Path(os.fsdecode(main_path))
+        agent.unlink()
+        if swap == "symlink":
+            agent.symlink_to(main)
+        elif swap == "hardlink":
+            other = agent.parent / "other.bin"  # not the main file: it would be refused itself
+            other.write_bytes(b"z" * 400)
+            os.link(other, agent)
+        else:
+            os.mkfifo(agent)
+        out = digest._render_kept(run, scan, set(range(len(scan))))
+        assert out.bad_agents == (0,) and not out.ok
+        assert "agent says hi" not in out.texts.values() and "boom" not in out.texts.values()
+
+    with_run(corpus, gw, body)
+
+
+def test_the_main_flag_reaches_the_parser_for_each_file(
+    corpus: Corpus,
+    gw: TickGateway,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cost-state line counts in the main file only; the spy sees that ``_stored_items`` passes
+    ``main`` through (no digest item depends on it)."""
+
+    def cost(t: int) -> bytes:
+        return json.dumps({"type": "cost-state", "totalCostUSD": 1.5}).encode() + b"\n"
+
+    main_lines = [prompt("main one", 1), cost(2), call("m1", "t1", "Bash", {"command": "ls"}, 3)]
+    write(corpus, S1, main_lines)
+    corpus.write_agent(
+        S1,
+        "ag",
+        [assistant("a1", [{"type": "text", "text": "agent says hi"}], 4, agentId="ag"), cost(5)],
+        project="p1",
+        mtime=OLD,
+    )
+    build(capsys, gw, corpus)
+    seen: list[tuple[bool, float | None]] = []
+    real = digest.parse_line
+
+    def spy(data: bytes, context: object) -> object:
+        got = real(data, context)  # type: ignore[arg-type]
+        if b"cost-state" in data:
+            seen.append((context.main, got.cost_usd))  # type: ignore[attr-defined]
+        return got
+
+    monkeypatch.setattr(digest, "parse_line", spy)
+
+    def body(run: digest._Run, conn: sqlite3.Connection) -> None:
+        scan, _, _ = two_file_scan(run, conn)
+        assert seen == [(True, 1.5), (False, None)]
+        assert [scan.kind[seq] for seq in range(len(scan))] == [P, TC, A]
+
+    with_run(corpus, gw, body)
+
+
+def test_a_rescan_after_a_restart_keeps_the_books_of_the_session(
+    corpus: Corpus, gw: TickGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    two_file_session(corpus, gw, capsys)
+
+    def body(run: digest._Run, conn: sqlite3.Connection) -> None:
+        scans = [digest._scan_session(run, S1) for _ in range(4)]
+        assert all(isinstance(s, _Scan) for s in scans)
+        books = scans[0].books  # type: ignore[union-attr]
+        assert all(s.books is books for s in scans)  # type: ignore[union-attr]
+        assert books.take(0) and books.fail([0]) is True  # restart 1, then a rescan
+        assert digest._scan_session(run, S1).books.unread == {0}  # type: ignore[union-attr]
+        assert books.fail([1]) is True  # restart 2
+        assert digest._scan_session(run, S1).books.restarts == 2  # type: ignore[union-attr]
+        assert books.fail([2]) is False  # the third failure does not restart
+        spent = sum(books.take(i, pass_two=True) for i in range(1, 100))
+        assert books.opens <= digest.MAX_AGENT_OPENS and spent < 99
 
     with_run(corpus, gw, body)
