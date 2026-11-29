@@ -101,6 +101,7 @@ _ENVELOPE_FIELD = re.compile(r"[a-z_][a-z0-9_.-]{0,63}", _ASCII)  # errors.py: t
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", _ASCII)
 _TOOL_NAME = re.compile(r"[A-Z][A-Za-z]{1,31}", _ASCII)
 DEFAULT_CLAUDE_SESSION_CMD = "claude-session"
+DEFAULT_AGENT_SPAWN_CMD = "agent-spawn"
 _CMD_NAME = re.compile(r"[A-Za-z0-9._/+-]{1,256}", _ASCII)
 # Starts with a letter or digit and holds no "..": the name is a path-like actor part.
 _ME_NAME = re.compile(r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._@/-]{0,63}", _ASCII)
@@ -434,6 +435,9 @@ class HarnessSettings(_Model):
     claude_session_cmd: Annotated[str, _text(maximum=256, pattern=_CMD_NAME)] = (
         DEFAULT_CLAUDE_SESSION_CMD
     )
+    # Binding A command name of agent-spawn: only ``retro run --mode interactive`` and the cleanup
+    # of its agents call it. An exec-bearing key, like ``claude_session_cmd``.
+    agent_spawn_cmd: Annotated[str, _text(maximum=256, pattern=_CMD_NAME)] = DEFAULT_AGENT_SPAWN_CMD
 
 
 class ModelPrice(_Model):
@@ -767,8 +771,8 @@ class Settings(_Model):
     placeholders until ``resolve_settings`` fills them.
 
     Under an unsafe config (``LoadedConfig.issues`` not empty) the exec-bearing keys
-    (``harness.claude_session_cmd``, ``hooks``, ``retro.plugin_dirs``,
-    ``retro.permission_profile``) are still applied here.
+    (``harness.claude_session_cmd``, ``harness.agent_spawn_cmd``, ``hooks``,
+    ``retro.plugin_dirs``, ``retro.permission_profile``) are still applied here.
     """
 
     # A command that executes these keys must not honor them while ctx.config_issues is

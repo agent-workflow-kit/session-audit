@@ -1,11 +1,14 @@
 """Validate JSON documents against schemas.
 
-Two sets are registered under their ``$id``, so relative ``$ref``s between files resolve:
+Three sets are registered under their ``$id``, so relative ``$ref``s between files resolve:
 
 - this tool's own schemas, ``schemas/`` (ids ``session-audit/...``);
 - claude-session's published schemas, copied into ``tests/schemas/claude-session/`` and pinned
   to ``PINNED_VERSION`` (ids ``claude-session/...``). They are data: nothing of claude-session
-  is imported. ``tests/schemas/claude-session/PINNED`` records where they came from.
+  is imported. ``tests/schemas/claude-session/PINNED`` records where they came from;
+- agent-spawn's published schemas, copied into ``tests/schemas/agent-spawn/`` and pinned to
+  ``AGENT_SPAWN_PINNED_VERSION`` (ids ``agent-spawn/...``); the README there records where they
+  came from and what they do not describe yet (the proposed deferred launch).
 """
 
 from __future__ import annotations
@@ -23,14 +26,16 @@ TESTS_ROOT = Path(__file__).resolve().parent
 # this module, tests/schemas.py, as the package ``tests.schemas``.
 OWN_SCHEMA_ROOT = TESTS_ROOT.parent / "schemas"
 PINNED_SCHEMA_ROOT = TESTS_ROOT / "schemas" / "claude-session"
+AGENT_SPAWN_SCHEMA_ROOT = TESTS_ROOT / "schemas" / "agent-spawn"
 PINNED_VERSION = "0.45.3"
+AGENT_SPAWN_PINNED_VERSION = "0.38.2"
 MIN_CLAUDE_SESSION_VERSION = "0.45.2"  # design.md, Uses: the first release the retro can use
 
 
 @cache
 def registry() -> Registry[Any]:
     resources: list[tuple[str, Resource[Any]]] = []
-    for root in (OWN_SCHEMA_ROOT, PINNED_SCHEMA_ROOT):
+    for root in (OWN_SCHEMA_ROOT, PINNED_SCHEMA_ROOT, AGENT_SPAWN_SCHEMA_ROOT):
         for path in sorted(root.rglob("*.json")):
             contents = json.loads(path.read_text(encoding="utf-8"))
             resources.append((contents["$id"], Resource.from_contents(contents)))
@@ -40,7 +45,10 @@ def registry() -> Registry[Any]:
 def validate(instance: object, schema_id: str) -> None:
     """Raise ``jsonschema.ValidationError`` unless ``instance`` matches ``schema_id``, string
     formats (such as ``date-time``) included."""
-    schema = registry().contents(schema_id)
+    if "#" in schema_id:  # a definition of a file: ``agent-spawn/defs.json#/$defs/agent``
+        schema: Any = {"$ref": schema_id}
+    else:
+        schema = registry().contents(schema_id)
     validator = Draft202012Validator(
         schema, registry=registry(), format_checker=Draft202012Validator.FORMAT_CHECKER
     )

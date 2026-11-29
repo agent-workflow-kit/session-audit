@@ -1,5 +1,6 @@
 {
   "again_of": null,
+  "agent_id": null,
   "candidates": [
     {
       "findings": [
@@ -62,6 +63,7 @@
   "metrics": {
     "total.tool_calls": 1
   },
+  "mode": "headless",
   "model": null,
   "num_turns": null,
   "outcome": null,

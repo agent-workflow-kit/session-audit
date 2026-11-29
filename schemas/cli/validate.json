@@ -103,7 +103,8 @@
           "cleanup_incomplete",
           "sandbox_lowered",
           "env_file_unsafe",
-          "claude_session_missing"
+          "claude_session_missing",
+          "agent_spawn_too_old"
         ]
       },
       "maxItems": 16,

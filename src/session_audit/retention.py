@@ -57,6 +57,7 @@ PRUNE_TABLES = (
     "log_entries",
     "retro_starts",
     "retro_sessions",
+    "retro_agents",
     "pruned_sessions",
 )
 FINAL_RETRO_STATES = ("done", "failed", "escalated", "canceled")
@@ -637,15 +638,57 @@ def retro_sessions(
         after = rows[-1][0]
         old = [r[0] for r in rows if r[2] < cutoff or not roots.holds(r[1])]
         if transaction is None or not old:
-            report.tables["retro_sessions"] += len(old)
+            report.tables["retro_sessions"] += len(
+                [c for c in old if not _held_by_pending_agent(conn, c)]
+            )
             continue
         with transaction() as tx:
             for csession_id in old:
+                if _held_by_pending_agent(tx, csession_id):
+                    continue
                 report.tables["retro_sessions"] += tx.execute(
                     f"DELETE FROM retro_sessions WHERE csession_id = ? "
                     f"AND cleanup_state IN ({marks})",
                     (csession_id, *CLEANUP_SETTLED),
                 ).rowcount
+
+
+def _held_by_pending_agent(conn: sqlite3.Connection, csession_id: str) -> bool:
+    """A ``skipped`` session row stays while a pending ``retro_agents`` row names it: the skip
+    is what keeps agent-spawn's plain forget away from a session without the tool's labels
+    (Retention: ``cleanup is not skipped OR no pending retro_agents row has its csession_id``)."""
+    row = conn.execute(
+        "SELECT 1 FROM retro_sessions s WHERE s.csession_id = ? AND s.cleanup_state = 'skipped' "
+        "AND EXISTS (SELECT 1 FROM retro_agents a WHERE a.csession_id = s.csession_id "
+        "AND a.teardown_state = 'pending')",
+        (csession_id,),
+    ).fetchone()
+    return row is not None
+
+
+def retro_agents(
+    conn: sqlite3.Connection,
+    transaction: Transaction | None,
+    now_ms: int,
+    report: Report,
+) -> None:
+    """Remove the ``retro_agents`` rows whose teardown is settled (``done`` or ``skipped``) and
+    the ``pending`` ones older than 400 days (``transaction`` is None for the planning form).
+    Run after ``retro_sessions``: a row of an agent whose session row still waits is ``pending``
+    and stays."""
+    cutoff = now_ms - ms(RETRO_SESSION_MAX_AGE)
+    where = (
+        "(teardown_state IN ('done', 'skipped') OR (teardown_state = 'pending' AND created_at < ?))"
+    )
+    if transaction is None:
+        report.tables["retro_agents"] += conn.execute(
+            f"SELECT COUNT(*) FROM retro_agents WHERE {where}", (cutoff,)
+        ).fetchone()[0]
+        return
+    with transaction() as tx:
+        report.tables["retro_agents"] += tx.execute(
+            f"DELETE FROM retro_agents WHERE {where}", (cutoff,)
+        ).rowcount
 
 
 # --- the log ----------------------------------------------------------------------------------

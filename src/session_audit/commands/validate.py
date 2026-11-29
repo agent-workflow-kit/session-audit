@@ -29,9 +29,15 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from .. import plugins
+from .. import asversion, plugins
 from ..command import Command, Context
-from ..config import DEFAULT_CLAUDE_SESSION_CMD, ConfigIssue, home_dir, profile_issues
+from ..config import (
+    DEFAULT_AGENT_SPAWN_CMD,
+    DEFAULT_CLAUDE_SESSION_CMD,
+    ConfigIssue,
+    home_dir,
+    profile_issues,
+)
 from ..csversion import Presence, check_version
 from ..errors import CliError
 from ..gateway import Gateway
@@ -54,6 +60,7 @@ PROBE_OUTPUT_LIMIT = 1024 * 1024
 SKILL_LIMIT = 1024 * 1024
 BUNDLED_SKILL = "skills/audit/SKILL.md"
 DEFAULT_CS = DEFAULT_CLAUDE_SESSION_CMD
+DEFAULT_AS = DEFAULT_AGENT_SPAWN_CMD
 SANDBOX_FALLBACK_KIND = "review"  # a sandbox-capable built-in kind
 
 WARNING_ORDER = (
@@ -66,6 +73,7 @@ WARNING_ORDER = (
     "sandbox_lowered",
     "env_file_unsafe",
     "claude_session_missing",
+    "agent_spawn_too_old",
 )
 
 
@@ -258,6 +266,15 @@ def _read_facts(ctx: Context) -> Facts:
                 ).fetchone()
                 is not None
             )
+        if "retro_agents" in tables and not facts.cleanup_incomplete:
+            facts.cleanup_incomplete = (
+                conn.execute(
+                    "SELECT 1 FROM retro_agents WHERE teardown_state = 'pending' "
+                    "AND created_at < ? LIMIT 1",
+                    (cutoff,),
+                ).fetchone()
+                is not None
+            )
         return facts
 
     return read_store(ctx, work)
@@ -386,6 +403,17 @@ def _claude_session(ctx: Context, report: Report, command: str) -> None:
         report.add("claude_session", "claude_session_too_old")
 
 
+def _agent_spawn(ctx: Context, report: Report, command: str) -> None:
+    """The ``agent_spawn_too_old`` warning: only when the build names a ``MIN_AS`` and agent-spawn
+    is installed, for a version below it, an unparseable first line, ``0.0.0`` or a failed call.
+    It never affects ``ok``, and nothing agent-spawn printed is shown."""
+    if not asversion.available():
+        return
+    check_ = asversion.check_version(ctx.gateway, command)
+    if check_.presence not in (Presence.OK, Presence.MISSING):
+        report.warn("agent_spawn_too_old")
+
+
 def _profiles(result_ok: bool, text: str) -> dict[str, dict[str, Any]] | None:
     """The non-fallback profiles (by name) of a ``kinds --json`` document when it is usable and
     holds the ``audit`` profile: strict JSON, a claude that was found and is new enough."""
@@ -481,6 +509,8 @@ def build_report(ctx: Context, args: argparse.Namespace) -> Report:
     # An unsafe config's own claude-session command is never run.
     command = ctx.settings.harness.claude_session_cmd if not ctx.config_issues else DEFAULT_CS
     _claude_session(ctx, report, command)
+    spawn = ctx.settings.harness.agent_spawn_cmd if not ctx.config_issues else DEFAULT_AS
+    _agent_spawn(ctx, report, spawn)
     if args.probe:
         _probe(ctx, report)
 

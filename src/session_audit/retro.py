@@ -6,7 +6,8 @@
 2. config: ``retro.sandbox`` below ``required`` without a terminal, the permission profile file
    (both ``config_unsafe``), then the store (``store_newer``). The unsafe-config refusal itself is
    ``cli._check_config``, which runs first;
-3. claude-session present and at least MIN_CS (``csversion.check_version``);
+3. claude-session present and at least MIN_CS (``csversion.check_version``); with
+   ``--mode interactive`` also agent-spawn present and at least ``MIN_AS`` (``asversion``);
 4. ``Steps.skill_preflight`` (``plugins.skill_preflight``, wired in ``commands/retro_run``);
 5. ``Steps.housekeeping``, not with ``--dry-run`` (``retrorecovery``, in ``commands/retro_run``);
 6. the scope (``retroscope.resolve_scope``), 7. the candidates by stored ``ended_at``;
@@ -39,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
-from . import errors, harness, redact
+from . import asversion, errors, harness, redact
 from .command import Context
 from .config import home_dir, profile_issues
 from .csversion import check_version
@@ -132,6 +133,7 @@ class Prepared:
     reuse: dict[str, Any] | None  # set only when the run must print it (not dry, no --again)
     plugin_dirs: tuple[str, ...] = ()  # the ``--plugin-dir`` values of step 4
     bundled_plugin: str | None = None  # the bundled plugin directory (the default profile's home)
+    mode: str = "headless"  # ``headless`` or ``interactive`` (enters the key only when interactive)
     daily_remaining: int = 0  # for the dry-run plan; the binding check is step 13's
     filters: Filters | None = None  # the resolved scope filters (``scope_resolved`` of the row)
     # The literal masks of the digest (built from the ``env`` of ``prepare``): the artifact check
@@ -146,7 +148,16 @@ class Prepared:
 # --- step 2 and 3 --------------------------------------------------------------------------------
 
 
-def check_config(ctx: Context, env: Mapping[str, str]) -> None:
+def check_config(ctx: Context, env: Mapping[str, str], mode: str = "headless") -> None:
+    if mode == "interactive" and ctx.settings.retro.sandbox != "required":
+        # An interactive run always has a terminal, so the headless rule would let a lowered
+        # sandbox through (Interactive retro, Availability): refuse it, also with --dry-run.
+        raise errors.CliError(
+            "refused",
+            "retro.sandbox is below required and the interactive mode never lowers it",
+            details={"reason": "config_unsafe", "field": "retro.sandbox"},
+            hint="Set retro.sandbox to required for --mode interactive.",
+        )
     if ctx.settings.retro.sandbox != "required" and not ctx.stdin_is_tty:
         raise errors.CliError(
             "refused",
@@ -172,6 +183,14 @@ def check_claude_session(ctx: Context) -> None:
     check = check_version(ctx.gateway, ctx.settings.harness.claude_session_cmd)
     if not check.ok:
         raise harness.unavailable(check)
+
+
+def check_agent_spawn(ctx: Context) -> None:
+    """Step 3 of an interactive run: agent-spawn present and at least ``MIN_AS``. Nothing is
+    stored before it passes."""
+    check = asversion.check_version(ctx.gateway, ctx.settings.harness.agent_spawn_cmd)
+    if not check.ok:
+        raise asversion.unavailable(check)
 
 
 # --- step 10 -------------------------------------------------------------------------------------
@@ -332,8 +351,11 @@ def prepare(
 ) -> Prepared:
     steps = steps or NoSteps()
     env = os.environ if env is None else env
-    check_config(ctx, env)  # step 2
+    mode = getattr(args, "mode", None) or "headless"
+    check_config(ctx, env, mode)  # step 2
     check_claude_session(ctx)  # step 3
+    if mode == "interactive":
+        check_agent_spawn(ctx)
     settings = ctx.settings.retro
     skill = args.skill or settings.skill
     model = args.model or settings.model
@@ -345,7 +367,7 @@ def prepare(
         # current end of every file, writing nothing. It is closed after step 10.
         ctx.memory = open_memory_copy(ctx.gateway, ctx.state_path())
     try:
-        return _prepare_rest(ctx, args, env, skill, model, plugins)
+        return _prepare_rest(ctx, args, env, skill, model, plugins, mode)
     finally:
         if ctx.memory is not None:
             ctx.memory.close()
@@ -359,6 +381,7 @@ def _prepare_rest(
     skill: str,
     model: str | None,
     plugins: PluginChoice | None,
+    mode: str,
 ) -> Prepared:
     settings = ctx.settings.retro
     refresher = Refresher(ctx)
@@ -368,7 +391,7 @@ def _prepare_rest(
         reasons = {s.reason for s in result.skipped}
         raise refused("live_sessions_only" if reasons == {"live"} else "empty_scope")
     hashes = section_hashes(result)  # 9
-    key = retro_key(hashes, skill, model)
+    key = retro_key(hashes, skill, model, mode)
     warnings = ("ingest_busy",) if refresher.busy else ()
 
     def snapshots(conn: sqlite3.Connection | None) -> dict[str, str | None]:
@@ -414,6 +437,7 @@ def _prepare_rest(
         reuse=reuse,
         plugin_dirs=() if plugins is None else plugins.dirs,
         bundled_plugin=None if plugins is None else plugins.bundled,
+        mode=mode,
         daily_remaining=remaining,
         filters=resolved.filters,
         masks=tuple(redact.build_masks(env, ctx.settings.redaction.mask_env, lambda _m: None)),

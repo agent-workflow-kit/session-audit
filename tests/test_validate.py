@@ -23,7 +23,7 @@ from session_audit.store import stale_read
 
 from .fake_claude_session import FakeClaudeSession, error_doc, kinds_doc, step, version_step
 from .golden import assert_golden
-from .ingesthelp import state_dir_of
+from .ingesthelp import connect, state_dir_of
 from .recoveryhelp import RECENT_MS, orphan, plant_session
 from .schemas import validate as validate_schema
 from .validatehelp import (
@@ -722,6 +722,34 @@ def test_cleanup_incomplete_is_a_pending_row_older_than_a_day(
     warns: bool,
 ) -> None:
     plant_session(home, state=state, created_at=now_ms(gw) - age_ms)
+    assert validate(capsys, gw).doc["warnings"] == (["cleanup_incomplete"] if warns else [])
+
+
+@pytest.mark.parametrize(
+    ("state", "age_ms", "warns"),
+    [("pending", 2 * DAY_MS, True), ("pending", 23 * HOUR_MS, False), ("done", 2 * DAY_MS, False),
+     ("skipped", 2 * DAY_MS, False)],
+)  # fmt: skip
+def test_cleanup_incomplete_is_also_a_pending_agent_row_older_than_a_day(
+    capsys: pytest.CaptureFixture[str],
+    gw: ValidateGateway,
+    home: Path,
+    state: str,
+    age_ms: int,
+    warns: bool,
+) -> None:
+    plant_session(home)  # makes the store
+    conn = connect(home)
+    try:
+        conn.execute("DELETE FROM retro_sessions")
+        conn.execute(
+            "INSERT INTO retro_agents (agent_id, retro_id, teardown_state, created_at) "
+            "VALUES ('ag-aaaaaaaa', 'ra-aaaaaaaa', ?, ?)",
+            (state, now_ms(gw) - age_ms),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     assert validate(capsys, gw).doc["warnings"] == (["cleanup_incomplete"] if warns else [])
 
 

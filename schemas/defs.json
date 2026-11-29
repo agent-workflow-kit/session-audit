@@ -165,6 +165,7 @@
         "runner_lost",
         "session_not_started",
         "claude_session_error",
+        "agent_spawn_error",
         "session_failed",
         "no_artifact",
         "artifact_invalid",
@@ -1481,6 +1482,25 @@
         "superseded": {
           "type": "boolean",
           "description": "Optional. True when a later done retro with the same key exists (the retro list row's meaning). Printed by retro show and export retros."
+        },
+        "mode": {
+          "enum": [
+            "headless",
+            "interactive"
+          ],
+          "description": "How the retro was launched; always printed, absent in older documents (headless)."
+        },
+        "agent_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^ag-[a-z2-7]{8}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The agent-spawn agent of an interactive retro (null for headless or before 16a recorded it); always printed, absent in older documents."
         }
       },
       "required": [
@@ -1582,6 +1602,7 @@
                   "runner_lost",
                   "session_not_started",
                   "claude_session_error",
+                  "agent_spawn_error",
                   "session_failed",
                   "no_artifact",
                   "artifact_invalid",
@@ -1693,6 +1714,13 @@
         },
         "superseded": {
           "type": "boolean"
+        },
+        "mode": {
+          "enum": [
+            "headless",
+            "interactive"
+          ],
+          "description": "How the retro was launched; always printed, absent in older documents (headless)."
         }
       },
       "required": [
@@ -1771,6 +1799,7 @@
                   "runner_lost",
                   "session_not_started",
                   "claude_session_error",
+                  "agent_spawn_error",
                   "session_failed",
                   "no_artifact",
                   "artifact_invalid",
@@ -1975,6 +2004,10 @@
           "type": "integer",
           "minimum": 0
         },
+        "retro_agents": {
+          "type": "integer",
+          "minimum": 0
+        },
         "rollups": {
           "type": "integer",
           "minimum": 0,
@@ -2036,6 +2069,9 @@
                 "cron_block_malformed",
                 "claude_session_missing",
                 "claude_session_too_old",
+                "agent_spawn_missing",
+                "agent_spawn_too_old",
+                "agent_spawn_error",
                 "store_unwritable",
                 "no_readable_roots",
                 "skill_not_found",
@@ -2193,6 +2229,9 @@
                     "enum": [
                       "claude_session_missing",
                       "claude_session_too_old",
+                      "agent_spawn_missing",
+                      "agent_spawn_too_old",
+                      "agent_spawn_error",
                       "store_unwritable",
                       "no_readable_roots",
                       "skill_not_found",

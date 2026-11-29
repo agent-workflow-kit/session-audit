@@ -55,6 +55,8 @@ SCOPE_TEXT_MAX = 4096  # the ``retros.scope`` CHECK
 _RETRO_ID = re.compile(r"ra-[a-z2-7]{8}", re.ASCII)
 _KEY = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _CSESSION = re.compile(r"cs-[a-z2-7]{8}", re.ASCII)
+_AGENT = re.compile(r"ag-[a-z2-7]{8}", re.ASCII)
+_MODES = ("headless", "interactive")
 _SESSION_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
 _REF = re.compile(r"s([1-9][0-9]{0,1}|[1-4][0-9]{2}|500)", re.ASCII)
 _SKILL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}:[a-z0-9][a-z0-9-]{0,63}", re.ASCII)
@@ -84,6 +86,7 @@ _REASONS = {
         "runner_lost",
         "session_not_started",
         "claude_session_error",
+        "agent_spawn_error",
         "session_failed",
         "no_artifact",
         "artifact_invalid",
@@ -443,6 +446,10 @@ def _check_row(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
     if sandbox is not None and sandbox not in (0, 1):
         raise _Bad
     csession = _optional(_CSESSION, row["csession_id"])
+    mode = row["mode"]
+    if mode not in _MODES:
+        raise _Bad
+    agent = _optional(_AGENT, row["agent_id"]) if "agent_id" in row.keys() else None  # noqa: SIM118
     stamps = [_stamp(row["created_at"])]
     started, finished = _maybe_stamp(row["started_at"]), _maybe_stamp(row["finished_at"])
     model = row["model"]
@@ -470,6 +477,8 @@ def _check_row(row: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
         "updated_at": max(stamps),
         "finished_at": finished,
         "csession_id": csession,
+        "mode": mode,
+        "agent_id": agent,
         "cost_usd": None if cost is None else float(cost),
         "num_turns": None if turns is None else _count(turns),
         "outcome": _optional(_TOKEN, row["outcome"]),
@@ -536,6 +545,8 @@ def _build(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "updated_at": f["updated_at"],
         "finished_at": f["finished_at"],
         "csession_id": f["csession_id"],
+        "mode": f["mode"],
+        "agent_id": f["agent_id"],
         "cost_usd": f["cost_usd"],
         "num_turns": f["num_turns"],
         "outcome": f["outcome"],
@@ -579,6 +590,7 @@ def list_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
             "findings": f["counts"]["findings"],
             "candidates": f["counts"]["candidates"],
             "key": f["key"],
+            "mode": f["mode"],
             "superseded": bool(row["superseded"]),
         }
     except (_Bad, ValueError):

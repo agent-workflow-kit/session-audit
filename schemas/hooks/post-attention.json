@@ -59,6 +59,7 @@
                 "runner_lost",
                 "session_not_started",
                 "claude_session_error",
+                "agent_spawn_error",
                 "session_failed",
                 "no_artifact",
                 "artifact_invalid",

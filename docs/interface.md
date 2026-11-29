@@ -1194,7 +1194,7 @@ row_binds_its_own_paths(rs) = csession_id and retro_id match their grammars, pro
 
 `retro run --mode interactive` runs the retro of a headless run in a terminal window that agent-spawn opens, so a human can watch the session, answer it and steer it before it writes and reports the artifact. It is the same retro: the same scope, Order of checks, digest, fence, manifest, key rules (with the mode member, see Retro lifecycle, Key), daily limit, `pre-retro` hook, skill, per-call safety settings, launch plan check, frozen-artifact read, Retro validation, stored Retro object, cleanup, recovery and hooks. Only the launcher changes: agent-spawn runs `claude-session start` and the adopting `exec` for the tool, in a window. Discussing which candidates to apply stays self-improve's role; an interactive retro produces findings and candidates exactly as a headless one, and nothing else.
 
-Status: designed; nothing ships before agent-spawn's deferred launch exists. It needs two agent-spawn capabilities that no agent-spawn release has yet (see agent-spawn requirements below). `MIN_AS` is the first agent-spawn release that ships both. A session-audit release does not set `MIN_AS` until both asks have shipped and the live verification of design.md (Interactive retro, Live verification, the window-control row included) has passed; until then `--mode interactive` keeps exiting 2 `mode_unsupported` and nothing below runs.
+Status: PR 1 implemented; `MIN_AS` unset; PR 2 enables it. Nothing ships before agent-spawn's deferred launch exists. It needs two agent-spawn capabilities that no agent-spawn release has yet (see agent-spawn requirements below). `MIN_AS` is the first agent-spawn release that ships both. A session-audit release does not set `MIN_AS` until both asks have shipped and the live verification of design.md (Interactive retro, Live verification, the window-control row included) has passed; until then `--mode interactive` keeps exiting 2 `mode_unsupported` and nothing below runs.
 
 ### Availability
 
@@ -1222,7 +1222,7 @@ agent-spawn launch
     [--model <model>]
     --label owner=session-audit --label retro=<retro_id>
     --name "session-audit <retro_id>"
-    --actor <actor> [--decision-id <id>]...    # the retro's actor and the merged decision ids (Hooks)
+    --actor=<actor> [--decision-id=<id>]...    # the retro's actor and the merged decision ids (Hooks); one argv item each, so an id that starts with "-" is not read as an option
     --json
 real launch only:   --defer-placement          # requires agent-spawn ask A2
 plan check only:    --dry-run (with placeholder files, as in Retro launch item 1)
@@ -1311,7 +1311,7 @@ Step 16 for an interactive run (copy):
 never_reached_model(csid, run):                    # the one refund test of every interactive path
     csid recorded and valid, else False            # with no verifiable id there is no refund
     st, rc = cs("status", csid, "--json")          # 60 s
-    rc == 0 and st.current_run == run and st.run.run == run and
+    rc == 0 and st.current_run == run and st.run.run == run and st.labels contain owner=session-audit and retro=<retro_id> and
         (st.run.pending is True or (st.run.outcome is not null and st.run.phase == "launch" and st.run.session_started_at is null))
 16b bind check (the run is pending; nothing has executed; status.json: run.cwd is null for a pending run and run.permission_profile is nullable,
         so neither is compared here: the plan check pins sp.cwd and sp.permission_profile, and collect re-checks the cwd after adoption):
@@ -1321,7 +1321,8 @@ never_reached_model(csid, run):                    # the one refund test of ever
         and st.run.implicit_done is False and st.run.sandbox == sp.sandbox.mode ("required")
         and realpath(st.csession_dir) == realpath(sessions_root/csid)         # top-level, never null; run.cwd is null while pending
         and st.labels contain owner=session-audit, retro=<retro_id> and agent=<aid>
-    else: cs("stop", csid, "--grace", "5s", "--json"); final failed/claude_session_error; refund only by never_reached_model;
+    else: stop it (cs("stop", csid, "--grace", "5s", "--json")) only when st was read and its labels contain owner=session-audit and retro=<retro_id>
+          (otherwise it is not ours: the row is verified by the cleanup, never stopped or purged); final failed/claude_session_error; refund only by never_reached_model;
         cleanup; post-retro; exit 12
 16c place and wait:                                # deadline = spawn time + retro.timeout (or --timeout) + 10 min
     child = spawn as("place", aid, "--wait", "--json")      # requires ask A2; own process group, stdin /dev/null
@@ -1382,17 +1383,36 @@ def cleanup_agent(ra):                            # ra: a retro_agents row; idem
     if sh.agent.status == "torn_down": ra.teardown_state = "done"; ra.torn_down_at = now; return   # tombstone, exit 0
     if "owner=session-audit" not in sh.agent.labels or "retro=" + ra.retro_id not in sh.agent.labels:
         ra.teardown_state = "skipped"; return     # not ours: never torn down
-    out, rc = as("teardown", ra.agent_id, "--actor", actor, "--json")           # 120 s
+    if sh.agent.csession_id is not null and sh.agent.csession_id != ra.csession_id:
+        ra.teardown_state = "skipped"; return     # (also a null ra.csession_id) agent-spawn's plain forget must not reach a session we have no row for
+    out, rc = as("teardown", ra.agent_id, "--actor=" + actor, "--json")           # 120 s
     if rc == 0 or rc == 10: ra.teardown_state = "done"; ra.torn_down_at = now  # 10: torn down or unknown
     # any other result (a pre-teardown veto 11 or escalation 13, 20 live, launching or tearing_down, 12, a timeout) stays pending
 ```
 
-- `cleanup` marks the `retro_agents` rows of a csession id it skips as `skipped` in the same step, so a session row that prune later removes never lets agent-spawn's plain forget reach a session without the tool's labels. A torn-down agent shows its tombstone with exit 0 (agent-spawn interface, `show`); exit 10 is an unknown id or a pruned tombstone.
+- `cleanup` marks the `retro_agents` rows of a csession id it skips as `skipped` in the same step (only when that step changed the session row: a row that was already `done` or `skipped` changes nothing else), so a session row that prune later removes never lets agent-spawn's plain forget reach a session without the tool's labels. A torn-down agent shows its tombstone with exit 0 (agent-spawn interface, `show`); exit 10 is an unknown id or a pruned tombstone.
 - In a run, `cleanup_agent` runs right after `cleanup` of the session row, under the retro's lease and within the same 30 s cleanup bound after a signal; a `retro_agents` row whose teardown is still `pending` makes `validate` warn `cleanup_incomplete` after a day, like a session row.
 - Housekeeping (step 5 and `prune`) retries every `pending` `retro_agents` row after the session rows, whether or not the retro row still exists; it needs agent-spawn and defers (warning `recovery_deferred`) without it, and no further `retro_agents` retry starts after housekeeping's 120 s; a call already started ends within its own timeout (`show` 60 s, `teardown` 120 s). `retro delete` never touches `retro_agents` rows.
 - Recovery of a non-final interactive retro is unchanged (it acts on the recorded csession id, checks its labels and stops a live run with `claude-session stop`; agent-spawn's supervisor then parks its agent); a retro whose 16a never recorded a csession id but recorded an agent id is recovered with no claude-session call and its agent is torn down by the `retro_agents` retry.
 - agent-spawn's `teardown` closes the agent's dead window, deletes agent-spawn's copies of the prompt and inputs (which a launch that failed before a session existed keeps until teardown) and tombstones the agent; agent-spawn's own `pre-teardown` hooks may veto it, which leaves the row `pending`.
 - `prune` removes `retro_agents` rows that are `done` or `skipped`, and `pending` rows older than 400 days, and counts them in `tables.retro_agents`.
+
+### Implementation notes
+
+Conservative readings the implementation took where this section leaves room.
+
+- The mode checks (`mode_unsupported`, the terminal gate, `--max-turns`) run after the scope-flag check, so a bad scope flag is reported first.
+- `--timeout` of the launch is floored to whole seconds (at least 1), the grammar of agent-spawn's duration flag.
+- `post-attention` carries no `mode`: its schema is unchanged, and the retro it names carries the mode.
+- A `launch_failed` envelope whose `lower_error.end_reason` is not a valid reason word ends `agent_spawn_error`, not `session_not_started`.
+- A run number that is not known (ids scraped from a failed call, confirmed by `show`) is never refunded: `never_reached_model` needs both the session id and the run.
+- A deferred launch that exits 0 with a document that is unusable (a wrong status, a missing label, a bad run number, a bad csession id) but names a grammar-valid agent id is handled like the scraped ids of a failed launch: `show` confirms the retro's labels, then the agent is recorded (and its session only when `show` names it). When that fails too, or the document has no grammar-valid agent id, nothing is recorded. The retro ends `agent_spawn_error` and recovery finds nothing more to clean.
+- An id out of agent-spawn's text is not trusted until `claude-session status` shows `owner=session-audit` and `retro=<this retro id>` on it. A csession id from a `launch_failed` envelope is confirmed that way before it is used; unconfirmed (labels missing, other, or the call failing) it is recorded `skipped` with a warning (the agent row too) and is never stopped, refunded, forgotten or purged. The bind check's `stop` of a pending run, the stop on a signal after the launch and the refund test need the same labels. In-run cleanup of an interactive row verifies the labels (`verify`) unless this run's own `status` already showed them.
+- A deferred csession id that `validated_session` refuses is not recorded: the agent id is (with a null csession id), the pending run is stopped by its id only when `status` shows the retro's labels, and the retro ends `agent_spawn_error`, never placed.
+- `cleanup_agent` tears an agent down only when `show` reports no csession id or the row's own: an agent whose session differs from the row's, or a row with no csession id whose agent shows one, is `skipped` with a warning (agent-spawn's plain forget would reach a session this tool has no row for). A scraped agent (after a failed launch) whose session is ambiguous, or cannot be matched to the one `show` names, is not recorded at all: the agent is not confirmed as this retro's own session, and agent-spawn's own housekeeping reaps it (an accepted leak). The `CSID_REJECTED` path (a csession id that `validated_session` refuses) records the agent id with a NULL csession id; `cleanup_agent` then ends it `skipped` and prints a warning, because `show` names a session the row does not hold. It is never torn down, so the agent can stay alive after the retro ends (accepted: nothing foreign is touched).
+- `--actor` and `--decision-id` are passed to agent-spawn as one argv item each (`--decision-id=<id>`): the grammar allows an id that starts with `-`, which argparse reads as an option when it is a separate item.
+- Between the return of `launch --defer-placement` and the record transaction a crash or a second signal can orphan a pending agent (and its pending run). Accepted, as with the headless `start`; agent-spawn's own housekeeping reaps it.
+- `config.example.yaml` lists `harness.agent_spawn_cmd` already in PR 1 (the parity test requires every key); PR 2 changes no example key.
 
 ### Store and outputs
 
@@ -1776,8 +1796,8 @@ Hooks are configured in the tool's own config (and drop-ins; there is no `--hook
 
 | Hook | When | Payload (besides `tool`, `hook`, `object_type`, `object_id`, `event_id`, `labels`) | Effect |
 |---|---|---|---|
-| `pre-retro` (`schemas/hooks/pre-retro.json`) | After the row is created (Order of checks step 14) and before the session is launched, and again before each resumed attempt (Retro resume, R14); a `daily_limit` refusal never runs it | `scope`, `sessions`, `digest_bytes`, `items`, `skill`, `model`, `key`, `max_turns`, `timeout_seconds`, `attempt` | exit 0 continue; 13 escalate (retro `escalated`, reason `hook_escalated`, exit 13); other non-zero, a timeout or a signal: veto (retro `canceled`, reason `hook_vetoed`, exit 11) |
-| `post-retro` (`schemas/hooks/post-retro.json`) | When a retro (each attempt of a resumed retro) reaches a final state, after cleanup | `retro_id`, `state`, `reason`, `findings`, `candidates`, `cost_usd`, `attempt` | cannot undo; failure warned on stderr |
+| `pre-retro` (`schemas/hooks/pre-retro.json`) | After the row is created (Order of checks step 14) and before the session is launched, and again before each resumed attempt (Retro resume, R14); a `daily_limit` refusal never runs it | `scope`, `sessions`, `digest_bytes`, `items`, `skill`, `model`, `key`, `max_turns`, `timeout_seconds`, `mode`, `attempt` | exit 0 continue; 13 escalate (retro `escalated`, reason `hook_escalated`, exit 13); other non-zero, a timeout or a signal: veto (retro `canceled`, reason `hook_vetoed`, exit 11) |
+| `post-retro` (`schemas/hooks/post-retro.json`) | When a retro (each attempt of a resumed retro) reaches a final state, after cleanup | `retro_id`, `state`, `reason`, `findings`, `candidates`, `cost_usd`, `mode`, `attempt` | cannot undo; failure warned on stderr |
 | `post-attention` (`schemas/hooks/post-attention.json`) | A closed `reason` | `reason` (`retro_failed`, `ingest_failing`), `object_type` (`retro` or `ingest`), `details` (a closed set of ids and enums; `retro_failed` carries `attempt`) | cannot undo |
 
 Entries of one hook run in config order (drop-ins appended in lexical order). `pre-retro`: the first entry that exits non-zero decides (13 escalate, any other non-zero, a timeout or a death by signal veto); later entries do not run.

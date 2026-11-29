@@ -531,6 +531,7 @@ def test_the_dry_run_reports_what_the_real_run_deletes_and_writes_nothing(
         "log_entries": 1,
         "retro_starts": 1,
         "retro_sessions": 1,
+        "retro_agents": 0,
         "pruned_sessions": 1,
     }
     assert_golden(dry.doc, "prune-seeded")
@@ -917,3 +918,60 @@ def test_an_unsafe_config_refuses_with_exit_20(
     config.chmod(0o666)
     assert prune(capsys, gw, "--config", str(config)).code == 20
     assert not state_dir_of(home).exists()
+
+
+# --- retro_agents (#40) -----------------------------------------------------------------------
+
+
+def add_agent(
+    conn: sqlite3.Connection, aid: str, state: str, created_at: int, csid: str | None = None
+) -> None:
+    conn.execute(
+        "INSERT INTO retro_agents (agent_id, retro_id, csession_id, teardown_state, created_at) "
+        "VALUES (?, 'ra-aaaaaaaa', ?, ?, ?)",
+        (aid, csid, state, created_at),
+    )
+
+
+def left_agents(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT agent_id FROM retro_agents")}
+
+
+def test_a_settled_agent_row_goes_and_a_pending_one_stays_until_400_days(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    conn = open_db(home)
+    cutoff = NOW_MS - 400 * 86_400_000
+    add_agent(conn, "ag-doneaaaa", "done", NOW_MS)
+    add_agent(conn, "ag-skipaaaa", "skipped", NOW_MS)
+    add_agent(conn, "ag-pendnewa", "pending", NOW_MS)
+    add_agent(conn, "ag-pendolda", "pending", cutoff - 1)
+    run = prune(capsys, gw)
+    assert run.doc["tables"]["retro_agents"] == 3
+    assert left_agents(conn) == {"ag-pendnewa"}
+
+
+def test_the_plan_counts_the_agent_rows_the_run_would_remove(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    conn = open_db(home)
+    add_agent(conn, "ag-doneaaaa", "done", NOW_MS)
+    run = prune(capsys, gw, "--dry-run")
+    assert run.doc["tables"]["retro_agents"] == 1
+    assert left_agents(conn) == {"ag-doneaaaa"}
+
+
+def test_a_skipped_session_row_stays_while_a_pending_agent_row_names_it(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    conn = open_db(home)
+    add_retro_session(conn, "cs-heldaaaa", "-gone", "skipped", NOW_MS)
+    add_retro_session(conn, "cs-freeaaaa", "-gone", "skipped", NOW_MS)
+    # the retro of the agent is live: housekeeping leaves its pending row alone
+    add_retro(conn, "ra-aaaaaaaa", "running", NOW_MS, lease=live_lease(gw))
+    add_agent(conn, "ag-pendaaaa", "pending", NOW_MS, "cs-heldaaaa")
+    prune(capsys, gw)
+    assert left_sessions(conn) == {"cs-heldaaaa"}
+    conn.execute("UPDATE retro_agents SET teardown_state = 'skipped'")
+    prune(capsys, gw)
+    assert left_sessions(conn) == set() and left_agents(conn) == set()
