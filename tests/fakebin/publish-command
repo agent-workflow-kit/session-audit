@@ -12,7 +12,7 @@ Modes: ok (read stdin, print {"ref": "https://chat.example.org/m/1"}), exit:N (r
 noread (exit 0 at once, stdin unread), closed (close stdin, exit 0), sleep (read, sleep 60),
 child (read, leave a ``sleep 60`` child in the group, print its pid, exit 0), flood (read, print
 200000 bytes), out:<text> (read, print the text), signal (read, kill itself with SIGKILL),
-holdstdin (read nothing, sleep 60).
+holdstdin (read nothing, sleep 60), err:<text> (read, write the text to stderr, exit 1).
 """
 
 import json
@@ -71,5 +71,8 @@ elif mode == "flood":
     sys.stdout.write("x" * 200000)
 elif mode.startswith("out:"):
     sys.stdout.write(mode[4:])
+elif mode.startswith("err:"):
+    sys.stderr.write(mode[4:])
+    sys.exit(1)
 elif mode == "signal":
     os.kill(os.getpid(), signal.SIGKILL)
