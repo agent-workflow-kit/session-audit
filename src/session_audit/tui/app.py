@@ -24,6 +24,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
+from textual.geometry import Size
 from textual.message import Message
 from textual.widgets import DataTable, Static
 
@@ -114,7 +115,7 @@ class BrowseApp(App[None]):
     #pane.whole { height: 1fr; border-top: none; }
     #help { height: 1fr; }
     #notice { height: 1fr; }
-    #status { height: 1; }
+    #status { height: auto; max-height: 3; }
     #footer { height: 1; }
     """
 
@@ -181,14 +182,14 @@ class BrowseApp(App[None]):
         self._render()
 
     def on_resize(self, event: events.Resize) -> None:
-        self._layout()
+        self._layout(event.size)  # this runs before the toolkit updates ``self.size``
 
-    def _too_small(self) -> bool:
-        size = self.size
+    def _too_small(self, size: Size | None = None) -> bool:
+        size = self.size if size is None else size
         return size.width < MIN_WIDTH or size.height < MIN_HEIGHT
 
-    def _layout(self) -> None:
-        small = self._too_small()
+    def _layout(self, size: Size | None = None) -> None:
+        small = self._too_small(size)
         detail_view = self.model.view in ("session", "retro")
         self.query_one("#notice").display = small
         for name in ("#header", "#status", "#footer"):
@@ -475,7 +476,7 @@ class BrowseApp(App[None]):
             if model.note:
                 parts.append(model.note)
             line = " | ".join(parts)
-        self.query_one("#status", Static).update(plain(line))
+        self.query_one("#status", Static).update(Text(line))
 
     def _render_help(self) -> None:
         if not self._help:

@@ -1,0 +1,30 @@
+session-audit browse | usage | last 30d
+ day  sessions  tokens  cost  calls  errors  flags
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+no rows
+
+
+
+
+
+
+
+data 0 s old | last ingest: 2026-01-01T00:00:00Z
+q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions

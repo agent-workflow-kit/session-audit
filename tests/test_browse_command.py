@@ -478,3 +478,27 @@ def test_every_textual_variable_is_gone_before_the_toolkit_is_imported(tmp_path:
         "RESULT 0 {'loaded_at_drop': [], 'env': [], 'log_file': None, 'devtools': []}"
     ), line
     assert not log.exists()
+
+
+# -- the envelopes ---------------------------------------------------------------------------------
+
+
+def test_the_three_new_reasons_have_valid_envelopes(
+    fake: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.golden import assert_golden
+
+    with monkeypatch.context() as scope:
+        scope.setattr("session_audit.commands.browse.find_spec", lambda name: None)
+        missing = check_error(fake)
+    no_terminal = check_error(fake, stdin=False)
+    fake.terminal_info = TerminalInfo("dumb", "utf-8")
+    unsupported = check_error(fake)
+    for name, error in (
+        ("tui-missing", missing),
+        ("no-terminal", no_terminal),
+        ("terminal-unsupported", unsupported),
+    ):
+        document = error.envelope()
+        document["error"].pop("hint", None)
+        assert_golden(document, f"error-usage-{name}")

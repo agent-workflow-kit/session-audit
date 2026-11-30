@@ -1,0 +1,30 @@
+session-audit browse | usage | last 30d
+ project      sessions  tokens  cost   calls  errors  flags
+ /work/app    1         10      $1.50  3      1
+ /work/other  1         10      $1.50  3      1
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+key[0]: /work/app
+sessions: 1
+tokens.input: 1
+tokens.output: 2
+tokens.cache_read: 3                                                                              ▅▅
+tokens.cache_write: 4
+cost.reported_usd: -
+cost.estimated_usd: 1.5
+/WORK_
+q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions

@@ -1,0 +1,30 @@
+session-audit browse | usage
+ project  sessions  tokens  cost                 calls  errors  flags
+ /a/bc    1         162     $0.00 +162 unpriced  0      0
+ /a/b     1         30      $0.00 +30 unpriced   1      1
+ /a/b/c   1         24      $0.00 +24 unpriced   0      0
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+key[0]: /a/bc
+sessions: 1
+tokens.input: 3
+tokens.output: 150
+tokens.cache_read: 9                                                                              ▅▅
+tokens.cache_write: 0
+cost.reported_usd: -
+cost.estimated_usd: 0.0
+data 0 s old | last ingest: 2026-01-01T00:00:00Z
+q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions

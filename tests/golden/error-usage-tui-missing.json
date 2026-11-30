@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "usage",
+    "details": {
+      "reason": "tui_missing"
+    },
+    "message": "browse needs the tui extra"
+  }
+}

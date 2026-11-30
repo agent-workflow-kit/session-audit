@@ -1,0 +1,30 @@
+session-audit browse | usage
+ day         sessions  tokens  cost                 calls  errors  flags
+ 2021-05-06  3         216     $0.00 +216 unpriced  1      1
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+key[0]: 2021-05-06
+sessions: 3
+tokens.input: 6
+tokens.output: 192
+tokens.cache_read: 18                                                                             ▅▅
+tokens.cache_write: 0
+cost.reported_usd: -
+cost.estimated_usd: 0.0
+data 0 s old | last ingest: 2026-01-01T00:00:00Z
+q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions

@@ -1,0 +1,30 @@
+session-audit browse | usage | last 30d
+ day  sessions  tokens  cost  calls  errors  flags
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+no store yet: run session-audit ingest
+
+
+
+
+
+
+
+data 0 s old | last ingest: (none)
+q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions
