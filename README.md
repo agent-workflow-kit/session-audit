@@ -76,7 +76,7 @@ session-audit rollup --yes
 
 ## Browsing in a terminal
 
-`browse` is a read-only terminal browser over the same documents the read commands print: usage drill-down by day, week, month, project, model and the other `usage` dimensions, the session list, and one session. It needs the optional `tui` extra (it adds Textual) and a terminal; no other command loads it.
+`browse` is a read-only terminal browser over the same documents the read commands print: usage drill-down by day, week, month, project, model and the other `usage` dimensions, the session list and one session, and the retro list and one retro. It needs the optional `tui` extra (it adds Textual) and a terminal; no other command loads it.
 
 ```bash
 uv tool install 'session-audit[tui] @ git+https://github.com/agent-workflow-kit/session-audit'
@@ -101,7 +101,7 @@ session-audit browse --focus ra-abcd2345
 | `c` | clear the drill filters |
 | `r` | read again now |
 
-It writes nothing, starts no program and holds no connection to the store between reads. Every string from the store is shown as plain text with control characters made visible. It exits 2 `tui_missing` without the extra, `no_terminal` unless standard input and standard error are terminals (standard output may be redirected), and `terminal_unsupported` when `TERM` is unset or `dumb` or standard error is not UTF-8; `--json` is refused. Below 60x16 it shows only a size message. `--focus ID` opens on one retro (`ra-` and at least 4 characters) or one session (a prefix of at least 8); unknown is exit 10, ambiguous exit 21, malformed exit 2. This release has no automatic refresh yet (`r` reads again).
+It writes nothing, starts no program and holds no connection to the store between reads. Every string from the store is shown as plain text with control characters made visible. It exits 2 `tui_missing` without the extra, `no_terminal` unless standard input and standard error are terminals (standard output may be redirected), and `terminal_unsupported` when `TERM` is unset or `dumb` or standard error is not UTF-8; `--json` is refused. Below 60x16 it shows only a size message. `--focus ID` opens on one retro (`ra-` and at least 4 characters) or one session (a prefix of at least 8); unknown is exit 10, ambiguous exit 21, malformed exit 2. Every 5 seconds it looks at the store's files (without opening the store) and, when they changed, reads the current view again, at most every 30 seconds; `r` reads at once. The status line shows how old the data is; a failed read keeps the last data marked `STALE` until the store changes or you press `r`. `NO_COLOR` draws without color, ctrl+z does nothing, and the first SIGHUP, SIGINT or SIGTERM restores the terminal and exits 128 plus the signal. The CLI form of each view is in `?`.
 
 ## Retros
 
