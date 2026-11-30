@@ -164,14 +164,13 @@ def test_no_space_skips_the_vacuum_and_the_rollup_still_commits(
     home = _private_environment
     ready(gw, corpus, capsys)
     bloat(home)
-    size = db_size(home)
     gw.free = 1  # less than the live data plus 64 MiB
     _, doc = vacuum_run(gw, capsys)
     validate(doc, "session-audit/cli/rollup.json")
     assert doc["sessions"]["rolled"] == 2 and counts(home)[0] == 0
     assert doc["vacuum"]["ran"] is False and doc["vacuum"]["reason"] == "no_space"
     assert doc["vacuum"]["bytes_before"] == doc["vacuum"]["bytes_after"] > 0
-    assert db_size(home) >= size - 1  # nothing shrank (the checkpoint may have grown it)
+    assert pages(home)[0] == doc["vacuum"]["bytes_before"]  # the logical size did not change
     assert read_log(home)[-1]["vacuumed"] is False
     code, out, err = cli(gw, capsys, "rollup", "--vacuum", "--yes", "--after", "1d")
     assert code == 0 and out.rstrip().endswith("rollup: vacuum skipped (no_space)")
@@ -313,19 +312,29 @@ def test_live_data_over_the_cap_is_too_large_and_exactly_the_cap_is_not(
     corpus: Corpus,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
-    _private_environment: Path,
 ) -> None:
     ready(gw, corpus, capsys)
     monkeypatch.setattr(vacuum_module, "LIVE_MAX", 0)
     _, doc = vacuum_run(gw, capsys)
     assert doc["vacuum"]["ran"] is False and doc["vacuum"]["reason"] == "too_large"
     assert gw.asked == []  # the cap is checked before the disk
-    # Nothing is left to roll, so the live size is stable: a cap exactly that size allows it.
-    with open_store(gw, str(state_dir_of(_private_environment))) as store:
-        live = vacuum_module.sizes(store.conn)[1]
-    monkeypatch.setattr(vacuum_module, "LIVE_MAX", live)
+    # The cap is the live size vacuum() itself computes in the run (never a value read earlier).
+    real_sizes = vacuum_module.sizes
+
+    def capped(offset: int) -> Any:
+        def sizes(conn: sqlite3.Connection) -> tuple[int, int]:
+            allocated, live = real_sizes(conn)
+            monkeypatch.setattr(vacuum_module, "LIVE_MAX", live + offset)
+            return allocated, live
+
+        return sizes
+
+    monkeypatch.setattr(vacuum_module, "sizes", capped(-1))
     _, doc = vacuum_run(gw, capsys)
-    assert doc["vacuum"]["ran"] is True
+    assert doc["vacuum"]["reason"] == "too_large"  # one byte under the live size
+    monkeypatch.setattr(vacuum_module, "sizes", capped(0))
+    _, doc = vacuum_run(gw, capsys)
+    assert doc["vacuum"]["ran"] is True  # exactly the live size
 
 
 # --- the free-disk boundary and a failing VACUUM, on a store opened directly ----------------------
@@ -412,7 +421,7 @@ def test_a_vacuum_failure_after_a_complete_pass_keeps_the_pass_logged_complete(
     home = _private_environment
     ready(gw, corpus, capsys)
 
-    def boom(store: Any, lease: Any) -> Any:
+    def boom(*args: Any, **kwargs: Any) -> Any:
         raise store_module.unwritable("the disk is full")
 
     monkeypatch.setattr(command, "vacuum", boom)
@@ -480,12 +489,11 @@ def test_a_reader_during_the_vacuum_window_sees_the_same_data_after_it(
 
 
 def test_the_system_gateway_reports_the_free_bytes_of_the_file_system(tmp_path: Path) -> None:
-    info = os.statvfs(tmp_path)
+    before = os.statvfs(tmp_path)
     free = SystemGateway().disk_free(tmp_path)
-    assert free == info.f_bavail * info.f_frsize or abs(free - info.f_bavail * info.f_frsize) < (
-        1 << 30
-    )
-    assert isinstance(free, int) and free >= 0
+    after = os.statvfs(tmp_path)
+    bounds = sorted((before.f_bavail * before.f_frsize, after.f_bavail * after.f_frsize))
+    assert isinstance(free, int) and bounds[0] <= free <= bounds[1]
 
 
 def test_the_system_gateway_raises_for_a_path_that_does_not_exist(tmp_path: Path) -> None:
@@ -498,3 +506,214 @@ def test_the_fake_gateway_scripts_the_free_space() -> None:
     assert fake.disk_free("/state") == 1 << 40
     fake.disk_free_bytes = 7
     assert fake.disk_free("/state") == 7 and fake.disk_free_asked == ["/state", "/state"]
+
+
+# --- review round 1: wording after a failed checkpoint, publications, the log, mutants -----------
+
+
+def _document(before: int, after: int) -> dict[str, Any]:
+    return {
+        "dry_run": False,
+        "already_running": False,
+        "complete": True,
+        "sessions": {"rolled": 0, "remaining": 0},
+        "waiting": {"present": 0, "first_seen_gone": 0, "no_clean_ingest": 0, "rereading": 0},
+        "events": {"rolled": 0, "kept": 0},
+        "rows": 0,
+        "vacuum": {"ran": True, "reason": None, "bytes_before": before, "bytes_after": after},
+    }
+
+
+def test_the_summary_says_shrank_only_when_the_size_went_down() -> None:
+    from session_audit.commands.rollup import summary
+
+    assert "vacuum shrank state.db from 9 to 4 bytes" in summary(_document(9, 4))[-1]
+    same = summary(_document(9, 9))[-1]
+    assert "vacuumed" in same and "shrank" not in same
+    waiting = summary(_document(9, 4), checkpointed=False)[-1]
+    assert waiting == (
+        "rollup: vacuum ran; state.db shrinks once the reader releases it, run rollup again"
+    )
+
+
+def test_a_failed_checkpoint_after_a_vacuum_does_not_claim_a_shrink(
+    gw: VGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    _private_environment: Path,
+) -> None:
+    from session_audit.store import Store, unwritable
+
+    ready(gw, corpus, capsys)
+    bloat(_private_environment)
+
+    def busy(self: Store) -> None:
+        raise unwritable("a reader holds the log", retryable=True)
+
+    monkeypatch.setattr(Store, "checkpoint", busy)
+    code, _, err = cli(gw, capsys, "rollup", "--vacuum", "--yes", "--after", "1d")
+    assert code == 12
+    assert "rollup: vacuum ran; state.db shrinks once the reader releases it" in err
+    assert "shrank" not in err and "rolled 2 sessions" in err
+
+
+def test_a_failure_after_vacuum_returned_is_still_logged_as_vacuumed(
+    gw: VGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    _private_environment: Path,
+) -> None:
+    from session_audit import store as store_module
+    from session_audit.commands import rollup as command
+
+    home = _private_environment
+    ready(gw, corpus, capsys)
+    real = command.vacuum
+
+    def then_fails(*args: Any, **kwargs: Any) -> Any:
+        real(*args, **kwargs)  # the VACUUM ran; the result never reaches the command
+        raise store_module.unwritable("interrupted right after the vacuum")
+
+    monkeypatch.setattr(command, "vacuum", then_fails)
+    code, _, _ = cli(gw, capsys, "rollup", "--vacuum", "--json", "--yes", "--after", "1d")
+    assert code == 12
+    entry = read_log(home)[-1]
+    assert entry["action"] == "rollup" and entry["vacuumed"] is True
+    assert entry["complete"] is True and entry["sessions"] == 2
+
+
+def _publication(home: Path, gw: VGateway, state: str, *, expires: str, start: str = "") -> None:
+    pid = os.getpid()
+    real_start = gw.process_start(pid)
+    assert real_start is not None
+    now = int(gw.now().timestamp() * 1000)
+    conn = connect(home)
+    try:
+        conn.execute(
+            "INSERT INTO retro_publications (id, retro_id, retro_key, digest_sha256, target, "
+            "target_type, state, payload_sha256, payload_bytes, payload_format, target_sha256, "
+            "include, actor, confirmed, day, lease_pid, lease_start, lease_expires_at, "
+            "created_at) VALUES ('rp-abcdefgh', 'ra-abcdefgh', ?, ?, 'file', 'file', ?, ?, 1, "
+            "1, ?, '[]', 'me', 'yes', '2026-01-01', ?, ?, ?, 0)",
+            (
+                "k" * 64,
+                "d" * 64,
+                state,
+                "p" * 64,
+                "t" * 64,
+                pid,
+                start or real_start,
+                now + 60_000 if expires == "live" else now - 1,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("state", "expires", "start", "reason"),
+    [
+        ("sending", "live", "", "retro_running"),
+        ("sending", "expired", "", None),  # an expired lease is not live
+        ("sending", "live", "not-this-start", None),  # a dead holder is not live
+        ("published", "live", "", None),  # only a sending publication holds a lease
+    ],
+)
+def test_only_a_live_sending_publication_lease_blocks_the_vacuum(
+    gw: VGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    _private_environment: Path,
+    state: str,
+    expires: str,
+    start: str,
+    reason: str | None,
+) -> None:
+    ready(gw, corpus, capsys)
+    _publication(_private_environment, gw, state, expires=expires, start=start)
+    _, doc = vacuum_run(gw, capsys)
+    assert doc["vacuum"]["reason"] == reason and doc["vacuum"]["ran"] is (reason is None)
+
+
+class Probe:
+    """The store's connection, recording the state of the process when ``VACUUM`` starts."""
+
+    def __init__(self, conn: sqlite3.Connection, lease: Any) -> None:
+        self.conn, self.lease = conn, lease
+        self.vacuums = 0
+        self.seen: dict[str, Any] = {}
+
+    def execute(self, sql: str, *params: Any) -> Any:
+        if sql == "VACUUM":
+            self.vacuums += 1
+            self.seen["temp_store"] = self.conn.execute("PRAGMA temp_store").fetchone()[0]
+            self.seen["renewing"] = self.lease.renewing
+            state = self.lease.target.read(self.conn)
+            self.seen["expires"] = state.expires_ms
+        return self.conn.execute(sql, *params)
+
+
+def _probed(store: Any, lease: Any) -> Probe:
+    probe = Probe(store.conn, lease)
+    store.conn = probe
+    return probe
+
+
+def test_the_vacuum_keeps_its_temporary_copy_in_memory(held: Any) -> None:
+    store, lease = held
+    real = store.conn
+    probe = _probed(store, lease)
+    assert vacuum_module.vacuum(store, lease).ran
+    store.conn = real
+    assert probe.seen["temp_store"] == 2  # MEMORY
+
+
+def test_the_renewal_thread_is_stopped_before_the_vacuum(held: Any) -> None:
+    store, lease = held
+    real = store.conn
+    lease.start()
+    assert lease.renewing
+    probe = _probed(store, lease)
+    assert vacuum_module.vacuum(store, lease).ran
+    store.conn = real
+    assert probe.seen["renewing"] is False
+
+
+def test_the_lease_is_renewed_to_its_full_expiry_before_the_vacuum(held: Any, gw: VGateway) -> None:
+    store, lease = held
+    real = store.conn
+    with store.transaction() as conn:
+        assert lease.target.renew(conn, lease.holder, 1)  # nearly expired
+    probe = _probed(store, lease)
+    assert vacuum_module.vacuum(store, lease).ran
+    store.conn = real
+    assert probe.seen["expires"] > int(gw.now().timestamp() * 1000)
+
+
+def test_a_lease_known_to_be_lost_stops_before_the_vacuum(held: Any) -> None:
+    store, lease = held
+    real = store.conn
+    probe = _probed(store, lease)
+    lease._lost.set()  # the renewal thread found it taken over
+    with pytest.raises(CliError):
+        vacuum_module.vacuum(store, lease)
+    store.conn = real
+    assert probe.vacuums == 0
+
+
+def test_the_disk_check_uses_the_live_data_not_the_allocated_file(
+    held: Any, gw: VGateway, _private_environment: Path
+) -> None:
+    store, lease = held
+    bloat(_private_environment)  # a large free list: allocated is well above live
+    allocated, live = vacuum_module.sizes(store.conn)
+    assert allocated > live + (1 << 20)
+    need = live + vacuum_module.MARGIN
+    gw.free = need - 1
+    refused = vacuum_module.vacuum(store, lease)
+    assert refused.reason == "no_space" and not refused.ran
+    gw.free = need  # below allocated + MARGIN, so a check on allocated would refuse it
+    assert vacuum_module.vacuum(store, lease).ran is True

@@ -11,10 +11,10 @@ The flow of a real run:
 3. The pass runs under the lease (``rollup.run_pass``); the lease is released as soon as it ends.
    The renewal thread stops ``--budget`` plus ``RENEW_SLACK_SECONDS`` after the start, so a pass
    wedged in a file-system call loses the lease and fails closed at its next write.
-4. A pass that rolled anything appends one ``rollup`` log entry (``complete`` false when it ended
-   by an error: its committed batches are real), then ``Store.checkpoint()`` runs on every path (a
-   reader holding the log is the retryable exit 12: the rollup itself is committed, and its
-   counts are still printed, on stderr).
+4. A pass that rolled anything or vacuumed appends one ``rollup`` log entry (``complete`` false
+   when it ended by an error: its committed batches are real), then ``Store.checkpoint()`` runs
+   on every path (a reader holding the log is the retryable exit 12: the rollup itself is
+   committed, and its counts are still printed, on stderr).
 
 ``--dry-run`` takes no lease, applies no migration, creates no store and writes nothing, not even
 the gate's ``gone_seq`` marks.
@@ -48,7 +48,7 @@ from ..rollup import (  # noqa: F401  (RENEW_SLACK_SECONDS is re-exported)
     plan_pass,
     run_pass,
 )
-from ..vacuum import VacuumResult, skipped, vacuum
+from ..vacuum import VacuumResult, VacuumState, skipped, vacuum
 
 AFTER_MIN = timedelta(days=1)
 HINT_NO_CLEAN_INGEST = (
@@ -140,7 +140,9 @@ def build_report(
     }
 
 
-def summary(document: dict[str, Any]) -> list[str]:
+def summary(document: dict[str, Any], *, checkpointed: bool = True) -> list[str]:
+    """The human lines. ``checkpointed`` false (the final checkpoint failed) says only that the
+    vacuum ran: the file shrinks once the reader holding the log lets go."""
     sessions, waiting, events = document["sessions"], document["waiting"], document["events"]
     verb = "would roll" if document["dry_run"] else "rolled"
     lines = [
@@ -154,11 +156,16 @@ def summary(document: dict[str, Any]) -> list[str]:
     elif not document["complete"]:
         lines.append(f"rollup: incomplete, {sessions['remaining']} sessions remaining")
     result = document.get("vacuum")  # prune passes no such key (it never vacuums)
-    if result is not None and result["ran"]:
+    if result is not None and result["ran"] and not checkpointed:
         lines.append(
-            f"rollup: vacuum shrank state.db from {result['bytes_before']} to "
-            f"{result['bytes_after']} bytes"
+            "rollup: vacuum ran; state.db shrinks once the reader releases it, run rollup again"
         )
+    elif result is not None and result["ran"]:
+        before, after = result["bytes_before"], result["bytes_after"]
+        if after < before:
+            lines.append(f"rollup: vacuum shrank state.db from {before} to {after} bytes")
+        else:
+            lines.append(f"rollup: vacuumed state.db ({before} bytes before, {after} after)")
     elif result is not None:
         lines.append(f"rollup: vacuum skipped ({result['reason']})")
     return lines
@@ -212,6 +219,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     bound_lease(lease, ctx.gateway, budget)
     counts = Counts()  # live: what the pass committed is known even when it raises
     result: VacuumResult | None = None
+    vacuum_state = VacuumState()  # set the moment VACUUM succeeds, whatever fails after it
     pass_done = False  # run_pass returned: a later failure (the vacuum) leaves it complete
     try:
         try:
@@ -230,7 +238,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
                     pass_done = True
                     if args.vacuum:
                         result = (
-                            vacuum(store, lease)
+                            vacuum(store, lease, vacuum_state)
                             if counts.complete
                             else skipped(store, "incomplete")
                         )
@@ -240,14 +248,20 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         except BaseException:
             # Committed batches are rolled for good: log them (complete false), the failure wins.
             with contextlib.suppress(errors.CliError, OSError, sqlite3.Error):
-                _log(ctx, store, counts, complete=pass_done and counts.complete)
+                _log(
+                    ctx,
+                    store,
+                    counts,
+                    complete=pass_done and counts.complete,
+                    vacuumed=vacuum_state.ran,
+                )
             raise
         _log(
             ctx,
             store,
             counts,
             complete=counts.complete,
-            vacuumed=result is not None and result.ran,
+            vacuumed=vacuum_state.ran,
         )
     except BaseException:
         # The deleted bytes should leave the disk even when a step failed; the failure wins.
@@ -262,7 +276,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     except errors.CliError:
         # The rollup is committed: say what it did (stderr, so a --json error document stays
         # alone on stdout), then fail with the checkpoint's retryable exit 12.
-        for line in summary(document):
+        for line in summary(document, checkpointed=False):
             ctx.stderr_line(line)
         raise
     print_report(ctx, document)

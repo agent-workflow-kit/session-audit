@@ -6,7 +6,8 @@ the write lock for the whole copy. It is therefore never run by ``ingest`` or ``
 this explicit flag, and only when every check below passes (the first that fails is the reason):
 
 1. ``incomplete``: the pass did not finish (decided by the caller),
-2. ``retro_running``: a non-final retro has a live lease (its 30 s renewals would stall),
+2. ``retro_running``: a non-final retro or a ``sending`` publication has a live lease (its 30 s
+   renewals would stall),
 3. ``too_large``: the live data, ``(page_count - freelist_count) x page_size``, exceeds 1 GiB
    (SQLite's temporary copy is kept in memory),
 4. ``no_space``: the state directory's file system has less than the live data plus 64 MiB free
@@ -32,6 +33,14 @@ from .store import Store, is_storage_failure, storage_error
 LIVE_MAX = 1 << 30  # live data above this is not vacuumed (``too_large``)
 MARGIN = 64 << 20  # free disk required beyond the live data
 REASONS = ("incomplete", "retro_running", "too_large", "no_space")
+
+
+@dataclass
+class VacuumState:
+    """Set to ``ran`` the moment ``VACUUM`` succeeds, so a caller whose later step raises (a
+    signal, the checkpoint) still knows the store was vacuumed."""
+
+    ran: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,12 +74,18 @@ def sizes(conn: sqlite3.Connection) -> tuple[int, int]:
 
 
 def _retro_running(store: Store) -> bool:
+    """A non-final retro or a ``sending`` publication holds a live lease (one liveness rule)."""
     marks = ",".join("?" for _ in retro.NON_FINAL)
     rows = store.conn.execute(
         "SELECT lease_pid, lease_start, lease_expires_at FROM retros "
         f"WHERE state IN ({marks}) AND typeof(lease_pid) = 'integer' "
         "AND typeof(lease_start) = 'text' AND typeof(lease_expires_at) = 'integer'",
         retro.NON_FINAL,
+    ).fetchall()
+    rows += store.conn.execute(
+        "SELECT lease_pid, lease_start, lease_expires_at FROM retro_publications "
+        "WHERE state = 'sending' AND typeof(lease_pid) = 'integer' "
+        "AND typeof(lease_start) = 'text' AND typeof(lease_expires_at) = 'integer'"
     ).fetchall()
     return any(is_live(store.gateway, LeaseState(pid, start, exp)) for pid, start, exp in rows)
 
@@ -80,10 +95,10 @@ def skipped(store: Store, reason: str) -> VacuumResult:
     return VacuumResult(False, reason, allocated, allocated)
 
 
-def vacuum(store: Store, lease: Lease) -> VacuumResult:
+def vacuum(store: Store, lease: Lease, state: VacuumState | None = None) -> VacuumResult:
     """Run the checks and, when they pass, ``VACUUM`` (the pass was complete and ``lease`` is the
     held ingest lease). Raises ``CliError`` (``store_unwritable``, retryable) when ``VACUUM``
-    fails for a busy store or a full disk."""
+    fails for a busy store or a full disk. ``state.ran`` is set as soon as ``VACUUM`` succeeds."""
     conn = store.conn
     allocated, live = sizes(conn)
     if _retro_running(store):
@@ -103,6 +118,8 @@ def vacuum(store: Store, lease: Lease) -> VacuumResult:
     try:
         conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute("VACUUM")
+        if state is not None:
+            state.ran = True
     except sqlite3.Error as exc:
         if is_storage_failure(exc):
             raise storage_error(exc) from None
