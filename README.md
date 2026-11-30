@@ -62,11 +62,14 @@ session-audit usage --by label=team --since 30d
 session-audit export sessions --since 30d > sessions.jsonl
 session-audit prune --dry-run
 session-audit prune
+session-audit rollup --dry-run
+session-audit rollup --yes
 ```
 
 - `ingest --session` takes a claude-session id (`cs-` and eight characters), every other command takes Claude Code session ids or prefixes.
 - `usage --by` takes at most two dimensions: `day`, `week`, `month`, `project`, `model`, `kind`, `entrypoint`, `tool`, `session`, `label=<key>`.
 - `export` prints JSON lines for `sessions`, `usage` or `retros`.
+- `rollup` replaces the per-event rows of sessions older than `rollup.after` (default 30 days) whose transcripts are all gone from disk with 15-minute totals; every number the tool prints stays the same, only a `usage --since`/`--until` bound inside a rolled-up 15-minute slot is rounded (and reported as `window_rounded`). The per-event rows cannot be restored from the store, so it asks for confirmation (`--yes` without a terminal); `--dry-run` shows what it would do and writes nothing.
 - `prune` applies the retention keys (`retention.*`) and the housekeeping of unfinished retros; it asks for no confirmation because it only applies configured policy.
 - With `harness.records` listing `agent-spawn` and/or `review-run`, `ingest` also copies those tools' ids, states, times, counts and costs, and `sessions`, `show`, `export sessions` and `usage --by review_repo|review_state` join them to sessions by recorded ids only. `prune` removes those rows by their own age (`retention.sessions`) and every row of a source you removed from the list; a full table (100,000 rows) frees up only that way. `validate` warns `records_unusable` when the last collection found a source missing, too old or failing, and `validate --probe` re-checks each listed source's `--version` (nothing else is started).
 - Every command takes `--json`. Times in `--since` and `--until` are an ISO time, a date, or a duration ago such as `7d`.
@@ -114,7 +117,7 @@ Besides `claude-session --version` and reading the crontab, only `--probe` runs 
 
 `~/.config/session-audit/config.yaml` (respecting `XDG_CONFIG_HOME`) plus `config.d/*.yaml` drop-ins, or one file with `--config PATH`. [`config.example.yaml`](config.example.yaml) lists every key with its default, commented; copy only what you want to change. The safe defaults need no configuration. Useful keys: `time_zone`, `prices` (your own price table), `retro.model` (a cheaper model for routine retros), `redaction.mask_env` (names of variables whose values must never reach a digest), `retention.*`, `limits.retros_per_day`.
 
-`retro run`, `retro delete`, `ingest`, `prune` and `cron` refuse to run (exit 20 `config_unsafe`) when the config is a symlink, not yours, or writable by others. Nothing in the example config runs a command by default: hooks, the weekly schedule, extra plugin directories, a custom permission profile and a custom claude-session command are all off.
+`retro run`, `retro delete`, `ingest`, `prune`, `rollup` and `cron` refuse to run (exit 20 `config_unsafe`) when the config is a symlink, not yours, or writable by others. Nothing in the example config runs a command by default: hooks, the weekly schedule, extra plugin directories, a custom permission profile and a custom claude-session command are all off.
 
 Environment variables: `SESSION_AUDIT_TIMEOUT` and `SESSION_AUDIT_MODEL` only. No credentials are read. `CLAUDE_CONFIG_DIR` adds a transcript root.
 
