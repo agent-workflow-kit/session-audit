@@ -295,7 +295,7 @@ def test_groups_roll_whole_or_stay_whole(fx: Fixture) -> None:
     assert not {k[n] for n in rolled} & left
     assert fx.totals() == before
     # counted events of A that stayed: everything kept that is counted and in A
-    in_a_counted = {n for n in kept if n not in ("e3", "nc", "m8") or n == "m8"} - {"e3"}
+    in_a_counted = kept - {"e3", "nc"}  # e3 is in session B, nc is not counted
     assert out.events_kept == len(in_a_counted)
     assert out.events_rolled == len(rolled) and out.rolled == 1
     # the errors and the denial of c1 carry the call's model and tool, frozen into their buckets
