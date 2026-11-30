@@ -86,11 +86,14 @@ class Extras:
     """What a command needs besides the document. ``store_missing``: there was no store (the
     document is the empty one). ``unfit``: stored retros that did not fit the layout and were left
     out of a ``retro list`` (reset on every attempt of a retried read). ``rows``: the session
-    values (with their snapshots) of the rows of ``sessions``, for its table."""
+    values (with their snapshots) of the rows of ``sessions``, for its table. ``store``: the
+    ``freshness`` object, read in the same ``read_store`` when a retro builder was asked for it
+    (``want_store``; the retro documents carry no ``store`` of their own), else None."""
 
     store_missing: bool = False
     unfit: int = 0
     rows: tuple[Row, ...] = ()
+    store: dict[str, Any] | None = None
 
 
 # --- request validation ---------------------------------------------------------------------------
@@ -440,35 +443,44 @@ def _session_id(conn: sqlite3.Connection | None, prefix: str) -> str:
 
 
 def retro_list_document(
-    ctx: Context, request: RetroListRequest, cancel: threading.Event | None = None
+    ctx: Context,
+    request: RetroListRequest,
+    cancel: threading.Event | None = None,
+    *,
+    want_store: bool = False,
 ) -> tuple[dict[str, Any], Extras]:
     """The ``retro list --json`` document of ``request`` (one ``read_store``). ``extras.unfit``
     counts the stored retros that did not fit and were left out; it is the count of the attempt
-    that returned."""
+    that returned. With ``want_store`` the store's ``freshness`` is read in the same transaction
+    and returned in ``extras.store`` (the document never changes)."""
     check = _checker(cancel)
     unfit = [0]
 
-    def read(conn: sqlite3.Connection | None) -> tuple[list[dict[str, Any]], bool, bool]:
+    def read(
+        conn: sqlite3.Connection | None,
+    ) -> tuple[list[dict[str, Any]], bool, bool, dict[str, Any] | None]:
         unfit[0] = 0  # a retried read starts over
         if check is not None:
             check()
+        fresh = freshness(conn, ctx.settings.harness.records) if want_store else None
         session = (
             request.filters.session_id
             if request.session is None
             else _session_id(conn, request.session)
         )
         if conn is None:
-            return [], False, True
+            return [], False, True, fresh
         filters = dataclasses.replace(
             request.filters,
             states=tuple(dict.fromkeys(request.filters.states)),
             session_id=session,
         )
         rows, truncated = list_rows(conn, filters, request.limit, unfit)
-        return rows, truncated, False
+        return rows, truncated, False, fresh
 
-    rows, truncated, missing = read_store(ctx, read)
-    return {"retros": rows, "truncated": truncated}, Extras(store_missing=missing, unfit=unfit[0])
+    rows, truncated, missing, store = read_store(ctx, read)
+    document = {"retros": rows, "truncated": truncated}
+    return document, Extras(store_missing=missing, unfit=unfit[0], store=store)
 
 
 def not_fit(retro_id: str) -> errors.CliError:
@@ -481,13 +493,18 @@ def not_fit(retro_id: str) -> errors.CliError:
 
 
 def retro_show_document(
-    ctx: Context, request: RetroShowRequest, cancel: threading.Event | None = None
+    ctx: Context,
+    request: RetroShowRequest,
+    cancel: threading.Event | None = None,
+    *,
+    want_store: bool = False,
 ) -> tuple[dict[str, Any], Extras]:
     """The ``retro show --json`` document of ``request`` without the digest (one ``read_store``;
-    the command adds ``--digest`` from the file store)."""
+    the command adds ``--digest`` from the file store). ``want_store`` as for
+    ``retro_list_document``."""
     check = _checker(cancel)
 
-    def read(conn: sqlite3.Connection | None) -> dict[str, Any]:
+    def read(conn: sqlite3.Connection | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
         if check is not None:
             check()
         try:
@@ -498,6 +515,8 @@ def retro_show_document(
         found = load_retro(conn, retro_id)
         if found is None:
             raise not_fit(retro_id)
-        return with_superseded(conn, found)
+        fresh = freshness(conn, ctx.settings.harness.records) if want_store else None
+        return with_superseded(conn, found), fresh
 
-    return read_store(ctx, read), Extras()
+    document, store = read_store(ctx, read)
+    return document, Extras(store=store)
