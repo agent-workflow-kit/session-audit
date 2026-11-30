@@ -149,6 +149,8 @@ class FakeGateway:
         self.link_errors: list[int] = []
         # errnos raised (one per call, in order) by ``DirHandle.unlink`` instead of removing a name
         self.unlink_errors: list[int] = []
+        self.disk_free_bytes = 1 << 40  # what ``disk_free`` reports; ``disk_free_asked``: its paths
+        self.disk_free_asked: list[str] = []
         self.process_starts: dict[int, str] = {4242: "boot-4242"}  # pid -> start token (running)
         self._rules: list[tuple[tuple[str, ...], list[CallResult]]] = []
 
@@ -399,6 +401,10 @@ class FakeGateway:
 
     def lstat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result:
         return self._result(self._entry(path))
+
+    def disk_free(self, path: str | os.PathLike[str]) -> int:
+        self.disk_free_asked.append(os.fsdecode(path))
+        return self.disk_free_bytes
 
     def path_absent(self, path: str | bytes | os.PathLike[str]) -> bool:
         if "\0" in os.fsdecode(path):  # not a plain absence (the real lstat raises ValueError)

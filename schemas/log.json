@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "session-audit/log.json",
   "title": "session-audit log.jsonl record",
-  "description": "One record per completed ingest, per retro state change, per retro deleted, per prune and per rollup pass that rolled something. Hash-only: never transcript text, model text or a path from a transcript. Refusals, dry runs and failed commands write nothing.",
+  "description": "One record per completed ingest, per retro state change, per retro deleted, per prune and per rollup pass that rolled anything or vacuumed. Hash-only: never transcript text, model text or a path from a transcript. Refusals, dry runs and failed commands write nothing.",
   "oneOf": [
     {
       "type": "object",

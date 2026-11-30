@@ -74,7 +74,10 @@ FORBIDDEN_NAMES = frozenset(
         "asyncio.create_subprocess_exec",
         "asyncio.create_subprocess_shell",
         "concurrent.futures.ProcessPoolExecutor",
-        *(f"os.{name}" for name in ("fstat", "pread", "link", "unlink", "rename", "kill", "umask")),
+        *(
+            f"os.{name}"
+            for name in ("fstat", "pread", "link", "unlink", "rename", "kill", "umask", "statvfs")
+        ),
         "datetime.datetime.now",
         "datetime.datetime.utcnow",
         "datetime.datetime.today",
@@ -363,6 +366,8 @@ def test_the_gateway_itself_is_exempt(tmp_path: Path) -> None:
         "import os\nos.rename('a', 'b')",
         "import os\nos.kill(1, 0)",
         "import os\nos.umask(0)",
+        "import os\nos.statvfs('.')",
+        "from os import statvfs",
         "import os as o\no.kill(1, 9)",
         "from os import fstat",
         "import fcntl",
