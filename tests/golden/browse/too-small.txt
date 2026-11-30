@@ -1,0 +1,1 @@
+terminal too small (60x16 needed)

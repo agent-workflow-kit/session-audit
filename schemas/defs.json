@@ -2755,7 +2755,10 @@
                 "session_blocked",
                 "session_needs_input",
                 "mode_unsupported",
-                "confirmation_required"
+                "confirmation_required",
+                "tui_missing",
+                "no_terminal",
+                "terminal_unsupported"
               ]
             },
             "retryable": {

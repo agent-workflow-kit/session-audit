@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "usage",
+    "details": {
+      "reason": "no_terminal"
+    },
+    "message": "browse needs a terminal on standard input and standard error"
+  }
+}

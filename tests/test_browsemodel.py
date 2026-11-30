@@ -715,6 +715,22 @@ def test_there_is_never_a_second_read_while_one_runs(ctx: Context, gw: FakeGatew
     assert model.poll() is not None  # the forced read runs after it
 
 
+def test_cancel_without_an_open_read_does_nothing(ctx: Context) -> None:
+    model = Model(ctx)
+    model.cancel()
+    ticket = model.poll()
+    assert ticket is not None and not ticket.cancel.is_set()
+
+
+def test_cancel_sets_the_event_of_the_open_read_and_keeps_it_open(ctx: Context) -> None:
+    model = Model(ctx)
+    ticket = model.poll()
+    assert ticket is not None
+    model.cancel()
+    assert ticket.cancel.is_set()
+    assert model.poll() is None  # still open until its answer or failure arrives
+
+
 def test_a_query_for_another_view_cancels_the_open_read_and_waits_for_it(
     ctx: Context,
 ) -> None:

@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "usage",
+    "details": {
+      "reason": "terminal_unsupported"
+    },
+    "message": "the terminal is not supported: TERM is unset or dumb"
+  }
+}
