@@ -82,10 +82,10 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     gateway = ctx.gateway
     gateway.drop_env_prefix(ENV_PREFIX)  # before the first import of the toolkit
     try:
-        from ..tui import app as tuiapp
+        from ..tui.app import BrowseApp, compatible
     except ImportError:  # find_spec found it, but the install is broken or partial
         raise _tui_missing() from None
-    if not tuiapp.compatible():
+    if not compatible():
         ctx.stderr_line("internal error (incompatible textual)")
         return 1
     zone = None
@@ -99,7 +99,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     assert ticket is not None
     document, extras = Model.run(ctx, ticket)
     model.load(ticket, document, extras)
-    app = tuiapp.BrowseApp(model, ctx)
+    app = BrowseApp(model, ctx)
     signals = ctx.interrupts
     try:
         with signals.defer() if signals is not None else contextlib.nullcontext():

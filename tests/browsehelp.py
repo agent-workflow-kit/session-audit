@@ -17,7 +17,10 @@ from textual.pilot import Pilot
 
 from session_audit.browsemodel import Model
 from session_audit.command import Context
+from session_audit.gateway import TerminalInfo
 from session_audit.tui.app import BrowseApp
+
+from .ingesthelp import TickGateway
 
 T = TypeVar("T")
 SIZE = (100, 30)
@@ -67,3 +70,32 @@ def drive(
             return await scenario(app, pilot)
 
     return asyncio.run(go())
+
+
+class BrowseGateway(TickGateway):
+    """The real file system with a scripted clock, and a scripted terminal and app runner: the
+    ``browse`` command runs against a real store without a terminal. ``run_app`` runs nothing
+    (``app_hook`` may act on the app); ``events`` records the order of ``drop_env_prefix``,
+    ``run_app`` and the reads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.terminal_info = TerminalInfo("xterm-256color", "utf-8")
+        self.events: list[str] = []
+        self.apps: list[Any] = []
+        self.app_hook: Callable[[Any], None] | None = None
+        self.app_code: int | None = None
+
+    def terminal(self) -> TerminalInfo:
+        return self.terminal_info
+
+    def drop_env_prefix(self, prefix: str) -> list[str]:
+        self.events.append(f"drop {prefix}")
+        return []
+
+    def run_app(self, app: Any) -> int | None:
+        self.events.append("run_app")
+        self.apps.append(app)
+        if self.app_hook is not None:
+            self.app_hook(app)
+        return self.app_code
