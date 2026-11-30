@@ -19,6 +19,7 @@ import threading
 from typing import Any
 
 import textual.app
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
@@ -49,12 +50,16 @@ PRIVATE_HOOKS = ("_print_error_renderables", "_handle_exception", "_close_messag
 
 KEYS = (
     "q quit   ctrl+c quit   ? close help",
-    "1 usage   2 sessions   tab and shift+tab switch view",
-    "enter open or drill   escape or backspace back   c clear the drill filters",
+    "1 usage   2 sessions   3 retros   tab and shift+tab switch view",
+    "enter open or drill (on a session ref of a retro: open that session)",
+    "escape or backspace back   c clear the drill filters",
     "j k and the arrows move   g G first and last   / filter the rows   r refresh now",
-    "b choose the --by dimensions   t cycle the window   s cycle the sessions sort",
+    "b choose the --by dimensions   t cycle the window",
+    "s cycle the sessions sort or the retros state   R in a session: its retros",
 )
-HINTS = "q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions"
+HINTS = "q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions  3 retros"
+CURSOR = "> "  # the marker of the selected line of a retro view (plain text, so a frame shows it)
+BLANK = "  "
 
 
 def compatible() -> bool:
@@ -299,16 +304,19 @@ class BrowseApp(App[None]):
         elif char == "r":
             model.force()
             self._tick()
-        elif char in ("1", "2"):
-            model.switch("usage" if char == "1" else "sessions")
+        elif char in ("1", "2", "3"):
+            model.switch(("usage", "sessions", "retros")[int(char) - 1])
             self._changed()
         elif key in ("tab", "shift+tab"):
-            model.switch("sessions" if model.base_view == "usage" else "usage")
+            model.next_view(1 if key == "tab" else -1)
+            self._changed()
+        elif char == "R" and model.view == "session":
+            model.retros_of_session()
             self._changed()
         elif char == "t" and model.view == "usage":
             model.cycle_window()
             self._changed()
-        elif char == "s" and model.view == "sessions":
+        elif char == "s" and model.view in ("sessions", "retros"):
             model.cycle_option()
             self._changed()
         elif char == "c":
@@ -331,6 +339,14 @@ class BrowseApp(App[None]):
         return max(1, self.query_one("#table").size.height - 2)
 
     def _go(self, delta: int | None, detail: bool, *, first: bool = True) -> None:
+        if self.model.view == "retro":  # a line cursor: enter acts on the line it is on
+            at = self.model.line()
+            last = len(self.model.detail_lines()) - 1
+            target = (0 if first else last) if delta is None else at + delta
+            self.model.move_line(target)
+            self._render_detail()
+            self._scroll_to_line()
+            return
         if detail:
             pane = self.query_one("#pane", Pane)
             if delta is not None:
@@ -456,8 +472,29 @@ class BrowseApp(App[None]):
         if message is not None:
             body = Text(message)
         else:
-            body = Text("\n").join([Text(line.text) for line in model.detail_lines()])
+            lines = model.detail_lines()
+            if model.view == "retro":
+                at = model.line()
+                body = Text("\n").join(
+                    [Text((CURSOR if i == at else BLANK) + x.text) for i, x in enumerate(lines)]
+                )
+            else:
+                body = Text("\n").join([Text(line.text) for line in lines])
         self.query_one("#detail", Static).update(body)
+
+    def _scroll_to_line(self) -> None:
+        """Keep the retro view's line cursor on screen (rows counted as the pane wraps them)."""
+        pane = self.query_one("#pane", Pane)
+        width = max(1, pane.size.width - 2)
+        lines = self.model.detail_lines()
+        at = self.model.line()
+        top = sum(max(1, -(-cell_len(CURSOR + x.text) // width)) for x in lines[:at])
+        bottom = top + max(1, -(-cell_len(CURSOR + lines[at].text) // width)) if lines else top
+        height = pane.size.height
+        if top < pane.scroll_y:
+            pane.scroll_to(y=top, animate=False)
+        elif bottom > pane.scroll_y + height:
+            pane.scroll_to(y=bottom - height, animate=False)
 
     def _render_status(self) -> None:
         model = self.model

@@ -721,6 +721,8 @@ class Model:
         window and the drill filters, retros the state and the session filter."""
         kind = self.base_view
         parts: list[str] = []
+        if self.current.kind == "retro":  # a retro uses none of the list filters
+            return ""
         if kind == "retros":
             if self.retro_state is not None:
                 parts.append(f"state={one_line(self.retro_state)}")

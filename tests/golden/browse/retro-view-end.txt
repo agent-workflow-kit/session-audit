@@ -1,0 +1,30 @@
+session-audit browse | retro
+  counts.sessions: 1
+  counts.skipped: 0
+  counts.over_cap: 0
+  counts.items: 2
+  counts.findings: 1
+  counts.candidates: 1
+  metrics.total.tool_calls: 1
+  dropped.findings: 0
+  dropped.candidates: 0
+  summary: a summary
+  findings[0].id: f1
+  findings[0].category: friction
+  findings[0].severity: low
+  findings[0].title: a title
+  findings[0].detail: a detail
+  findings[0].evidence[0].kind: item
+  findings[0].evidence[0].ref: s1.i001
+  findings[0].evidence[1].kind: metric
+  findings[0].evidence[1].ref: s1.active_seconds
+  candidates[0].id: c1
+  candidates[0].target_class: skill
+  candidates[0].target_hint: a title
+  candidates[0].proposal: do it
+  candidates[0].findings[0]: f1
+  candidates[0].risk: medium
+  candidates[0].sessions[0]: s1
+> superseded: no
+data 0 s old | last ingest: 2026-01-01T00:00:00Z
+q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions  3 retros

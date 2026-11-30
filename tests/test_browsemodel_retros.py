@@ -114,3 +114,11 @@ def test_the_line_cursor_is_clamped_and_per_view(
     assert model.line() == count - 1
     model.move_line(-5)
     assert model.line() == 0
+
+
+def test_a_retro_view_shows_no_breadcrumb_not_the_usage_window_below_it(
+    gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seeded(capsys, gw, home)
+    model = Model.focused(ctx, rid(1))
+    assert model.breadcrumb() == ""
