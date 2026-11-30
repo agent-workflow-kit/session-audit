@@ -39,6 +39,7 @@ from .ingesthelp import (
     scalar,
     state_dir_of,
 )
+from .schemas import validate  # noqa: I001
 
 
 @pytest.fixture
@@ -115,19 +116,33 @@ GROUPS = (
 )
 
 
-def snapshot(gw: TickGateway, capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+def snapshot(
+    gw: TickGateway,
+    capsys: pytest.CaptureFixture[str],
+    sessions: tuple[str, ...] = (S1, S2),
+    zones: tuple[str, ...] = ZONES,
+    windows: tuple[tuple[str, str], ...] = (),
+) -> dict[str, Any]:
     """Every output the design says stays exact, under every zone: ``usage`` per grouping,
     ``sessions``, ``show`` of each session and both exports. ``flags`` lose ``rolled_up``."""
     out: dict[str, Any] = {}
-    for zone in ZONES:
+    for zone in zones:
         for group in GROUPS:
             code, text, err = cli(gw, capsys, "usage", "--json", "--by", group, "--tz", zone)
             assert code == 0, err
             out[f"usage {group} {zone}"] = _plain(json.loads(text))
+    for since, until in windows:  # bounds on 15-minute boundaries: exact, never rounded
+        for group in ("day,model", "tool", "kind"):
+            code, text, err = cli(
+                gw, capsys, "usage", "--json", "--by", group, "--since", since, "--until", until
+            )
+            assert code == 0, err
+            out[f"usage {group} {since} {until}"] = _plain(json.loads(text))
+            assert json.loads(text)["window_rounded"] is False
     code, text, _ = cli(gw, capsys, "sessions", "--json")
     assert code == 0
     out["sessions"] = _plain(json.loads(text))
-    for session in (S1, S2):
+    for session in sessions:
         code, text, _ = cli(gw, capsys, "show", session, "--json")
         assert code == 0
         out[f"show {session}"] = _plain(json.loads(text))
@@ -189,6 +204,16 @@ def test_every_output_is_exact_after_the_events_of_vanished_sessions_roll_up(
     assert second["events"]["rolled"] == events_before
     assert snapshot(gw, capsys) == before
     assert scalar(home, "SELECT COUNT(*) FROM sessions WHERE rolled_at IS NOT NULL") == 2
+    log = [json.loads(line) for line in (state_dir_of(home) / "log.jsonl").read_text().splitlines()]
+    entries = [e for e in log if e["action"] == "rollup"]  # only the pass that rolled logged
+    assert len(entries) == 1
+    validate(entries[0], "session-audit/log.json")
+    assert (entries[0]["sessions"], entries[0]["events"], entries[0]["rows"]) == (
+        2,
+        events_before,
+        rows,
+    )
+    assert entries[0]["complete"] is True and entries[0]["vacuumed"] is False
     third = rollup(gw, capsys)  # a rolled session is not a candidate again
     assert third["sessions"] == {"rolled": 0, "remaining": 0} and third["events"]["rolled"] == 0
 
@@ -299,6 +324,7 @@ def test_dry_run_writes_nothing_and_reports_what_a_pass_would_do(
     dry = rollup(gw, capsys, "--dry-run")
     dump = [tuple(r) for r in connect(home).execute("SELECT * FROM events ORDER BY id")]
     real = rollup(gw, capsys)
+    assert_golden(dry, "rollup-dry-run")
     assert dry["dry_run"] and dry["sessions"] == real["sessions"] == {"rolled": 2, "remaining": 0}
     assert (dry["events"], dry["rows"]) == (real["events"], real["rows"])
     assert dump and counts(home)[0] == 0

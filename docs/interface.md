@@ -280,7 +280,7 @@ Rolls up now the counted events of every old session that passes the gate of Cou
 ```
 
 - `cutoff`: `now - after`; sessions whose age is before it are candidates.
-- `sessions.rolled`: sessions this pass finished (their remaining events were rolled up or kept); `sessions.remaining`: candidates the budget left for later. `waiting` counts candidates the gate held back, by the first reason that applied (Counting rules 9): `present` (a file of the session exists on disk, or its transcript root lists no project directory at all, as an unmounted root does), `first_seen_gone` (a file was seen absent for the first time by this pass; it can roll up after the next clean ingest), `no_clean_ingest` (no clean full ingest has finished since a file was first seen absent), `rereading` (a reread of one of its files is unfinished).
+- `sessions.rolled`: sessions this pass finished (their remaining events were rolled up or kept); `sessions.remaining`: candidates the budget left for later. `waiting` counts candidates the gate held back, by the first reason that applied (Counting rules 9): `present` (a file of the session exists on disk, its transcript root lists no project directory at all, as an unmounted root does, its path lies below no configured root, or a file of the session has no stored row), `first_seen_gone` (a file was seen absent for the first time by this pass; it can roll up after the next clean ingest), `no_clean_ingest` (no clean full ingest has finished since a file was first seen absent), `rereading` (a reread of one of its files is unfinished).
 - `events.rolled`: event rows replaced by totals; `events.kept`: counted events of finished sessions that stay events (a copy of their key exists elsewhere, or they pair with such an event); `rows`: rolled-up rows written (a dry run counts what it would write).
 - `vacuum`: null without `--vacuum` and in a dry run; else `ran`, `reason` (null when it ran, else `incomplete`, `retro_running`, `too_large` or `no_space`), `bytes_before` and `bytes_after` (`page_count x page_size`; `bytes_after` equals `bytes_before` when it did not run).
 - `warnings`: a closed set: `no_clean_ingest` (some session waits for a clean full ingest; the hint on stderr: run `session-audit ingest` without `--path`, `--since` or `--session` and fix any unsafe file or unusable root it reports).
@@ -559,7 +559,8 @@ a row holds: events (the count), the five token sums, the sum of turn millisecon
 a session S is rolled up only when all hold, else it waits:
     its age (Retention) < now - rollup.after; it is not being pruned; no file of S is being reread
     every file of S is absent from disk (lstat fails with ENOENT or ENOTDIR; anything else is present;
-        a file whose transcript root lists no project directory at all counts as present: an unmounted root never marks files gone)
+        a file whose transcript root lists no project directory at all, or that lies below no configured root, counts as present:
+        an unmounted root never marks files gone)
     every file of S was first seen absent (files.gone_seq = meta.clean_ingest_seq at that time) by an earlier pass, and
         meta.clean_ingest_seq > every gone_seq (a clean full ingest finished after the files were first seen gone; no clock)
 an event of S is rolled up only with its group:

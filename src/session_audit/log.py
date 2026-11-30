@@ -190,7 +190,7 @@ def timestamp_ms(moment: datetime) -> str:
 
 def render(entry: Mapping[str, Any]) -> str:
     """The validated entry as one JSON line (no newline). Raises ``ValueError`` when the entry is
-    not one of the four closed shapes."""
+    not one of the closed shapes."""
     try:
         model = _ENTRY.validate_python(dict(entry))
     except ValidationError as exc:  # keys and error types only, never the values
