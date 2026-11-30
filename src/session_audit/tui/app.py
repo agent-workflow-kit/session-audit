@@ -228,7 +228,12 @@ class BrowseApp(App[None]):
     # -- reads ------------------------------------------------------------------------------------
 
     def _tick(self) -> None:
-        """The timer and every change of the view: start the read the model asks for, if any."""
+        """The timer and every change of the view: start the read the model asks for, if any.
+        Once the toolkit began to shut down its widgets are going away: a timer tick or a read's
+        answer that lands then must not draw (it would raise ``NoMatches``, an exit 1 after a
+        ``q``)."""
+        if not self.is_running:
+            return
         ticket = self.model.poll()
         if ticket is not None:
             self._start(ticket)
