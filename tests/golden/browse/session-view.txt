@@ -11,7 +11,7 @@ session.tokens.input: 1
 session.tokens.output: 20
 session.tokens.cache_read: 3
 session.tokens.cache_write: 0
-session.tokens.subagents: 0                                                                       ▅▅
+session.tokens.subagents: 0
 session.cost.reported_usd: -
 session.cost.estimated_usd: 0.0
 session.cost.unknown_tokens: 24

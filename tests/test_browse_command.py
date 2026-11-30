@@ -311,18 +311,54 @@ def test_a_failing_import_is_tui_missing_before_any_store_read(
     assert gw.events == ["drop TEXTUAL"] and gw.apps == []
 
 
-@pytest.mark.parametrize("name", ["_print_error_renderables", "_handle_exception"])
+def _owner(name: str) -> type:
+    """The class of ``App``'s MRO that defines ``name`` (``_close_messages_no_wait`` is inherited)."""
+    return next(cls for cls in textual.app.App.__mro__ if name in vars(cls))
+
+
+@pytest.mark.parametrize(
+    "name", ["_print_error_renderables", "_handle_exception", "_close_messages_no_wait"]
+)
 def test_an_incompatible_toolkit_is_exit_1_with_the_fixed_line_and_no_read(
     capsys: pytest.CaptureFixture[str],
     gw: BrowseGateway,
     monkeypatch: pytest.MonkeyPatch,
     name: str,
 ) -> None:
-    monkeypatch.delattr(textual.app.App, name)
+    monkeypatch.delattr(_owner(name), name)
     monkeypatch.setattr(readdocs, "usage_document", _forbidden)
     code, out, err = browse(capsys, gw)
     assert (code, out, err) == (1, "", "internal error (incompatible textual)\n")
     assert gw.apps == []
+
+
+def test_compatible_is_false_when_any_private_attribute_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit.tui import app as appmodule
+
+    assert appmodule.compatible() is True
+    for name in appmodule.PRIVATE_HOOKS:
+        with monkeypatch.context() as scope:
+            scope.delattr(_owner(name), name)
+            assert appmodule.compatible() is False, name
+    assert "_close_messages_no_wait" in appmodule.PRIVATE_HOOKS
+
+
+def test_the_terminal_size_variables_are_dropped_with_the_textual_ones(
+    capsys: pytest.CaptureFixture[str], gw: BrowseGateway
+) -> None:
+    assert browse(capsys, gw)[0] == 0
+    assert gw.dropped_exact == [("COLUMNS", "LINES")]
+
+
+def test_the_terminal_size_variables_are_dropped_before_the_toolkit_check_and_any_read(
+    capsys: pytest.CaptureFixture[str], gw: BrowseGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(_owner("_handle_exception"), "_handle_exception")
+    monkeypatch.setattr(readdocs, "usage_document", _forbidden)
+    assert browse(capsys, gw)[0] == 1
+    assert gw.dropped_exact == [("COLUMNS", "LINES")]
 
 
 def _forbidden(*args: Any, **kwargs: Any) -> Any:
@@ -359,6 +395,21 @@ def test_a_signal_during_the_app_exits_128_plus_the_number_in_deferred_mode(
     result, out, err = browse(capsys, gw)
     assert (result, out, err) == (code, "", "")
     assert seen == [True]
+
+
+def test_a_signal_discards_both_streams_and_a_normal_exit_discards_none(
+    capsys: pytest.CaptureFixture[str], gw: BrowseGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    discarded: list[object] = []
+    monkeypatch.setattr(
+        "session_audit.commands.browse.discard_stream", lambda stream: discarded.append(stream)
+    )
+    assert browse(capsys, gw)[0] == 0
+    assert discarded == []
+    gw.app_hook = lambda app: app.ctx.interrupts.handle(signal.SIGHUP)
+    assert browse(capsys, gw)[0] == 129
+    assert len(discarded) == 2
+    assert discarded[0] is sys.stdout and discarded[1] is sys.stderr
 
 
 def test_an_internal_error_writes_one_line_after_the_app_returns(

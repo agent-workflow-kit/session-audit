@@ -482,6 +482,69 @@ def test_one_read_runs_at_a_time_across_rapid_view_switches(
     assert not [t for t in threading.enumerate() if t.name == "browse-read" and t.is_alive()]
 
 
+def test_finish_cancels_the_read_that_runs_and_waits_for_its_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, canned = canned_app(monkeypatch, all_documents("/work/app"), delay=0.3)
+    seen: list[Any] = []
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await press(app, pilot, "r", wait=False)
+        ticket = app.model._inflight  # noqa: SLF001
+        assert ticket is not None and not ticket.cancel.is_set()
+        seen.append(ticket)
+        await press(app, pilot, "q", wait=False)
+
+    drive(app, scenario)
+    app.finish()
+    assert seen[0].cancel.is_set()
+    assert app._thread is not None and not app._thread.is_alive()  # noqa: SLF001
+    assert not [t for t in threading.enumerate() if t.name == "browse-read" and t.is_alive()]
+
+
+def test_a_second_start_waits_for_the_previous_reader_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    documents = all_documents("/work/app")
+    app, _ = canned_app(monkeypatch, documents)
+    gate = threading.Event()
+    lock = threading.Lock()
+    state = {"running": 0, "most": 0, "calls": 0}
+
+    def blocked(ctx: Context, ticket: Any) -> Any:
+        with lock:
+            state["running"] += 1
+            state["calls"] += 1
+            state["most"] = max(state["most"], state["running"])
+        try:
+            gate.wait(5)
+            return documents[type(ticket.request)], readdocs.Extras()
+        finally:
+            with lock:
+                state["running"] -= 1
+
+    monkeypatch.setattr(Model, "run", staticmethod(blocked))
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        app.model.force()
+        ticket = app.model.poll()
+        assert ticket is not None
+        app._start(ticket)  # noqa: SLF001
+        first = app._thread  # noqa: SLF001
+        assert first is not None and first.is_alive()
+        threading.Timer(0.2, gate.set).start()
+        app._start(ticket)  # noqa: SLF001 - joins the first reader before it starts the second
+        assert not first.is_alive()
+        second = app._thread  # noqa: SLF001
+        assert second is not None and second is not first
+        second.join(5)
+        await asyncio.sleep(0.2)  # the answers of both readers are handled while the screen is up
+        await pilot.pause()
+
+    drive(app, scenario)
+    assert state["calls"] == 2 and state["most"] == 1
+
+
 # -- hostile text ----------------------------------------------------------------------------------
 
 
@@ -534,6 +597,32 @@ def test_hostile_strings_show_as_typed_and_never_reach_a_widget_as_a_str(
         assert "[@click=app.quit]x[/]" in rows and "[/x]" in rows and "[b" in rows
         assert "[@click=app.quit]x[/]" in frame(app)
         assert "<U+001B>[31mred<U+001B>[0m" in frame(app)
+
+    drive(app, scenario)
+
+
+def test_the_help_with_hostile_values_gives_every_widget_only_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    updates: list[Any] = []
+    original = Static.update
+
+    def spy(self: Static, *args: Any, **kwargs: Any) -> Any:
+        updates.extend(args)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Static, "update", spy)
+    app, _ = canned_app(monkeypatch, hostile_documents())
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await press(app, pilot, "enter")  # drill a hostile row: its value is in the command line
+        updates.clear()
+        await press(app, pilot, "question_mark", wait=False)
+        assert app._help  # noqa: SLF001
+        assert "the command line of this view" in frame(app)
+        assert updates and all(isinstance(u, Text) for u in updates), updates
+        assert str_contents(app) == []
+        assert "\x1b" not in frame(app)
 
     drive(app, scenario)
 

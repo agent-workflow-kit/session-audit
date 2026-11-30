@@ -381,6 +381,12 @@ class Gateway(Protocol):
         toolkit is imported."""
         ...
 
+    def drop_env_names(self, names: tuple[str, ...]) -> list[str]:
+        """Remove the variables called exactly ``names`` from this process's environment and
+        return the names removed (never the values). ``browse`` drops ``COLUMNS`` and ``LINES``,
+        which would override the real size of the terminal."""
+        ...
+
     def run_app(self, app: RunnableApp) -> int | None:
         """Run a full-screen program on the terminal until it ends and return its exit code
         (``app.return_code``)."""
@@ -1071,6 +1077,12 @@ class SystemGateway:
         for name in names:
             del os.environ[name]
         return names
+
+    def drop_env_names(self, names: tuple[str, ...]) -> list[str]:
+        found = sorted(name for name in set(names) if name in os.environ)
+        for name in found:
+            del os.environ[name]
+        return found
 
     def run_app(self, app: RunnableApp) -> int | None:
         app.run()

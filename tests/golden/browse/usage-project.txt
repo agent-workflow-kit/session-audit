@@ -22,7 +22,7 @@ key[0]: /a/bc
 sessions: 1
 tokens.input: 3
 tokens.output: 150
-tokens.cache_read: 9                                                                              ▅▅
+tokens.cache_read: 9
 tokens.cache_write: 0
 cost.reported_usd: -
 cost.estimated_usd: 0.0

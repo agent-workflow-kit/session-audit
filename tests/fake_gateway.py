@@ -138,6 +138,7 @@ class FakeGateway:
         self.terminal_info = TerminalInfo("xterm-256color", "utf-8")
         self.dropped_prefixes: list[str] = []
         self.dropped_names: list[str] = []
+        self.dropped_exact: list[tuple[str, ...]] = []  # what ``drop_env_names`` was given
         self.apps: list[RunnableApp] = []
         self.app_hook: Callable[[RunnableApp], None] | None = None
         self.app_code: int | None = None
@@ -253,6 +254,10 @@ class FakeGateway:
     def drop_env_prefix(self, prefix: str) -> list[str]:
         self.dropped_prefixes.append(prefix)
         return list(self.dropped_names)
+
+    def drop_env_names(self, names: tuple[str, ...]) -> list[str]:
+        self.dropped_exact.append(names)
+        return []
 
     def run_app(self, app: RunnableApp) -> int | None:
         self.apps.append(app)

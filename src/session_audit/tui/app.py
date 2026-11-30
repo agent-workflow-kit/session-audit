@@ -42,10 +42,10 @@ ROUNDED_NOTE = "note: rolled-up totals were windowed by 15-minute slot at a --si
 NO_STORE = "no store yet: run session-audit ingest"
 THEME = "ansi-dark"
 
-# The two private methods of ``App`` that ``BrowseApp`` overrides to keep Textual's crash printer
-# (a traceback with local variables) off the terminal. ``uv tool install`` ignores the lock, so an
-# installed Textual can lack them: ``compatible`` is checked before anything is read.
-PRIVATE_HOOKS = ("_print_error_renderables", "_handle_exception")
+# The private attributes of ``App`` that ``BrowseApp`` overrides or calls to keep Textual's crash
+# printer (a traceback with local variables) off the terminal. ``uv tool install`` ignores the
+# lock, so an installed Textual can lack them: ``compatible`` is checked before anything is read.
+PRIVATE_HOOKS = ("_print_error_renderables", "_handle_exception", "_close_messages_no_wait")
 
 KEYS = (
     "q quit   ctrl+c quit   ? close help",

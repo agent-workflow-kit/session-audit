@@ -6,9 +6,10 @@ The checks run in a fixed order, and nothing of the store is read before them:
    extra (``find_spec``; exit 2 ``tui_missing``), standard input and error being terminals (exit 2
    ``no_terminal``), ``TERM`` and the encoding of standard error (exit 2 ``terminal_unsupported``).
 2. ``cli._dispatch`` checks the config.
-3. ``run``: every ``TEXTUAL*`` variable is dropped from the environment, THEN ``tui.app`` is
+3. ``run``: every ``TEXTUAL*`` variable and the exact names ``COLUMNS`` and ``LINES`` (they would
+   override the real terminal size) are dropped from the environment, THEN ``tui.app`` is
    imported (it is the one module that imports the toolkit; a failing import is ``tui_missing``),
-   the installed toolkit is checked for the two private methods the app overrides (exit 1,
+   the installed toolkit is checked for the three private attributes the app relies on (exit 1,
    ``internal error (incompatible textual)``), the first view is read once (exit 12 and 20 as for
    the read commands), the app is built and run with the signals in deferred mode.
 """
@@ -33,6 +34,9 @@ EXTRA_HINT = (
 )
 PACKAGE = "textual"
 ENV_PREFIX = "TEXTUAL"
+# The toolkit's Linux driver reads the size of the terminal through ``shutil.get_terminal_size``,
+# where an exported ``COLUMNS`` or ``LINES`` wins over the real size.
+ENV_SIZE = ("COLUMNS", "LINES")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -83,6 +87,7 @@ def check(ctx: Context, args: argparse.Namespace) -> None:
 def run(ctx: Context, args: argparse.Namespace) -> int:
     gateway = ctx.gateway
     gateway.drop_env_prefix(ENV_PREFIX)  # before the first import of the toolkit
+    gateway.drop_env_names(ENV_SIZE)
     try:
         from ..tui.app import BrowseApp, compatible
     except ImportError:  # find_spec found it, but the install is broken or partial

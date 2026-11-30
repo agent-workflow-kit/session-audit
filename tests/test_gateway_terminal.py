@@ -45,6 +45,20 @@ def test_drop_env_prefix_removes_only_the_matching_names_and_never_returns_value
     assert SystemGateway().drop_env_prefix("TEXTUAL") == []
 
 
+def test_drop_env_names_removes_exactly_the_given_names_and_never_returns_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COLUMNS", "20")
+    monkeypatch.setenv("LINES", "5")
+    monkeypatch.setenv("COLUMNS2", "keep")
+    monkeypatch.setenv("MY_LINES", "keep too")
+    names = SystemGateway().drop_env_names(("COLUMNS", "LINES", "NOT_SET"))
+    assert names == ["COLUMNS", "LINES"]
+    assert "COLUMNS" not in os.environ and "LINES" not in os.environ
+    assert os.environ["COLUMNS2"] == "keep" and os.environ["MY_LINES"] == "keep too"
+    assert SystemGateway().drop_env_names(("COLUMNS", "LINES")) == []
+
+
 class App:
     def __init__(self, code: int | None) -> None:
         self.return_code = code
@@ -72,3 +86,5 @@ def test_the_fake_gateway_records_instead_of_running() -> None:
     gateway.dropped_names = ["TEXTUAL_LOG"]
     assert gateway.drop_env_prefix("TEXTUAL") == ["TEXTUAL_LOG"]
     assert gateway.dropped_prefixes == ["TEXTUAL"]
+    assert gateway.drop_env_names(("COLUMNS", "LINES")) == []
+    assert gateway.dropped_exact == [("COLUMNS", "LINES")]

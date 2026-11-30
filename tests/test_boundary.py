@@ -47,7 +47,22 @@ SAFE_OPEN_USERS = {
     "commands/ingest.py": [["discovery", "open"]],
     "digest.py": [["self", "discovery", "open"]],
 }
-FORBIDDEN_METHODS = frozenset({"open", "read_text", "read_bytes", "iterdir", "glob", "rglob"})
+FORBIDDEN_METHODS = frozenset(
+    {
+        "open",
+        "read_text",
+        "read_bytes",
+        "iterdir",
+        "glob",
+        "rglob",
+        "write_text",
+        "write_bytes",
+        "mkdir",
+        "touch",
+    }
+)
+# Methods the gateway has under the same name: a call on ``gateway`` is the sanctioned route.
+GATEWAY_METHODS = frozenset({"write_text", "write_bytes", "mkdir", "touch"})
 # Dotted names (after import aliases are resolved) that are forbidden to call or to import.
 FORBIDDEN_NAMES = frozenset(
     {
@@ -194,6 +209,13 @@ def violations(source: str, filename: str) -> list[str]:
             # digest (which reads the stored bytes of a transcript through it).
             sanctioned = chain is not None and chain in SAFE_OPEN_USERS.get(filename, [])
             if (
+                chain is not None
+                and len(chain) >= 2
+                and chain[-2] == "gateway"
+                and chain[-1] in GATEWAY_METHODS
+            ):
+                sanctioned = True
+            if (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr in FORBIDDEN_METHODS
                 and not sanctioned
@@ -260,6 +282,10 @@ def test_the_gateway_itself_is_exempt(tmp_path: Path) -> None:
         "from pathlib import Path\nPath('t.jsonl').read_text()",
         "from pathlib import Path\nPath('t.jsonl').read_bytes()",
         "from pathlib import Path\nlist(Path('.').iterdir())",
+        "from pathlib import Path\nPath('t').write_text('x')",
+        "from pathlib import Path\nPath('t').write_bytes(b'x')",
+        "from pathlib import Path\nPath('t').mkdir()",
+        "from pathlib import Path\nPath('t').touch()",
         "from pathlib import Path\nlist(Path('.').rglob('*.jsonl'))",
         "import os\nos.open('t', os.O_RDONLY)",
         "import os\nos.fdopen(3)",
@@ -357,6 +383,8 @@ def test_each_way_around_the_gateway_is_caught(source: str) -> None:
         "from pathlib import Path\nPath('a') / 'b'",
         "import json, re, hashlib, argparse, sys",
         "from . import gateway",
+        "def f(gateway):\n    gateway.mkdir('d', 0o700)",
+        "class C:\n    def f(self):\n        self.gateway.write_text('p', 'x')",
         "import os\nos.stat('s')\nos.path.exists('s')\nos.lstat('s')",
         "from pathlib import Path\nPath('s').exists()\nPath('s').is_dir()\nPath('s').stat()",
         "import shutil\nshutil.which('git')",

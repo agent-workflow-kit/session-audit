@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - not on this platform
 
 LIMIT = 15.0
 ROWS, COLUMNS = 24, 80
+CHILD = Path(__file__).resolve().parent / "browse_pty_child.py"
 ALTERNATE_OFF = b"\x1b[?1049l"
 CURSOR_ON = b"\x1b[?25h"
 ESCAPES = re.compile(rb"\x1b\[[0-9;?<>=:$ ]*[A-Za-z~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>]")
@@ -39,7 +40,12 @@ ESCAPES = re.compile(rb"\x1b\[[0-9;?<>=:$ ]*[A-Za-z~]|\x1b\][^\x07\x1b]*(?:\x07|
 class Child:
     """One ``browse`` process on its own pty, bounded by one deadline."""
 
-    def __init__(self, tmp_path: Path, extra: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        extra: dict[str, str] | None = None,
+        command: list[str] | None = None,
+    ) -> None:
         self.deadline = time.monotonic() + LIMIT
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
@@ -49,7 +55,7 @@ class Child:
         env.update(extra or {})
         self.output = b""
         self.proc: subprocess.Popen[bytes] | None = subprocess.Popen(  # noqa: S603
-            [sys.executable, "-I", "-m", "session_audit", "browse"],
+            command or [sys.executable, "-I", "-m", "session_audit", "browse"],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -112,22 +118,23 @@ class Child:
             self.proc.wait(timeout=5)
         self.close_master()
 
-    def restored(self) -> None:
-        """The terminal's attributes are what they were and the alternate screen was left."""
+    def restored(self, after: bytes = b"") -> None:
+        """The terminal's attributes are what they were and the alternate screen was left; nothing
+        but ``after`` (and escape sequences) is written once it was."""
         if self.master_open:
             assert termios.tcgetattr(self.master) == self.attrs
         assert ALTERNATE_OFF in self.output and CURSOR_ON in self.output
         last = max(self.output.rfind(ALTERNATE_OFF), self.output.rfind(CURSOR_ON))
         tail = ESCAPES.sub(b"", self.output[last:]).strip()
-        assert tail == b"", tail
+        assert tail == after, tail
 
 
 @pytest.fixture
 def child(tmp_path: Path, _private_environment: Path) -> Iterator[Callable[..., Child]]:
     made: list[Child] = []
 
-    def launch(extra: dict[str, str] | None = None) -> Child:
-        session = Child(tmp_path, extra)
+    def launch(extra: dict[str, str] | None = None, command: list[str] | None = None) -> Child:
+        session = Child(tmp_path, extra, command)
         made.append(session)
         return session
 
@@ -180,6 +187,56 @@ def test_sighup_exits_129_and_restores_the_terminal(child: Callable[..., Child])
     os.kill(session.pid, signal.SIGHUP)
     assert session.finish() == 129, session.output[-300:]
     session.restored()
+
+
+def test_exported_columns_and_lines_do_not_override_the_real_terminal_size(
+    child: Callable[..., Child],
+) -> None:
+    session = child({"COLUMNS": "20", "LINES": "5"})
+    drawn(session)  # the normal frame (not "terminal too small") on the 80x24 pty
+    assert b"terminal too small" not in session.output
+    os.write(session.master, b"q")
+    assert session.finish() == 0, session.output[-300:]
+    session.restored()
+
+
+def test_a_second_signal_after_the_terminal_is_restored_keeps_the_first_exit_code(
+    child: Callable[..., Child],
+) -> None:
+    session = child()
+    drawn(session)
+    os.kill(session.pid, signal.SIGHUP)
+    session.read_until(ALTERNATE_OFF)  # the app has left the alternate screen
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(session.pid, signal.SIGTERM)
+    assert session.finish() == 129, session.output[-300:]
+    session.restored()
+
+
+def test_a_signal_during_a_read_exits_promptly_with_128_plus_it_and_restores_the_terminal(
+    child: Callable[..., Child], tmp_path: Path
+) -> None:
+    marker = tmp_path / "read-started"
+    session = child(command=[sys.executable, "-I", str(CHILD), "slow", str(marker)])
+    drawn(session)
+    os.write(session.master, b"r")
+    while not marker.exists():
+        assert session.remaining() > 0, "the read did not start"
+        session.pump(0.05)
+    os.kill(session.pid, signal.SIGTERM)
+    assert session.finish() == 143, session.output[-300:]
+    session.restored()
+
+
+def test_an_internal_error_in_the_real_driver_exits_1_with_one_line_and_a_restored_terminal(
+    child: Callable[..., Child], tmp_path: Path
+) -> None:
+    session = child(command=[sys.executable, "-I", str(CHILD), "crash", str(tmp_path / "unused")])
+    drawn(session)
+    os.write(session.master, b"r")
+    assert session.finish() == 1, session.output[-300:]
+    session.restored(b"internal error (RuntimeError)")
+    assert b"Traceback" not in session.output and b"s3cret-token" not in session.output
 
 
 def test_a_closed_terminal_ends_the_run_with_129(child: Callable[..., Child]) -> None:

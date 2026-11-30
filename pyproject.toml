@@ -8,7 +8,7 @@ license = "MIT"
 dependencies = ["pyyaml>=6", "pydantic>=2.7"]
 
 [project.optional-dependencies]
-tui = ["textual>=8.2,<9"]
+tui = ["textual>=8.2,<9", "rich>=15,<16"]
 
 [project.scripts]
 session-audit = "session_audit.cli:main"
@@ -36,6 +36,7 @@ dev = [
     "types-pyyaml>=6",
     "tzdata>=2024.1",
     "textual>=8.2,<9",
+    "rich>=15,<16",
 ]
 
 [tool.ruff]

@@ -4,7 +4,7 @@ store seeded like the read commands' golden tests.
 ``drive`` runs a scenario against ``BrowseApp`` in Textual's headless test driver at a fixed size
 with the automatic refresh off (``refresh_seconds`` is large), so nothing waits on real time.
 ``frame`` is the rendered screen as plain text, one line per row of the terminal, with trailing
-spaces cut: the golden files are made of it.
+spaces cut, with the cells of every scrollbar blanked: the golden files are made of it.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from textual.pilot import Pilot
+from textual.scrollbar import ScrollBar
 
 from session_audit import readdocs
 from session_audit.browsemodel import Model
@@ -33,7 +34,15 @@ SIZE = (100, 30)
 def frame(app: BrowseApp) -> str:
     """The screen as plain text (what the terminal would show), trailing blanks cut."""
     strips = app.screen._compositor.render_strips()  # noqa: SLF001 - the rendered lines
-    lines = [strip.text.rstrip() for strip in strips]
+    lines = [strip.text for strip in strips]
+    # The scrollbars' glyphs depend on the toolkit's version: blank the cells of each bar.
+    for bar, (region, _clip) in app.screen._compositor.visible_widgets.items():  # noqa: SLF001
+        if not isinstance(bar, ScrollBar):
+            continue
+        for y in range(region.y, min(region.bottom, len(lines))):
+            line = lines[y].ljust(region.right)
+            lines[y] = line[: region.x] + " " * region.width + line[region.right :]
+    lines = [line.rstrip() for line in lines]
     while lines and not lines[-1]:
         lines.pop()
     return "\n".join(lines) + "\n"
@@ -108,12 +117,17 @@ class BrowseGateway(TickGateway):
         self.apps: list[Any] = []
         self.app_hook: Callable[[Any], None] | None = None
         self.app_code: int | None = None
+        self.dropped_exact: list[tuple[str, ...]] = []
 
     def terminal(self) -> TerminalInfo:
         return self.terminal_info
 
     def drop_env_prefix(self, prefix: str) -> list[str]:
         self.events.append(f"drop {prefix}")
+        return []
+
+    def drop_env_names(self, names: tuple[str, ...]) -> list[str]:
+        self.dropped_exact.append(names)
         return []
 
     def run_app(self, app: Any) -> int | None:

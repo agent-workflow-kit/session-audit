@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 
 [[package]]
@@ -1010,6 +1010,7 @@ dependencies = [
 
 [package.optional-dependencies]
 tui = [
+    { name = "rich" },
     { name = "textual" },
 ]
 
@@ -1022,6 +1023,7 @@ dev = [
     { name = "pytest" },
     { name = "referencing" },
     { name = "rfc3339-validator" },
+    { name = "rich" },
     { name = "ruff" },
     { name = "textual" },
     { name = "types-pyyaml" },
@@ -1032,6 +1034,7 @@ dev = [
 requires-dist = [
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pyyaml", specifier = ">=6" },
+    { name = "rich", marker = "extra == 'tui'", specifier = ">=15,<16" },
     { name = "textual", marker = "extra == 'tui'", specifier = ">=8.2,<9" },
 ]
 provides-extras = ["tui"]
@@ -1045,6 +1048,7 @@ dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "referencing", specifier = ">=0.35" },
     { name = "rfc3339-validator", specifier = ">=0.1.4" },
+    { name = "rich", specifier = ">=15,<16" },
     { name = "ruff", specifier = ">=0.6" },
     { name = "textual", specifier = ">=8.2,<9" },
     { name = "types-pyyaml", specifier = ">=6" },

@@ -16,10 +16,10 @@ session-audit browse | sessions
 
 
 
-                                                                                    ▊
+
 ────────────────────────────────────────────────────────────────────────────────────────────────────
 session_id: 33333333-3333-4333-8333-333333333333
-project: /a/b/c                                                                                   ▁▁
+project: /a/b/c
 entrypoint: unknown
 version: -
 started_at: 2021-05-06T07:03:20Z
