@@ -11,7 +11,7 @@ The checks run in a fixed order, and nothing of the store is read before them:
    imported (it is the one module that imports the toolkit; a failing import is ``tui_missing``),
    the installed toolkit is checked for the three private attributes the app relies on (exit 1,
    ``internal error (incompatible textual)``), the first view is read once (exit 12 and 20 as for
-   the read commands), the app is built and run with the signals in deferred mode
+   the read commands; ``--focus`` resolves and reads in that one read: exit 10 and 21), the app is built and run with the signals in deferred mode
    (a second signal is ignored, never raised into the toolkit's event loop).
 """
 
@@ -41,6 +41,9 @@ ENV_SIZE = ("COLUMNS", "LINES")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--focus", metavar="ID", help="open on one retro (ra-...) or one session (a prefix of 8+)"
+    )
     parser.add_argument("--tz", metavar="ZONE", help="a time zone for day, week and month")
     a.add_owner_filter(parser)
 
@@ -61,6 +64,8 @@ def check(ctx: Context, args: argparse.Namespace) -> None:
             parse_time_zone(args.tz, field="--tz")
         except GrammarError as exc:
             raise errors.from_grammar(exc) from None
+    if args.focus is not None:
+        Model.parse_focus(args.focus)  # a malformed value is exit 2 with the flag named
     if find_spec(PACKAGE) is None:
         raise _tui_missing()
     if not (ctx.stdin_is_tty and ctx.stderr_is_tty):
@@ -102,11 +107,16 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
             zone = parse_time_zone(args.tz, field="--tz")
         except GrammarError as exc:
             raise errors.from_grammar(exc) from None
-    model = Model(ctx, zone=zone, include_self_improve=bool(args.include_self_improve))
-    ticket = model.poll()  # the first read, before the screen opens: errors are the commands'
-    assert ticket is not None
-    document, extras = Model.run(ctx, ticket)
-    model.load(ticket, document, extras)
+    self_improve = bool(args.include_self_improve)
+    if args.focus is not None:
+        # resolved and read in one read transaction; unknown is exit 10, ambiguous exit 21
+        model = Model.focused(ctx, args.focus, zone=zone, include_self_improve=self_improve)
+    else:
+        model = Model(ctx, zone=zone, include_self_improve=self_improve)
+        ticket = model.poll()  # the first read, before the screen opens: errors are the commands'
+        assert ticket is not None
+        document, extras = Model.run(ctx, ticket)
+        model.load(ticket, document, extras)
     app = BrowseApp(model, ctx)
     signals = ctx.interrupts
     try:
