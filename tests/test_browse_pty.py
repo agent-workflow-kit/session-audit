@@ -155,9 +155,13 @@ def wait_for(session: Child, path: Path) -> None:
         assert session.remaining() > 0, f"{path.name} did not appear"
         if not session.pump(0.05) and not path.exists():  # the terminal closed: the child is gone
             assert session.proc is not None
+            try:  # the child may not be reaped yet; poll() would then lose its exit code
+                code = session.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                code = session.proc.poll()
             raise AssertionError(
                 f"{path.name} did not appear: the child closed the terminal "
-                f"(exit code {session.proc.poll()}), output tail {session.output[-300:]!r}"
+                f"(exit code {code}), output tail {session.output[-300:]!r}"
             )
 
 
