@@ -83,7 +83,7 @@ _MS = timedelta(milliseconds=1)
 
 # The age of a session (interface.md, Retention): the end of its counted events (agents included),
 # else of its files, else when it was last ingested.
-def _age_sql(rolled: bool) -> str:
+def _age_sql(rolled: bool, *, unrolled_only: bool = False) -> str:
     """The statement of ``expired_sessions``. With rollups the end of the counted events is the
     larger of the last counted ``ts`` and the last ``max_ts`` of the session's buckets (a rolled
     session has few or no events left); without the table it is the events alone."""
@@ -99,7 +99,8 @@ SELECT s.session_id, COALESCE(
     COALESCE((SELECT MAX(f.max_ts) FROM agents a JOIN files f ON f.id = a.file_id
               WHERE a.session_id = s.session_id), -1)), -1),
   s.last_ingest_at)
-FROM sessions s WHERE s.session_id > ? ORDER BY s.session_id LIMIT ?
+FROM sessions s WHERE s.session_id > ?{" AND s.rolled_at IS NULL" if unrolled_only else ""}
+ORDER BY s.session_id LIMIT ?
 """
 
 
@@ -136,10 +137,15 @@ class Settings:
 # --- sessions ---------------------------------------------------------------------------------
 
 
-def expired_sessions(conn: sqlite3.Connection, cutoff_ms: int) -> Iterator[str]:
-    """The ids of the sessions older than the cutoff, in id order, read a page at a time."""
+def expired_sessions(
+    conn: sqlite3.Connection, cutoff_ms: int, *, unrolled_only: bool = False
+) -> Iterator[str]:
+    """The ids of the sessions older than the cutoff, in id order, read a page at a time.
+    ``unrolled_only`` (the rollup pass) leaves out a session with ``rolled_at`` set; a store
+    without migration 4500 has no such column and no rolled session."""
     after = ""
-    sql = _age_sql(has_rollups(conn))
+    rolled = has_rollups(conn)
+    sql = _age_sql(rolled, unrolled_only=unrolled_only and rolled)
     while True:
         rows = conn.execute(sql, (after, _PAGE)).fetchall()
         if not rows:

@@ -590,6 +590,20 @@ class RetentionSettings(_Model):
     )
 
 
+class RollupSettings(_Model):
+    """``rollup.after`` and ``rollup.budget`` (interface, Configuration). ``rollup.enabled`` (the
+    daily ``prune`` runs the pass) is the key of the ``prune`` integration (#45, PR 4) and is not
+    accepted before it has an effect."""
+
+    after: Annotated[
+        timedelta,
+        _duration("rollup.after", RETENTION_MAX, minimum=timedelta(days=1), allow_days=True),
+    ] = timedelta(days=30)
+    budget: Annotated[timedelta, _duration("rollup.budget", INGEST_BUDGET_MAX)] = timedelta(
+        seconds=120
+    )
+
+
 class LimitsSettings(_Model):
     retros_per_day: Annotated[int, _int(1, 1000)] = 5
 
@@ -919,6 +933,7 @@ class Settings(_Model):
     prices: PriceTable = BUNDLED_PRICES
     cost: CostSettings = Field(default_factory=CostSettings)
     retention: RetentionSettings = Field(default_factory=RetentionSettings)
+    rollup: RollupSettings = Field(default_factory=RollupSettings)
     limits: LimitsSettings = Field(default_factory=LimitsSettings)
     retro: RetroSettings = Field(default_factory=RetroSettings)
     digest: DigestSettings = Field(default_factory=DigestSettings)

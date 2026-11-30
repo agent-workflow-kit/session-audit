@@ -162,8 +162,20 @@ class PruneEntry(_Closed):
     recovered: _Count
 
 
+class RollupEntry(_Closed):
+    ts: _Timestamp
+    actor: _Actor
+    action: Literal["rollup"]
+    complete: bool
+    sessions: _Count
+    events: _Count
+    rows: _Count
+    vacuumed: bool
+
+
 _Entry = Annotated[
-    IngestEntry | RetroStateEntry | RetroDeleteEntry | PruneEntry, Field(discriminator="action")
+    IngestEntry | RetroStateEntry | RetroDeleteEntry | PruneEntry | RollupEntry,
+    Field(discriminator="action"),
 ]
 _ENTRY: TypeAdapter[Any] = TypeAdapter(_Entry)
 
