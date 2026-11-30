@@ -758,17 +758,7 @@ class SystemGateway:
     ) -> ProcessHandle:
         data = _check_call(argv, timeout, stdin, env, stdout_limit, kill_grace, False)
         try:
-            popen = subprocess.Popen(
-                list(argv),
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=None if env is None else dict(env),
-                cwd=cwd,
-                process_group=0,
-                close_fds=True,
-                preexec_fn=_spawn_preexec(),
-            )
+            popen = _popen(argv, stdin is not None, env, cwd, None)
         except OSError as exc:
             failed = CallResult(
                 CallStatus.SPAWN_FAILED,
@@ -828,18 +818,7 @@ class SystemGateway:
                 stdin_complete=not data,
             )
         try:
-            popen = subprocess.Popen(
-                list(argv),
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=None if env is None else dict(env),
-                cwd=cwd,
-                process_group=0,  # the child leads its own process group (pgid == pid)
-                close_fds=True,
-                preexec_fn=_spawn_preexec(),
-                umask=-1 if umask is None else umask,  # set in the child only, thread-safe
-            )
+            popen = _popen(argv, stdin is not None, env, cwd, umask)
         except OSError as exc:
             return CallResult(
                 CallStatus.SPAWN_FAILED,
@@ -1584,23 +1563,81 @@ def _parse_ps_start(text: str) -> str | None:
     return " ".join(parts[1].split())
 
 
-def _reset_terminal_signals() -> None:
-    """``preexec_fn`` of a child (runs after the fork, before the exec): the three terminal signals
-    back to their default. Only signal.signal, no allocation worth the name."""
-    for sig in _TERMINAL_SIGNALS:
+# The program of the launcher a child goes through when SIGHUP, SIGINT or SIGTERM is ignored in
+# this process (``nohup``, a background job): it resets the three to their default and then
+# ``exec``s the real argv, so the child keeps its pid and its process group. ``argv[1]`` is the
+# write end of a pipe the launcher makes close-on-exec: when the ``exec`` fails, the launcher
+# writes the errno, the message and the file name there (the parent raises the ``OSError``
+# ``Popen`` would have) and exits 127; a successful ``exec`` closes the pipe by itself.
+_LAUNCHER = (
+    "import os, signal, sys\n"
+    "fd = int(sys.argv[1])\n"
+    "os.set_inheritable(fd, False)\n"
+    "for name in ('SIGHUP', 'SIGINT', 'SIGTERM', 'SIGPIPE', 'SIGXFSZ'):\n"
+    "    if hasattr(signal, name):  # the interpreter ignores SIGPIPE and SIGXFSZ itself\n"
+    "        signal.signal(getattr(signal, name), signal.SIG_DFL)\n"
+    "argv = sys.argv[2:]\n"
+    "try:\n"
+    "    os.execvp(argv[0], argv)\n"
+    "except OSError as exc:\n"
+    "    text = '\\n'.join((str(exc.errno or 0), exc.strerror or '', exc.filename or argv[0]))\n"
+    "    os.write(fd, text.encode('utf-8', 'replace'))\n"
+    "    os._exit(127)\n"
+)
+
+
+def _terminal_signal_ignored() -> bool:
+    return any(signal.getsignal(sig) is signal.SIG_IGN for sig in _TERMINAL_SIGNALS)
+
+
+def _popen(
+    argv: Sequence[str],
+    has_stdin: bool,
+    env: Mapping[str, str] | None,
+    cwd: str | None,
+    umask: int | None,
+) -> subprocess.Popen[Any]:
+    """Start a child in its own process group with the terminal signals at their default.
+
+    No ``preexec_fn``: Python documents it as unsafe in a process with other threads, and the
+    lease renewal runs in one. An ignored signal survives ``exec``, so when one of the three is
+    ignored here (the ``nohup`` case) the child starts through ``_LAUNCHER``, a fresh interpreter
+    that resets them and ``exec``s the argv; a handler needs no reset, ``exec`` does it. ``umask``
+    is set in the child only (``Popen(umask=)``, thread-safe). Raises ``OSError`` like ``Popen``
+    when the program cannot be started."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if has_stdin else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": None if env is None else dict(env),
+        "cwd": cwd,
+        "process_group": 0,  # the child leads its own process group (pgid == pid)
+        "close_fds": True,
+        "umask": -1 if umask is None else umask,
+    }
+    if not _terminal_signal_ignored():
+        return subprocess.Popen(list(argv), **kwargs)  # noqa: S603 - an argv, never a shell
+    if not sys.executable:
+        raise OSError("no interpreter to start the child with its signals reset")
+    read_fd, write_fd = os.pipe()
+    try:
+        launcher = [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(write_fd), *argv]
         try:
-            signal.signal(sig, signal.SIG_DFL)
-        except (ValueError, OSError):
-            pass
-
-
-def _spawn_preexec() -> Callable[[], None] | None:
-    """The ``preexec_fn`` of a child: the reset of the terminal signals, but only when one of them
-    is ignored in this process (a handler needs no reset: ``exec`` does it). A ``preexec_fn`` is not
-    safe in a process with other threads, so the common case, where it is not needed, avoids it."""
-    if any(signal.getsignal(sig) is signal.SIG_IGN for sig in _TERMINAL_SIGNALS):
-        return _reset_terminal_signals
-    return None
+            popen = subprocess.Popen(launcher, pass_fds=(write_fd,), **kwargs)  # noqa: S603
+        finally:
+            os.close(write_fd)
+        with os.fdopen(read_fd, "rb", closefd=False) as pipe:
+            failure = pipe.read()
+    finally:
+        os.close(read_fd)
+    if failure:
+        popen.wait()
+        for stream in (popen.stdin, popen.stdout, popen.stderr):
+            if stream is not None:
+                stream.close()
+        code, message, name = failure.decode("utf-8", "replace").split("\n", 2)
+        raise OSError(int(code), message, name or None)
+    return popen
 
 
 def _signal_group(pgid: int, sig: int) -> None:

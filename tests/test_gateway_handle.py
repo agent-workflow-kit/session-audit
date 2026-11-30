@@ -256,22 +256,52 @@ def test_the_control_a_plain_popen_would_inherit_them() -> None:
     assert int(out) & bits(*TERMINAL) == bits(*TERMINAL)  # the test can fail
 
 
-def test_without_an_ignored_signal_no_preexec_function_is_used(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from session_audit import gateway as module
+def _capture_popen(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    import subprocess
 
-    assert module._spawn_preexec() is None or any(
-        signal.getsignal(s) is signal.SIG_IGN for s in TERMINAL
-    )
-    saved = {s: signal.signal(s, signal.SIG_DFL) for s in TERMINAL}
+    calls: list[dict[str, object]] = []
+    real = subprocess.Popen
+
+    def spy(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        calls.append({"args": args, **kwargs})
+        return real(*args, **kwargs)  # type: ignore[call-overload, no-any-return]
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    return calls
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_no_child_is_started_with_a_preexec_function(
+    monkeypatch: pytest.MonkeyPatch, ignored: bool
+) -> None:
+    """No ``preexec_fn`` (unsafe next to the lease renewal thread), ignored signals or not."""
+    calls = _capture_popen(monkeypatch)
+    saved = {s: signal.signal(s, signal.SIG_IGN if ignored else signal.SIG_DFL) for s in TERMINAL}
     try:
-        assert module._spawn_preexec() is None
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        assert module._spawn_preexec() is module._reset_terminal_signals
+        assert gateway().run(python("print(1)"), timeout=30).ok
+        with gateway().spawn(python("print(2)"), timeout=30) as h:
+            assert h.wait(30)
     finally:
         for sig, old in saved.items():
             signal.signal(sig, old)
+    assert len(calls) == 2
+    assert all(call.get("preexec_fn") is None for call in calls)
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_a_missing_program_is_a_spawn_failure_through_the_launcher() -> None:
+    result = gateway().run(["/nonexistent/session-audit-probe"], timeout=30, stdin="x")
+    assert result.status is CallStatus.SPAWN_FAILED
+    assert "FileNotFoundError" in (result.detail or "")
+    assert "/nonexistent/session-audit-probe" in (result.detail or "")
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_the_launcher_keeps_the_pid_group_stdin_and_umask(tmp_path: Path) -> None:
+    code = "import os, sys; print(os.getpid() == os.getpgrp(), oct(os.umask(0)), sys.stdin.read())"
+    result = gateway().run(python(code), timeout=30, stdin="in", umask=0o077)
+    assert result.ok, result.stderr
+    assert result.stdout == "True 0o77 in\n"
 
 
 def test_an_output_over_the_cap_that_arrives_with_the_exit_is_an_output_limit() -> None:
