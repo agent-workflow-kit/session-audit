@@ -9,8 +9,12 @@ The flow of a real run:
 2. The ingest lease is taken as ingest and ``prune`` take it. When it is held the command exits 0
    with ``already_running``, every count 0 and ``complete`` false.
 3. The pass runs under the lease (``rollup.run_pass``); the lease is released as soon as it ends.
-4. A pass that rolled anything appends one ``rollup`` log entry, then ``Store.checkpoint()`` runs on
-   every path (a reader holding the log is the retryable exit 12: the rollup itself is committed).
+   The renewal thread stops ``--budget`` plus ``RENEW_SLACK_SECONDS`` after the start, so a pass
+   wedged in a file-system call loses the lease and fails closed at its next write.
+4. A pass that rolled anything appends one ``rollup`` log entry (``complete`` false when it ended
+   by an error: its committed batches are real), then ``Store.checkpoint()`` runs on every path (a
+   reader holding the log is the retryable exit 12: the rollup itself is committed, and its
+   counts are still printed, on stderr).
 
 ``--dry-run`` takes no lease, applies no migration, creates no store and writes nothing, not even
 the gate's ``gone_seq`` marks.
@@ -37,6 +41,7 @@ from ..log import timestamp_ms
 from ..rollup import Counts, plan_pass, run_pass
 
 AFTER_MIN = timedelta(days=1)
+RENEW_SLACK_SECONDS = 600.0  # the lease is renewed this long after the budget, then left to expire
 HINT_NO_CLEAN_INGEST = (
     "some sessions wait for a clean full ingest: run `session-audit ingest` without --path, "
     "--since or --session, and fix any unsafe file or unusable root it reports"
@@ -115,6 +120,22 @@ def build_report(
     }
 
 
+def summary(document: dict[str, Any]) -> list[str]:
+    sessions, waiting, events = document["sessions"], document["waiting"], document["events"]
+    verb = "would roll" if document["dry_run"] else "rolled"
+    lines = [
+        f"rollup: {verb} {sessions['rolled']} sessions ({events['rolled']} events into "
+        f"{document['rows']} rows), kept {events['kept']} events; {sum(waiting.values())} waiting "
+        f"(present {waiting['present']}, first seen gone {waiting['first_seen_gone']}, "
+        f"no clean ingest {waiting['no_clean_ingest']}, rereading {waiting['rereading']})"
+    ]
+    if document["already_running"]:
+        lines.append("rollup: not run, an ingest, prune or rollup holds the lease")
+    elif not document["complete"]:
+        lines.append(f"rollup: incomplete, {sessions['remaining']} sessions remaining")
+    return lines
+
+
 def print_report(ctx: Context, document: dict[str, Any]) -> None:
     if document["warnings"]:
         ctx.note(f"rollup: {HINT_NO_CLEAN_INGEST}")
@@ -123,18 +144,21 @@ def print_report(ctx: Context, document: dict[str, Any]) -> None:
         return
     if ctx.quiet:
         return
-    sessions, waiting, events = document["sessions"], document["waiting"], document["events"]
-    verb = "would roll" if document["dry_run"] else "rolled"
-    ctx.say(
-        f"rollup: {verb} {sessions['rolled']} sessions ({events['rolled']} events into "
-        f"{document['rows']} rows), kept {events['kept']} events; {sum(waiting.values())} waiting "
-        f"(present {waiting['present']}, first seen gone {waiting['first_seen_gone']}, "
-        f"no clean ingest {waiting['no_clean_ingest']}, rereading {waiting['rereading']})"
-    )
-    if document["already_running"]:
-        ctx.say("rollup: not run, an ingest, prune or rollup holds the lease")
-    elif not document["complete"]:
-        ctx.say(f"rollup: incomplete, {sessions['remaining']} sessions remaining")
+    ctx.say("\n".join(summary(document)))
+
+
+def _log(ctx: Context, store: Any, counts: Counts, *, complete: bool) -> None:
+    if counts.events_rolled or counts.rolled:
+        assert ctx.actor is not None
+        store.log.append(
+            ctx.actor,
+            "rollup",
+            complete=complete,
+            sessions=counts.rolled,
+            events=counts.events_rolled,
+            rows=counts.rows,
+            vacuumed=False,
+        )
 
 
 def run(ctx: Context, args: argparse.Namespace) -> int:
@@ -158,33 +182,46 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         counts = Counts()
         print_report(ctx, build_report(counts, dry_run=False, already_running=True, cutoff=cutoff))
         return 0
+    lease.renew_until = ctx.gateway.monotonic() + budget.total_seconds() + RENEW_SLACK_SECONDS
+    counts = Counts()  # live: what the pass committed is known even when it raises
     try:
         try:
-            with lease:
-                counts = run_pass(
-                    store, lease, ctx.gateway, roots, after=after, budget=budget, now=now
-                )
-        finally:
-            with contextlib.suppress(errors.CliError):
-                lease.release()
-        if counts.events_rolled or counts.rolled:
-            assert ctx.actor is not None
-            store.log.append(
-                ctx.actor,
-                "rollup",
-                complete=counts.complete,
-                sessions=counts.rolled,
-                events=counts.events_rolled,
-                rows=counts.rows,
-                vacuumed=False,
-            )
+            try:
+                with lease:
+                    run_pass(
+                        store,
+                        lease,
+                        ctx.gateway,
+                        roots,
+                        after=after,
+                        budget=budget,
+                        now=now,
+                        counts=counts,
+                    )
+            finally:
+                with contextlib.suppress(errors.CliError):
+                    lease.release()
+        except BaseException:
+            # Committed batches are rolled for good: log them (complete false), the failure wins.
+            with contextlib.suppress(errors.CliError, OSError, sqlite3.Error):
+                _log(ctx, store, counts, complete=False)
+            raise
+        _log(ctx, store, counts, complete=counts.complete)
     except BaseException:
         # The deleted bytes should leave the disk even when a step failed; the failure wins.
         with contextlib.suppress(errors.CliError, sqlite3.Error):
             store.checkpoint()
         raise
-    store.checkpoint()
-    print_report(ctx, build_report(counts, dry_run=False, already_running=False, cutoff=cutoff))
+    document = build_report(counts, dry_run=False, already_running=False, cutoff=cutoff)
+    try:
+        store.checkpoint()
+    except errors.CliError:
+        # The rollup is committed: say what it did (stderr, so a --json error document stays
+        # alone on stdout), then fail with the checkpoint's retryable exit 12.
+        for line in summary(document):
+            ctx.stderr_line(line)
+        raise
+    print_report(ctx, document)
     return 0
 
 

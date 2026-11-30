@@ -6,6 +6,7 @@ and after is the property that matters."""
 from __future__ import annotations
 
 import contextlib
+import errno
 import sqlite3
 from collections.abc import Iterator
 from datetime import timedelta
@@ -303,6 +304,28 @@ def test_groups_roll_whole_or_stay_whole(fx: Fixture) -> None:
     assert ("tool_error", "model-w", None) in rows
 
 
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_a_chain_of_refs_keeps_the_whole_group_as_events(fx: Fixture, elsewhere: bool) -> None:
+    """An error that has its own model and no tool resolves its tool from its call; a denial that
+    refers to that error resolves through it. Rolling the call and the error while the denial
+    stays would change what the denial resolves to."""
+    fx.file(1, A)
+    fx.file(2, B)
+    call = fx.event(A, 1, "tool_call", model="m", tool="Bash", ts=T0)
+    err = fx.event(A, 1, "tool_error", ref=call, model="own-m", tool=None, ts=T0 + 1)
+    now_ms = int(fx.env.gateway.now().timestamp() * 1000)
+    if elsewhere:
+        fx.event(B, 2, "denial", ref=err, model=None, tool=None, ts=now_ms)
+    else:
+        fx.event(A, 1, "denial", ref=err, model=None, tool=None, ts=T0 + 2)
+    fx.gone()
+    before = fx.totals()
+    out = fx.run()
+    assert fx.totals() == before
+    assert {call, err} <= keys_left(fx) and len(fx.ids(A)) == (2 if elsewhere else 3)
+    assert out.events_rolled == 0 and fx.rollup_rows() == []
+
+
 def test_a_second_pass_decides_the_kept_events_again_and_changes_nothing(fx: Fixture) -> None:
     seed_groups(fx)
     fx.gone()
@@ -470,10 +493,11 @@ def test_the_boundary_row_of_a_split_slot_is_merged_not_repeated(fx: Fixture) ->
 
 
 def build_crash_store(fx: Fixture) -> None:
-    seed_groups(fx)
-    for i in range(10):
-        fx.event(A, 1, ts=T0 + i * 50_000, tokens=(i, 1, 0, 0, 0))
-    fx.gone()
+    with fx.bulk():
+        seed_groups(fx)
+        for i in range(10):
+            fx.event(A, 1, ts=T0 + i * 50_000, tokens=(i, 1, 0, 0, 0))
+        fx.gone()
 
 
 def final_state(fx: Fixture) -> tuple[object, ...]:
@@ -499,7 +523,8 @@ def test_a_crash_at_every_transaction_boundary_leaves_exact_totals_and_resumes(
     reference.close()
     assert steps >= 4
     for n in range(1, steps + 1):
-        for where in ("before", "inside", "after"):
+        # "after n" is the state "before n + 1": only the last step needs its own "after"
+        for where in ("before", "inside", "after") if n == steps else ("before", "inside"):
             fx = make(tmp_path / f"{n}-{where}")
             try:
                 build_crash_store(fx)
@@ -602,6 +627,125 @@ def test_candidates_after_a_budget_stop_are_counted_remaining(fx: Fixture) -> No
     fx.env.gateway.tick = 2.0
     out = fx.run(budget=timedelta(seconds=1))
     assert out.rolled + out.remaining == 3 and out.remaining >= 1 and not out.complete
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("UPDATE files SET gone_seq = NULL", "first_seen_gone"),
+        ("UPDATE files SET rereading = 1", "rereading"),
+        ("UPDATE meta SET value = 1 WHERE key = 'clean_ingest_seq'", "no_clean_ingest"),
+        ("UPDATE sessions SET rolled_at = 5", None),  # closed meanwhile: counts nothing
+    ],
+)
+def test_the_batch_transaction_reads_the_gate_again_under_the_lease(
+    fx: Fixture, change: str, reason: str | None
+) -> None:
+    """A change that lands after the gate and before the batch transaction (another process
+    cannot write while this one holds the lease, but a stale view must never delete)."""
+    build_crash_store(fx)
+    fx.conn.execute("UPDATE files SET gone_seq = 1")
+    fx.conn.execute("UPDATE meta SET value = 2 WHERE key = 'clean_ingest_seq'")
+    original = fx.totals()
+    store = fx.env.store
+    real = store.transaction
+    count = [0]
+
+    @contextlib.contextmanager
+    def late() -> Iterator[sqlite3.Connection]:
+        count[0] += 1
+        if count[0] == 1:
+            fx.conn.execute(change)
+        with real() as conn:
+            yield conn
+
+    store.transaction = late  # type: ignore[method-assign]
+    try:
+        out = fx.run(batch=4)
+    finally:
+        store.transaction = real  # type: ignore[method-assign]
+    assert count[0] == 1 and out.events_rolled == 0 and out.rolled == 0
+    assert fx.rollup_rows() == [] and fx.totals() == original
+    expected: dict[str, int] = dict.fromkeys(
+        ("present", "first_seen_gone", "no_clean_ingest", "rereading"), 0
+    )
+    if reason is not None:
+        expected[reason] = 1
+    assert dict(out.waiting) == expected
+    rolled = fx.conn.execute("SELECT rolled_at FROM sessions").fetchone()[0]
+    assert (rolled == 5) == (reason is None)
+
+
+def test_a_lost_lease_writes_no_mark(fx: Fixture) -> None:
+    seed_simple(fx)  # no mark yet: the pass would write one
+    fx.conn.execute("UPDATE meta SET value = '' WHERE key = 'ingest_lease'")
+    with pytest.raises(errors.CliError) as raised:
+        fx.run()
+    assert "lease" in str(raised.value).lower()
+    assert fx.conn.execute("SELECT gone_seq FROM files").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EIO, errno.ELOOP, errno.ENAMETOOLONG])
+def test_a_file_that_cannot_be_looked_at_is_present_not_absent(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    seed_simple(fx)
+    fx.gone()
+
+    def failing(path: object) -> object:
+        raise OSError(code, "scripted")
+
+    monkeypatch.setattr(fx.env.gateway, "lstat", failing)
+    out = fx.run()
+    assert out.waiting["present"] == 1 and out.events_rolled == 0 and len(fx.ids()) == 6
+    assert fx.conn.execute("SELECT gone_seq FROM files").fetchone()[0] is None
+
+
+def test_a_path_with_a_nul_byte_is_present(fx: Fixture) -> None:
+    seed_simple(fx)
+    fx.gone()
+    fx.conn.execute("UPDATE files SET path = ?", (bytes(fx.root / "proj" / "a\0b"),))
+    out = fx.run()
+    assert out.waiting["present"] == 1 and len(fx.ids()) == 6
+
+
+def dry(fx: Fixture, **options: object) -> object:
+    options.setdefault("after", DAY)
+    options.setdefault("budget", timedelta(seconds=60))
+    return plan_pass(fx.env.gateway, fx.env.store.directory, [str(fx.root)], **options)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3, 5, 7, 2000])
+def test_the_dry_run_makes_the_batches_of_the_real_pass(fx: Fixture, batch: int) -> None:
+    seed_groups(fx)
+    for i in range(40):
+        fx.event(A, 1, ts=T0 + (i // 8) * SLOT_MS + i, tokens=(i, 0, 0, 0, 0))
+    fx.gone()
+    planned = dry(fx, batch=batch)
+    real = fx.run(batch=batch)
+    assert real.rolled == 1 and real.events_kept > 0
+    shape = ("rows", "events_rolled", "rolled", "events_kept", "remaining")
+    assert {n: getattr(planned, n) for n in shape} == {n: getattr(real, n) for n in shape}  # type: ignore[attr-defined]
+
+
+def test_events_kept_counts_only_the_sessions_that_finish(fx: Fixture) -> None:
+    build_crash_store(fx)  # a kept group (c2) lies in the first batch
+    fx.env.gateway.tick = 0.6
+    out = fx.run(batch=4, budget=timedelta(seconds=1))
+    assert out.remaining == 1 and out.rolled == 0 and out.events_kept == 0
+    fx.env.gateway.tick = 0.0
+    done = fx.run(batch=4)
+    assert done.rolled == 1 and done.events_kept > 0
+
+
+def test_a_pass_that_fails_leaves_its_counts_in_the_object_the_caller_gave(fx: Fixture) -> None:
+    from session_audit.rollup import Counts
+
+    build_crash_store(fx)
+    counts = Counts()
+    with crash_at(fx, (2, "before")), pytest.raises(Crash):
+        fx.run(batch=4, counts=counts)
+    assert counts.events_rolled > 0 and counts.rows > 0 and counts.rolled == 0
 
 
 # --- a store without migration 4500 --------------------------------------------------------------

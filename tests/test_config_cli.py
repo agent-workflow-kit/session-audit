@@ -30,6 +30,7 @@ STUBBED = tuple(_record(c) for c in COMMANDS)
 MUTATING = [
     ["ingest"],
     ["prune"],
+    ["rollup", "--yes"],
     ["retro", "run", "--since", "1d"],
     ["retro", "delete", "ra-abcd", "--yes"],
     ["cron", "install"],

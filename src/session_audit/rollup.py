@@ -45,6 +45,7 @@ BATCH = DELETE_BATCH  # events (members of groups) examined or rolled by one tra
 GROUP_MAX = 9  # a call and at most eight events that refer to it
 INT_MAX = 2**63 - 1
 ENTRY_LIMIT = 10_000  # directory entries looked at to find one project directory
+FIRST_ENTRIES = 256  # looked at first; the rest only when none of them is a directory
 WAITING = ("present", "first_seen_gone", "no_clean_ingest", "rereading")
 KINDS = ("message", "tool_call", "tool_error", "denial", "interruption", "turn", "compaction")
 _CHUNK = 500
@@ -191,17 +192,25 @@ def _trim(path: bytes) -> bytes:
 
 
 def _has_project(handle: Any) -> bool:
-    try:
-        names, _more = handle.entries(ENTRY_LIMIT)
-    except OSError:
-        return False
-    for name in names:
+    """Does the root list a directory? The first ``FIRST_ENTRIES`` entries are looked at first and
+    the listing is widened to ``ENTRY_LIMIT`` only when none of them is a directory (a populated
+    root answers at the first directory it meets)."""
+    seen = 0
+    for limit in (min(FIRST_ENTRIES, ENTRY_LIMIT), ENTRY_LIMIT):
         try:
-            info = handle.lstat(name)
-        except (OSError, ValueError):
-            continue
-        if statmod.S_ISDIR(info.st_mode):
-            return True
+            names, more = handle.entries(limit)
+        except OSError:
+            return False
+        for name in names[seen:]:
+            try:
+                info = handle.lstat(name)
+            except (OSError, ValueError):
+                continue
+            if statmod.S_ISDIR(info.st_mode):
+                return True
+        seen = len(names)
+        if not more or limit >= ENTRY_LIMIT:
+            return False
     return False
 
 
@@ -362,6 +371,7 @@ class SessionState:
     cursor: int = 0
     boundary: dict[Key, Written] = field(default_factory=dict)
     rolled_ids: set[int] = field(default_factory=set)  # a dry run deletes nothing: remembered
+    kept: set[int] = field(default_factory=set)  # counted once, when the session is finished
 
 
 # --- groups --------------------------------------------------------------------------------------
@@ -439,15 +449,19 @@ def group_of(conn: sqlite3.Connection, session_id: str, e: Ev) -> tuple[list[Ev]
     ok = all(r.kind in ("tool_error", "denial") for r in refs)
     ok = ok and call.ref is None
     ok = ok and all(_member_ok(conn, session_id, call.file_id, m) for m in members)
+    # a stored ref to an error or denial would resolve through it once it is gone (any session)
+    ok = ok and not any(_referred_to(conn, m.key) for m in refs)
     return members, ok
 
 
 def _single_ok(conn: sqlite3.Connection, session_id: str, e: Ev) -> bool:
     """An event that is not a call: nothing may refer to its key (a call's key is the only one
     that is referred to; a stored ref to anything else would resolve through this event)."""
-    return _member_ok(conn, session_id, e.file_id, e) and not _events(
-        conn, "e.ref = ?", (e.key,), 1
-    )
+    return _member_ok(conn, session_id, e.file_id, e) and not _referred_to(conn, e.key)
+
+
+def _referred_to(conn: sqlite3.Connection, key: str) -> bool:
+    return bool(_events(conn, "e.ref = ?", (key,), 1))
 
 
 def _member_ok(conn: sqlite3.Connection, session_id: str, file_id: int, m: Ev) -> bool:
@@ -470,17 +484,33 @@ def _resolved(call: Ev, m: Ev) -> tuple[str | None, str | None]:
     )
 
 
+def _fresh(conn: sqlite3.Connection, session_id: str, state: SessionState, limit: int) -> list[Ev]:
+    """The next ``limit`` counted events after the cursor that a real pass would still find. A real
+    pass deleted what it rolled; a dry run did not, so it skips ``state.rolled_ids`` and reads on
+    until ``limit`` events are found or the session ends (so both make the same batches)."""
+    found: list[Ev] = []
+    after = state.cursor
+    while True:
+        page = _events(
+            conn,
+            "e.session_id = ? AND e.counted = 1 AND e.id > ? ORDER BY e.id",
+            (session_id, after),
+            limit,
+        )
+        found.extend(e for e in page if e.id not in state.rolled_ids)
+        if len(page) < limit:
+            return found[:limit]
+        if len(found) >= limit:
+            return found[:limit]
+        after = page[-1].id
+
+
 def plan_batch(
     conn: sqlite3.Connection, session_id: str, state: SessionState, limit: int = BATCH
 ) -> Batch:
     """The next batch of a session: up to ``limit`` events examined or rolled, from the counted
     events after the cursor in id order. Reads only."""
-    base = _events(
-        conn,
-        "e.session_id = ? AND e.counted = 1 AND e.id > ? ORDER BY e.id",
-        (session_id, state.cursor),
-        limit,
-    )
+    base = _fresh(conn, session_id, state, limit)
     batch = Batch(cursor=state.cursor)
     seen: set[int] = set()
     used = 0
@@ -490,7 +520,7 @@ def plan_batch(
             examined_all = False
             break
         batch.cursor = e.id
-        if e.id in seen or e.id in state.rolled_ids:
+        if e.id in seen:
             continue
         members, ok = group_of(conn, session_id, e)
         seen.update(m.id for m in members)
@@ -537,6 +567,7 @@ class Pass:
         store: Store | None = None,
         lease: WriteGuard | None = None,
         batch: int = BATCH,
+        counts: Counts | None = None,
     ) -> None:
         self.conn = conn
         self.gateway = gateway
@@ -546,8 +577,7 @@ class Pass:
         self.store = store
         self.lease = lease
         self.batch = batch
-        self.counts = Counts()
-        self._kept: set[int] = set()
+        self.counts = Counts() if counts is None else counts
         self._modern = has_rollups(conn)
         self._stopped = False
 
@@ -619,49 +649,54 @@ class Pass:
 
     # -- one session ------------------------------------------------------------------------
 
+    def _margin(self) -> None:
+        """Renew the lease when little is left. It comes before the gate of every batch, so the
+        last ``lstat`` of the session's files is the last step before the batch transaction."""
+        if self.store is not None and self.lease is not None:
+            ensure_margin(self.store, self.lease)
+
     def _session(self, session_id: str) -> None:
         ids = sorted(session_file_ids(self.conn, session_id, self._modern))
-        reason = self._gate(session_id, ids)
-        if reason is not None:
-            self.counts.waiting[reason] += 1
-            return
         state = SessionState()
         first = True
         while True:
-            if not first:
-                if self._late():
-                    self._stopped = True
-                    self.counts.remaining += 1
-                    return
-                reason = self._gate(session_id, ids)  # a file may have come back meanwhile
-                if reason is not None:
-                    self.counts.waiting[reason] += 1
-                    return
+            if not first and self._late():
+                self._stopped = True
+                self.counts.remaining += 1
+                return
             first = False
+            self._margin()
+            reason = self._gate(session_id, ids)  # a file may have come back since the last batch
+            if reason is not None:
+                self.counts.waiting[reason] += 1
+                return
             outcome = self._apply_batch(session_id, ids, state)
             if outcome == "done":
                 self.counts.rolled += 1
+                self.counts.events_kept += len(state.kept)
+                return
+            if outcome == "closed":  # not a candidate any more: nothing to count
                 return
             if outcome != "more":
                 self.counts.waiting[outcome] += 1
                 return
 
     def _apply_batch(self, session_id: str, ids: list[int], state: SessionState) -> str:
-        """One batch. Returns ``more``, ``done`` or the waiting reason that stopped the session
-        (found again inside the transaction)."""
+        """One batch. Returns ``more``, ``done``, ``closed`` (the session row is missing or already
+        rolled: nothing is counted) or the waiting reason that stopped the session (found again
+        inside the transaction)."""
         if self.store is None or self.lease is None:
             batch = plan_batch(self.conn, session_id, state, self.batch)
             written = self._simulate(batch, state)
             self._finish(batch, state, written)
             return "done" if batch.done else "more"
-        ensure_margin(self.store, self.lease)
         with self.store.transaction() as conn:
             self.lease.check_still_holder(conn)
             why = row_reason(file_rows(conn, ids, self._modern), len(ids), clean_seq(conn))
-            if why is None and not self._open(conn, session_id):
-                why = "rereading"
             if why is not None:
                 return why
+            if not self._open(conn, session_id):
+                return "closed"
             batch = plan_batch(conn, session_id, state, self.batch)
             written = self._write(conn, session_id, batch, state)
             if batch.done:
@@ -685,10 +720,7 @@ class Pass:
         rows, boundary = written
         self.counts.rows += rows
         self.counts.events_rolled += len(batch.delete_ids)
-        for event_id in batch.kept_ids:
-            if event_id not in self._kept:
-                self._kept.add(event_id)
-                self.counts.events_kept += 1
+        state.kept.update(batch.kept_ids)
         if not self.applying:
             state.rolled_ids.update(batch.delete_ids)
         state.cursor = batch.cursor
@@ -785,9 +817,11 @@ def run_pass(
     budget: timedelta,
     batch: int = BATCH,
     now: datetime | None = None,
+    counts: Counts | None = None,
 ) -> Counts:
     """The real pass, holding the ingest ``lease`` the caller took. Returns its counts; the caller
-    logs and checkpoints."""
+    logs and checkpoints. A caller that passes ``counts`` finds in it what the pass did even when
+    it raised (batches already committed stay rolled, so they must still be logged)."""
     now = gateway.now() if now is None else now
     presence = Presence(gateway, roots)
     work = Pass(
@@ -799,6 +833,7 @@ def run_pass(
         store=store,
         lease=lease,
         batch=batch,
+        counts=counts,
     )
     return work.run()
 

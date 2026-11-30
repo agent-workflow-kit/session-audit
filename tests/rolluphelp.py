@@ -74,6 +74,7 @@ def build_store(
     corpus = Corpus()
     counter = 0
     calls: dict[str, list[tuple[str, int, str | None, str]]] = {}  # session -> keys, files
+    errors: dict[str, list[tuple[str, int, str | None]]] = {sid: [] for sid in SESSIONS}
     file_id = 0
     for number, sid in enumerate(SESSIONS):
         main_file = file_id = file_id + 1
@@ -150,6 +151,10 @@ def build_store(
                     ref = rng.choice(calls[sid])[0]
                     fid = next(c[1] for c in calls[sid] if c[0] == ref)  # same file as its call
                     agent = next(c[2] for c in calls[sid] if c[0] == ref)
+                if ref is not None and errors[sid] and rng.random() < 0.15:
+                    # a chain: refers to an earlier error or denial (its own file and agent)
+                    ref, fid, agent = rng.choice(errors[sid])
+                    model = rng.choice(models)  # an own model, as a hostile line may carry
                 if ref is None and rng.random() < 0.5:
                     other = calls[SESSIONS[(SESSIONS.index(sid) + 1) % 4]]
                     if other:
@@ -161,6 +166,8 @@ def build_store(
                 seconds = rng.randrange(1, 90_000) / 1000
             else:
                 kind = "compaction"
+            if kind in ("tool_error", "denial"):
+                errors[sid].append((_key(counter), fid, agent))
             conn.execute(
                 insert,
                 (

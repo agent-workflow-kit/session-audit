@@ -590,11 +590,32 @@ class RetentionSettings(_Model):
     )
 
 
-class RollupSettings(_Model):
-    """``rollup.after`` and ``rollup.budget`` (interface, Configuration). ``rollup.enabled`` (the
-    daily ``prune`` runs the pass) is the key of the ``prune`` integration (#45, PR 4) and is not
-    accepted before it has an effect."""
+_ROLLUP_ENABLED_UNAVAILABLE = (
+    "rollup.enabled is not available until the prune integration (#45 PR 4); "
+    "run `session-audit rollup` instead"
+)
 
+
+def _rollup_enabled() -> BeforeValidator:
+    """``false`` is the no-op default; ``true`` is refused until ``prune`` runs the pass (a key
+    that deletes data must never be accepted without an effect)."""
+
+    def check(value: object) -> bool:
+        if value is False:
+            return False
+        if value is True:
+            raise ValueError(_ROLLUP_ENABLED_UNAVAILABLE)
+        _fail()
+
+    return BeforeValidator(check)
+
+
+class RollupSettings(_Model):
+    """``rollup.after``, ``rollup.budget`` and ``rollup.enabled`` (interface, Configuration).
+    ``enabled`` (the daily ``prune`` runs the pass) belongs to the ``prune`` integration (#45,
+    PR 4): ``false`` is accepted and does nothing, ``true`` is refused until it has an effect."""
+
+    enabled: Annotated[bool, _rollup_enabled()] = False
     after: Annotated[
         timedelta,
         _duration("rollup.after", RETENTION_MAX, minimum=timedelta(days=1), allow_days=True),
@@ -1268,6 +1289,9 @@ def _from_validation(error: ValidationError) -> CliError:
         message = "the config lacks a required key"
     else:
         message = "the config has an invalid value"
+        if field == "rollup.enabled":
+            if _ROLLUP_ENABLED_UNAVAILABLE in first["msg"]:
+                message = _ROLLUP_ENABLED_UNAVAILABLE
         if field == "harness.enabled":
             hint = 'Use auto, "on" or "off"; quote on/off, as YAML reads them as booleans.'
     return _invalid(message, field, hint=hint)

@@ -50,7 +50,7 @@ def oracle(home: Path) -> dict[tuple[object, ...], list[object]]:
         conn.close()
 
 
-@pytest.mark.parametrize("seed", [3])
+@pytest.mark.parametrize("seed", [3, 11, 29])
 def test_the_command_leaves_every_output_of_every_command_unchanged(
     seed: int, _private_environment: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -75,7 +75,7 @@ def test_the_command_leaves_every_output_of_every_command_unchanged(
 
 
 @pytest.mark.parametrize("batch", [1, 2, 7])
-@pytest.mark.parametrize("seed", [5])
+@pytest.mark.parametrize("seed", [5, 8, 13])
 def test_the_oracle_totals_are_equal_at_every_batch_size(
     seed: int, batch: int, _private_environment: Path
 ) -> None:

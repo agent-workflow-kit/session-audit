@@ -48,7 +48,8 @@ def test_valid_values_load() -> None:
         ("rollup: {budget: 3601s}", "rollup.budget"),
         ("rollup: {budget: 0}", "rollup.budget"),
         ("rollup: {budget: 1d}", "rollup.budget"),
-        ("rollup: {enabled: true}", "rollup.enabled"),  # PR 4: not accepted without an effect
+        ("rollup: {enabled: 1}", "rollup.enabled"),
+        ('rollup: {enabled: "on"}', "rollup.enabled"),
         ("rollup: {vacuum: true}", "rollup.vacuum"),
     ],
 )
@@ -57,6 +58,23 @@ def test_out_of_range_values_and_unknown_keys_are_refused(text: str, field: str)
     write(gw, text + "\n")
     loaded = load(gw)
     assert field_of(loaded) == field
+
+
+def test_enabled_false_is_accepted_and_does_nothing() -> None:
+    gw = tree()
+    write(gw, "rollup: {enabled: false}\n")
+    assert ok(gw).rollup.enabled is False
+    assert ok(tree()).rollup.enabled is False
+
+
+def test_enabled_true_is_refused_with_a_message_that_names_the_command_to_run() -> None:
+    gw = tree()
+    write(gw, "rollup: {enabled: true}\n")
+    loaded = load(gw)
+    assert field_of(loaded) == "rollup.enabled"
+    assert loaded.error is not None
+    assert "not available until the prune integration" in loaded.error.message
+    assert "session-audit rollup" in loaded.error.message
 
 
 # --- Gateway.path_absent ------------------------------------------------------------------------
@@ -108,6 +126,8 @@ def test_the_fake_gateway_answers_like_the_real_one() -> None:
     gw.add_file("/r/f", "x")
     assert gw.path_absent("/r/f") is False
     assert gw.path_absent("/r/missing") is True
+    assert gw.path_absent("/r/nul\0byte") is False  # not a plain absence, like the real one
+    assert gw.path_absent(b"/r/nul\0byte") is False
 
 
 # --- the log entry ------------------------------------------------------------------------------

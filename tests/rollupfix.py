@@ -50,6 +50,20 @@ class Fixture:
     def root(self) -> Path:
         return self.env.root
 
+    @contextlib.contextmanager
+    def bulk(self) -> Iterator[None]:
+        """Seed in one transaction (each autocommitted insert is a disk sync)."""
+        if self.conn.in_transaction:
+            yield
+            return
+        self.conn.execute("BEGIN")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
+
     def has(self, table: str, column: str) -> bool:
         return column in {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
 

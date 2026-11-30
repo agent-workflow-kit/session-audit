@@ -116,6 +116,12 @@ GROUPS = (
 )
 
 
+# A grouping with no day, week or month does not depend on the zone: one zone is enough.
+ZONE_FREE = frozenset(
+    {"model", "tool", "kind", "session", "project", "entrypoint", "model,tool", "project,model"}
+)
+
+
 def snapshot(
     gw: TickGateway,
     capsys: pytest.CaptureFixture[str],
@@ -128,6 +134,8 @@ def snapshot(
     out: dict[str, Any] = {}
     for zone in zones:
         for group in GROUPS:
+            if group in ZONE_FREE and zone != zones[0]:
+                continue
             code, text, err = cli(gw, capsys, "usage", "--json", "--by", group, "--tz", zone)
             assert code == 0, err
             out[f"usage {group} {zone}"] = _plain(json.loads(text))
@@ -365,3 +373,208 @@ def test_it_exits_0_already_running_when_the_lease_is_held(
     assert out["already_running"] and not out["complete"] and out["rows"] == 0
     assert out["sessions"] == {"rolled": 0, "remaining": 0}
     assert os.path.exists(state_dir_of(_private_environment) / "state.db")
+
+
+# --- the command's edges --------------------------------------------------------------------------
+
+
+def ready(gw: TickGateway, corpus: Corpus, capsys: pytest.CaptureFixture[str]) -> list[Path]:
+    """Both sessions gone, marked and followed by a clean ingest: the next pass rolls them."""
+    files = wrapped_corpus(corpus)
+    ingest(capsys, gw)
+    vanish(files)
+    ingest(capsys, gw)
+    rollup(gw, capsys)  # the marks
+    ingest(capsys, gw)
+    return files
+
+
+def tty_cli(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], *argv: str
+) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = main([*argv], gateway=gw, stdin_is_tty=True)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def read_log(home: Path) -> list[dict[str, Any]]:
+    lines = (state_dir_of(home) / "log.jsonl").read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def test_a_terminal_is_asked_and_only_y_or_yes_rolls(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    _private_environment: Path,
+) -> None:
+    home = _private_environment
+    ready(gw, corpus, capsys)
+    events = counts(home)[0]
+    asked: list[str] = []
+    answers = ["n\n", "", "maybe\n", "y\n"]  # "" is end of input
+
+    def ask(prompt: str, *, limit: int = 64) -> str:
+        asked.append(prompt)
+        return answers.pop(0)
+
+    monkeypatch.setattr(gw, "ask", ask, raising=False)
+    for _ in range(3):
+        code, out, err = tty_cli(gw, capsys, "rollup", "--json", "--after", "1d")
+        assert (
+            code == 2 and json.loads(out)["error"]["details"]["reason"] == "confirmation_required"
+        )
+        assert counts(home)[0] == events
+    assert len(asked) == 3 and "1d" in asked[0] and "cannot be restored" in asked[0]
+    code, out, err = tty_cli(gw, capsys, "rollup", "--json", "--after", "1d")
+    assert code == 0 and json.loads(out)["sessions"]["rolled"] == 2 and counts(home)[0] == 0
+    assert len(asked) == 4
+
+
+def test_yes_never_asks(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(gw, corpus, capsys)
+
+    def ask(prompt: str, *, limit: int = 64) -> str:
+        raise AssertionError("asked")
+
+    monkeypatch.setattr(gw, "ask", ask, raising=False)
+    assert tty_cli(gw, capsys, "rollup", "--yes", "--json", "--after", "1d")[0] == 0
+
+
+def test_a_newer_store_is_refused_with_exit_20(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    _private_environment: Path,
+) -> None:
+    home = _private_environment
+    ready(gw, corpus, capsys)
+    conn = connect(home)
+    conn.execute("INSERT INTO schema_migrations (number, name, applied_at) VALUES (99999, 'x', 0)")
+    conn.commit()
+    conn.close()
+    events = counts(home)
+    code, out, err = cli(gw, capsys, "rollup", "--yes", "--json", "--after", "1d")
+    assert code == 20 and json.loads(out)["error"]["details"] == {"reason": "store_newer"}
+    assert counts(home) == events
+
+
+def test_the_human_report_names_the_waiting_sessions_and_the_hint_goes_to_stderr(
+    gw: TickGateway, corpus: Corpus, capsys: pytest.CaptureFixture[str]
+) -> None:
+    files = wrapped_corpus(corpus)
+    ingest(capsys, gw)
+    vanish(files)
+    ingest(capsys, gw)
+    rollup(gw, capsys)  # marks
+    ingest(capsys, gw, "--path", str(corpus.root))  # not a clean full ingest
+    code, out, err = cli(gw, capsys, "rollup", "--yes", "--after", "1d")
+    assert code == 0
+    assert "2 waiting" in out and "no clean ingest 2" in out and "rolled 0 sessions" in out
+    assert "waits for" not in out and "clean full ingest" in err and "session-audit ingest" in err
+
+
+def test_the_actor_is_in_the_log_entry(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    _private_environment: Path,
+) -> None:
+    ready(gw, corpus, capsys)
+    code, _out, err = cli(
+        gw, capsys, "rollup", "--yes", "--json", "--after", "1d", "--actor", "human:tester"
+    )
+    assert code == 0, err
+    entries = [e for e in read_log(_private_environment) if e["action"] == "rollup"]
+    assert len(entries) == 1 and entries[0]["actor"] == "human:tester"
+
+
+def test_a_pass_that_fails_after_a_batch_still_logs_what_it_rolled(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    _private_environment: Path,
+) -> None:
+    from session_audit import rollup as rollup_module
+    from session_audit.commands import rollup as command
+    from session_audit.lease import lease_lost
+
+    home = _private_environment
+    ready(gw, corpus, capsys)
+    events = counts(home)[0]
+    real_batch = rollup_module.Pass._apply_batch
+    real_pass = rollup_module.run_pass
+    calls = [0]
+
+    def failing(self: Any, *args: Any) -> str:
+        calls[0] += 1
+        if calls[0] == 2:
+            raise lease_lost()  # the second batch finds the lease gone
+        return real_batch(self, *args)
+
+    def small(*args: Any, **kwargs: Any) -> Any:
+        return real_pass(*args, batch=3, **kwargs)
+
+    monkeypatch.setattr(rollup_module.Pass, "_apply_batch", failing)
+    monkeypatch.setattr(command, "run_pass", small)
+    code, out, err = cli(gw, capsys, "rollup", "--yes", "--json", "--after", "1d")
+    assert code == 1 and "lease" in json.loads(out)["error"]["message"]
+    rolled = events - counts(home)[0]
+    assert 0 < rolled < events
+    entries = [e for e in read_log(home) if e["action"] == "rollup"]
+    assert len(entries) == 1 and entries[0]["complete"] is False
+    assert entries[0]["events"] == rolled and entries[0]["rows"] == counts(home)[1]
+    validate(entries[0], "session-audit/log.json")
+
+
+def test_a_failed_checkpoint_still_reports_what_was_rolled_and_exits_12(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    _private_environment: Path,
+) -> None:
+    from session_audit.store import Store, unwritable
+
+    home = _private_environment
+    ready(gw, corpus, capsys)
+
+    def busy(self: Store) -> None:
+        raise unwritable("a reader holds the log", retryable=True)
+
+    monkeypatch.setattr(Store, "checkpoint", busy)
+    code, out, err = cli(gw, capsys, "rollup", "--yes", "--json", "--after", "1d")
+    assert code == 12 and json.loads(out)["error"]["details"]["reason"] == "store_unwritable"
+    assert counts(home)[0] == 0 and "rolled 2 sessions" in err  # committed, and said so
+    assert len([e for e in read_log(home) if e["action"] == "rollup"]) == 1
+
+
+def test_the_lease_is_renewed_only_a_little_past_the_budget(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit.commands import rollup as command
+    from session_audit.rollup import Counts
+
+    ready(gw, corpus, capsys)
+    seen: list[tuple[float, float | None]] = []
+
+    def fake(store: Any, lease: Any, gateway: Any, *args: Any, **kwargs: Any) -> Counts:
+        seen.append((gateway.monotonic(), lease.renew_until))
+        return kwargs["counts"]
+
+    monkeypatch.setattr(command, "run_pass", fake)
+    assert cli(gw, capsys, "rollup", "--yes", "--json", "--after", "1d", "--budget", "5m")[0] == 0
+    ((now, until),) = seen
+    assert until is not None
+    assert until - now == pytest.approx(300 + command.RENEW_SLACK_SECONDS, abs=1)
