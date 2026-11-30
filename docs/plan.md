@@ -12,7 +12,7 @@ Status: stages 0 to 6 are implemented (their `live` tests and the checklists tha
 - **Spike regressions.** The facts from the design spikes are regression tests: message-id dedupe, backwards timestamps, corrupt and unterminated lines, the 15-minute slot rule, a launch from the default state directory, and the retro round trip.
 - **`make verify`** (ruff, pyright, pytest without `live`, markdown lint) passes before every commit. Markdown rule: one line per paragraph and per list item.
 - **No private content** in any repo file, test fixture or example. Test corpora are synthetic.
-- **Dependencies:** `pyyaml` and `pydantic` only; a new dependency needs a justification in `design.md`.
+- **Dependencies:** `pyyaml` and `pydantic` only (from the 1.x release of `browse`, #41, also `textual` in the optional `tui` extra, pending the maintainer's decision); a new dependency needs a justification in `design.md`.
 
 ## Module map
 
@@ -184,11 +184,11 @@ PR 1, store and run path (no new command; no visible change except the file timi
 
 **Goal**: `session-audit browse` as specified in [interface.md, `browse`](interface.md#browse) and [TUI](interface.md#tui), additive and read-only, with every other command and the core install unchanged.
 **Success Criteria**: without the `tui` extra every other command behaves and imports exactly as before and `browse` exits 2 `tui_missing`; every view's document equals the matching read command's `--json` document for the same request; nothing is written, no program is started and no connection is held between queries; every displayed store string is `one_line` of it and is never parsed as markup; the terminal is restored on every documented exit; the interface registry row is updated at release.
-**Tests**: the list in [design.md, Browse TUI, Tests to write](design.md#tests-to-write-1) (headless Textual pilot frames as plain-text golden files, three pty tests bounded at 15 s each, the whole TUI set under a minute of CI time); the live rows of [design.md, Browse TUI, Live verification still needed](design.md#live-verification-still-needed-1) (#36 for macOS).
+**Tests**: the list in [design.md, Browse TUI, Tests to write](design.md#tests-to-write-1) (headless Textual pilot frames as plain-text golden files, four pty tests bounded at 15 s each, the TUI set budgeted against the baseline `make verify` duration on `main`, measured when PR 3 lands, and well under the 20-minute limit on both Python versions); the live rows of [design.md, Browse TUI, Live verification still needed](design.md#live-verification-still-needed-1) (#36 for macOS).
 **Status**: Designed (D29); not started. The `textual` dependency waits for the maintainer's decision; PRs 1 and 2 need no dependency and can land first. Five PRs, in the order of [design.md, Browse TUI, Implementation split](design.md#implementation-split-suggested-issues-each-test-first-stacked-each-independently-mergeable):
 
-1. Shared read documents (`readdocs`; no visible change; every golden file unchanged).
-2. View model (`browsemodel`; no visible change; no Textual).
-3. The command, the `tui` extra, the app shell with the usage and session views, signals and the pty tests (visible: `browse`).
-4. Sessions and retros views, `--focus`.
-5. Automatic refresh, the live checklist rows, the interface registry row.
+1. Shared read documents (`readdocs`, each builder returning `(document, extras)`; no visible change; every golden file unchanged).
+2. View model (`browsemodel`; no visible change; no Textual). PR 2 stacks on PR 1 (the request types); neither needs Textual.
+3. The command, the `tui` extra, the app shell with the usage and session views, signals and the four pty tests (visible: `browse`; no `--focus` yet). PR title type `chore(browse)` (a patch bump; `feat` is reserved for PR 5); updates `tests/test_cli.py` (the command set, and the `VALID` list that appends `--json`, which `browse` refuses) and the README (`tests/test_readme.py`). The new reasons are added to `errors.REASONS["usage"]` and the global `error.details.reason` enum in `schemas/defs.json` (there is no `usage` clause in its `allOf`).
+4. Sessions and retros views, `--focus` (the flag is registered here). PR title type `chore(browse)`.
+5. Automatic refresh (stamp, dirty flag), the live checklist rows, the interface registry row (updated at PR 5 only). PR title type `feat(browse)`: the release; the interface rules marked "from the 1.x release of #41" apply from it.
