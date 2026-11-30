@@ -970,11 +970,11 @@ def interrupt_once(monkeypatch: pytest.MonkeyPatch, result_name: str) -> None:
     real = AuditWriter.outcome
     pending = [True]
 
-    def outcome(self: Any, fields: Any, result: str, reason: Any) -> Any:
+    def outcome(self: Any, fields: Any, result: str, reason: Any, **kwargs: Any) -> Any:
         if result == result_name and pending:
             pending.clear()
             raise Interrupted(15)
-        return real(self, fields, result, reason)
+        return real(self, fields, result, reason, **kwargs)
 
     monkeypatch.setattr(AuditWriter, "outcome", outcome)
 
@@ -993,6 +993,71 @@ def test_a_second_signal_after_the_final_write_still_records_the_outcome_and_pos
     assert [r["result"] for r in audit(home)] == ["attempted", "ok"]
     (post,) = gw.named("after")
     assert post["payload"]["state"] == "published"
+
+
+def test_a_second_signal_in_the_notes_between_the_outcome_and_the_post_still_posts_once(
+    capsys: pytest.CaptureFixture[str],
+    gw: HookGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from session_audit.command import Context
+    from session_audit.interrupt import Interrupted
+
+    prepare(home, with_hooks())
+    pending = [True]
+
+    def warn(real: Any) -> Any:
+        def send(*args: Any, **kwargs: Any) -> Any:
+            return replace(real(*args, **kwargs), warnings=("publish_ref_ignored",))
+
+        return send
+
+    for sender in ("send_file", "send_command"):
+        monkeypatch.setattr(
+            retro_publish.publishtarget, sender, warn(getattr(retro_publish.publishtarget, sender))
+        )
+    original = Context.note
+
+    def note(self: Any, text: str) -> None:
+        if pending and "publish_ref_ignored" in text:
+            pending.clear()
+            raise Interrupted(15)
+        original(self, text)
+
+    monkeypatch.setattr(Context, "note", note)
+    result = run(capsys, gw, RETRO, json_output=False)
+    assert result.code == 143
+    assert len(gw.named("after")) == 1
+    assert [r["result"] for r in audit(home)] == ["attempted", "ok"]
+
+
+def test_a_second_signal_after_the_outcome_append_writes_one_outcome_record(
+    capsys: pytest.CaptureFixture[str],
+    gw: HookGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from session_audit.audit import AuditWriter
+    from session_audit.interrupt import Interrupted
+
+    prepare(home, with_hooks())
+    real = AuditWriter._append
+    pending = [True]
+
+    def append(self: Any, fields: Any, **kwargs: Any) -> None:
+        real(self, fields, **kwargs)
+        if fields["result"] == "ok" and pending:
+            pending.clear()
+            raise Interrupted(15)
+
+    monkeypatch.setattr(AuditWriter, "_append", append)
+    result = run(capsys, gw, RETRO)
+    assert result.code == 143
+    assert [r["result"] for r in audit(home)] == ["attempted", "ok"]
+    assert len(gw.named("after")) == 1
 
 
 def test_a_second_signal_inside_the_post_hook_exits_by_the_signal_after_one_firing(

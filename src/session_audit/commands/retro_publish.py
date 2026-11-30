@@ -1068,18 +1068,25 @@ def send_claimed(
     result = {"published": "ok", "failed": "failed", "unknown": "unknown"}[sent.state]
 
     def record_outcome() -> None:
-        if writer.outcome(fields, result, sent.reason) is not None:
+        if writer.outcome(fields, result, sent.reason, once=True) is not None:
             audit_incomplete(ctx, warnings)
 
-    try:
+    def finish() -> None:
         record_outcome()
+        for token in sent.warnings:
+            if token == "publish_ref_ignored" and not ctx.json:
+                ctx.note("warning: the command's output named no usable ref (publish_ref_ignored)")
+
+    try:
+        finish()
     except Interrupted as exc:
         second = exc
-        record_outcome()
+        # ``outcome`` is idempotent per writer: a retry never appends a second record
+        try:
+            record_outcome()
+        except Interrupted:
+            pass
     warnings.extend(sent.warnings)
-    for token in sent.warnings:
-        if token == "publish_ref_ignored" and not ctx.json:
-            ctx.note("warning: the command's output named no usable ref (publish_ref_ignored)")
     # P19, whatever the outcome; then the exit: by the signal when one came (no envelope), else the
     # result. After P18 the outcome stands: a failed write to stdout changes neither state nor exit.
     try:
