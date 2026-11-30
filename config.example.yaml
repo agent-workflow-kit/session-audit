@@ -74,7 +74,9 @@ retention:
 # bound inside a rolled-up 15-minute bucket is rounded to the bucket's slot (and reported).
 # A session rolls up only when it is older than after and its transcripts are gone from disk.
 # With after at or above retention.sessions a session is pruned before it can be rolled.
-# The rollup command runs a pass whatever enabled says; enabled makes the daily prune run one.
+# The rollup command runs a pass whatever enabled says; enabled will make the daily prune run one.
+# Not yet effective: only false is accepted until the prune integration (#45 PR 4); true is
+# refused, so run `session-audit rollup` instead.
 # rollup:
 #   enabled: false
 #   after: 30d

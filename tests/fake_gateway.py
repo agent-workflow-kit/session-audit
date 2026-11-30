@@ -400,6 +400,15 @@ class FakeGateway:
     def lstat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result:
         return self._result(self._entry(path))
 
+    def path_absent(self, path: str | bytes | os.PathLike[str]) -> bool:
+        if "\0" in os.fsdecode(path):  # not a plain absence (the real lstat raises ValueError)
+            return False
+        try:
+            self.lstat(path)
+        except OSError as exc:
+            return exc.errno in (errno.ENOENT, errno.ENOTDIR)
+        return False
+
     def stat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result:
         entry = self._entry(path)
         for _ in range(8):

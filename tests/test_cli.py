@@ -246,6 +246,8 @@ VALID: list[list[str]] = [
     ],
     ["prune"],
     ["prune", "--dry-run", "--actor", "human:x"],
+    ["rollup", "--yes"],
+    ["rollup", "--after", "30d", "--budget", "2m", "--dry-run", "--actor", "human:x"],
     ["export", "sessions"],
     ["export", "retros", "--since", "1d"],
     ["validate"],
@@ -287,6 +289,7 @@ def test_every_command_of_the_interface_is_registered_once() -> None:
         ("retro", "delete"),
         ("retro", "publish"),
         ("prune",),
+        ("rollup",),
         ("export",),
         ("validate",),
         ("cron", "install"),
@@ -320,6 +323,7 @@ def test_actor_is_accepted_only_by_commands_that_change_the_store() -> None:
         ("retro", "delete"),
         ("retro", "publish"),
         ("prune",),
+        ("rollup",),
     }
 
 

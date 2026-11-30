@@ -3146,7 +3146,7 @@
             "rereading"
           ],
           "additionalProperties": false,
-          "description": "Candidates the gate held back, by the first reason that applied (interface, Counting rules 9): present (also a transcript root that lists no project directory), first_seen_gone, no_clean_ingest (no clean full ingest has finished since a file was first seen absent), rereading."
+          "description": "Candidates the gate held back, by the first reason that applied (interface, Counting rules 9): present (also a transcript root that lists no project directory, a path below no configured root, and a file id with no row in files), first_seen_gone, no_clean_ingest (no clean full ingest has finished since a file was first seen absent), rereading."
         },
         "events": {
           "type": "object",

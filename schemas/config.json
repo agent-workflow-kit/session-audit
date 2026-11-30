@@ -232,7 +232,7 @@
         "enabled": {
           "type": "boolean",
           "default": false,
-          "description": "When true, the daily prune runs the rollup pass (interface, Counting rules 9); the rollup command runs it whatever this says."
+          "description": "When true, the daily prune will run the rollup pass (interface, Counting rules 9); the rollup command runs it whatever this says. Not yet effective: the loader accepts false (a no-op) and refuses true until the prune integration (#45 PR 4)."
         },
         "after": {
           "anyOf": [

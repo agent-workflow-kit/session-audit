@@ -1,0 +1,23 @@
+{
+  "already_running": false,
+  "complete": true,
+  "cutoff": "2025-12-31T00:00:00.000Z",
+  "dry_run": true,
+  "events": {
+    "kept": 0,
+    "rolled": 42
+  },
+  "rows": 36,
+  "sessions": {
+    "remaining": 0,
+    "rolled": 2
+  },
+  "vacuum": null,
+  "waiting": {
+    "first_seen_gone": 0,
+    "no_clean_ingest": 0,
+    "present": 0,
+    "rereading": 0
+  },
+  "warnings": []
+}

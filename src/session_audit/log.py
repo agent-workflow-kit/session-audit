@@ -163,8 +163,20 @@ class PruneEntry(_Closed):
     recovered: _Count
 
 
+class RollupEntry(_Closed):
+    ts: _Timestamp
+    actor: _Actor
+    action: Literal["rollup"]
+    complete: bool
+    sessions: _Count
+    events: _Count
+    rows: _Count
+    vacuumed: bool
+
+
 _Entry = Annotated[
-    IngestEntry | RetroStateEntry | RetroDeleteEntry | PruneEntry, Field(discriminator="action")
+    IngestEntry | RetroStateEntry | RetroDeleteEntry | PruneEntry | RollupEntry,
+    Field(discriminator="action"),
 ]
 _ENTRY: TypeAdapter[Any] = TypeAdapter(_Entry)
 
@@ -179,7 +191,7 @@ def timestamp_ms(moment: datetime) -> str:
 
 def render(entry: Mapping[str, Any]) -> str:
     """The validated entry as one JSON line (no newline). Raises ``ValueError`` when the entry is
-    not one of the four closed shapes."""
+    not one of the closed shapes."""
     try:
         model = _ENTRY.validate_python(dict(entry))
     except ValidationError as exc:  # keys and error types only, never the values

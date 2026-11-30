@@ -9,6 +9,7 @@ Autouse fixtures:
   and ``XDG_RUNTIME_DIR`` and ``CLAUDE_CONFIG_DIR`` are unset. ``PATH`` gets a directory of
   tripwires (``crontab``, ``claude``, ``claude-session``) that fail loudly if anything starts
   them.
+- ``_quick_lease_ticks``: the lease renewal thread polls every 10 ms instead of 250 ms.
 - ``_process_guard``: wraps ``subprocess.Popen`` (what the gateway uses) so that
   ``guard_argv`` refuses a call that names ``crontab``, ``claude`` or ``claude-session`` anywhere
   (any argv element, any word of a ``sh -c`` string) unless it is a fake under ``tests/fakebin``
@@ -187,6 +188,16 @@ def tripwire_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
             script.chmod(script.stat().st_mode | stat.S_IXUSR)
         _TRIPWIRE = directory
     return _TRIPWIRE
+
+
+@pytest.fixture(autouse=True)
+def _quick_lease_ticks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lease renewal thread wakes every tick to see whether it must stop; a short tick makes
+    ``lease.release()`` return at once instead of waiting out a quarter second (no test depends on
+    the length of a tick: renewals are due every ``renew_every``)."""
+    from session_audit import lease
+
+    monkeypatch.setattr(lease, "_TICK_SECONDS", 0.01)
 
 
 @pytest.fixture(autouse=True)

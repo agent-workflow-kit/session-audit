@@ -407,6 +407,13 @@ class Gateway(Protocol):
 
     def lstat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result: ...
 
+    def path_absent(self, path: str | bytes | os.PathLike[str]) -> bool:
+        """True only when ``lstat`` of ``path`` fails with ``ENOENT`` or ``ENOTDIR``: nothing is
+        there, or a component above it is not a directory. Any other answer (the entry exists,
+        a permission error, ``ELOOP``, ``ENAMETOOLONG``, an I/O error, a path ``lstat`` refuses)
+        is False: the rollup gate treats everything but a plain absence as present."""
+        ...
+
     def list_dir(self, path: str | bytes | os.PathLike[str]) -> list[str]:
         """The entry names of a directory, sorted."""
         ...
@@ -1114,6 +1121,15 @@ class SystemGateway:
 
     def lstat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result:
         return os.lstat(path)
+
+    def path_absent(self, path: str | bytes | os.PathLike[str]) -> bool:
+        try:
+            self.lstat(path)
+        except OSError as exc:
+            return exc.errno in (errno.ENOENT, errno.ENOTDIR)
+        except ValueError:  # an embedded NUL: not a plain absence
+            return False
+        return False
 
     def list_dir(self, path: str | bytes | os.PathLike[str]) -> list[str]:
         return sorted(os.listdir(Path(os.fsdecode(path))))
