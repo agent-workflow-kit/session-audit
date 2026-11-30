@@ -107,6 +107,29 @@ class Signals:
             self._deferred = previous
 
     @contextlib.contextmanager
+    def ignoring_stop(self) -> Iterator[None]:
+        """SIGTSTP does nothing for the duration of the block (a terminal stop must not freeze a
+        run between the claim of a publication and its outcome). A no-op handler, not
+        ``SIG_IGN``: a handler is reset to the default by ``exec``, an ignored disposition would be
+        inherited by every command and hook the run starts. Outside the main thread, or on a
+        platform without SIGTSTP, nothing is changed."""
+        number = getattr(signal, "SIGTSTP", None)
+        previous: Any = None
+        installed = False
+        if number is not None:
+            try:
+                previous = signal.signal(number, lambda _signum, _frame: None)
+                installed = True
+            except ValueError:  # not the main thread: the host owns the signals
+                pass
+        try:
+            yield
+        finally:
+            if installed:
+                with contextlib.suppress(ValueError, TypeError, OSError):
+                    signal.signal(number, previous)  # type: ignore[arg-type]
+
+    @contextlib.contextmanager
     def watch(self, *, preset: bool = False) -> Iterator[threading.Event]:
         """An event set by the first signal while the block runs. Not set when that signal has
         already happened (whoever runs afterwards, such as a post hook, is not cut short by it, only

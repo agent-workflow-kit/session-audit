@@ -693,9 +693,13 @@ def test_a_member_left_in_the_group_is_ended_with_a_note_and_stays_published(
             os.kill(child, 9)  # the exact pid the fake command wrote
 
 
-def test_the_signal_during_a_send_leaves_unknown_interrupted_and_exits_128_plus_n(
+def test_a_second_signal_during_a_send_exits_at_once_and_leaves_the_row_sending(
     capsys: pytest.CaptureFixture[str], gw: SendGateway, home: Path
 ) -> None:
+    """An ``Interrupted`` that reaches the send is the raise of a second signal in the deferred
+    mode (the first one is only recorded): no final write is attempted, the lease expires and the
+    next run of the pair resolves the row (the orderly first-signal paths are in
+    ``test_retro_publish_hooks.py``)."""
     prepare(home)
 
     def interrupt() -> None:
@@ -705,8 +709,8 @@ def test_the_signal_during_a_send_leaves_unknown_interrupted_and_exits_128_plus_
     result = run(capsys, gw, RETRO)
     assert result.code == 143
     (row,) = rows(home)
-    assert (row["state"], row["reason"]) == ("unknown", "interrupted")
-    assert [r["result"] for r in audit(home)] == ["attempted", "unknown"]
+    assert row["state"] == "sending" and row["send_started_at"] is not None
+    assert [r["result"] for r in audit(home)] == ["attempted"]
 
 
 def test_a_stdout_failure_after_the_send_changes_neither_state_nor_exit_code(
@@ -1507,7 +1511,7 @@ def audit_after_garbage(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in lines]
 
 
-def test_a_signal_during_a_file_send_names_the_note_and_ends_unknown(
+def test_a_second_signal_during_a_file_send_names_the_note_and_leaves_the_row_sending(
     capsys: pytest.CaptureFixture[str],
     gw: SendGateway,
     home: Path,
@@ -1523,7 +1527,7 @@ def test_a_signal_during_a_file_send_names_the_note_and_ends_unknown(
     result = run(capsys, gw, RETRO)
     assert result.code == 143
     (row,) = rows(home)
-    assert (row["state"], row["reason"]) == ("unknown", "interrupted")
+    assert row["state"] == "sending"
     assert list(notes.iterdir()) == []  # the temporary note was removed on the way out
     assert str(notes) in result.err
 
