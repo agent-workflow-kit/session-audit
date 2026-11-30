@@ -359,3 +359,17 @@ def test_reaped_counts_the_members_left_behind() -> None:
 def test_reaped_is_zero_for_a_clean_exit_and_without_reap_group() -> None:
     assert real().run(python("pass"), timeout=20, reap_group=True).reaped == 0
     assert real().run(python("pass"), timeout=20).reaped == 0
+
+
+def test_a_call_with_a_cancel_event_already_set_never_spawns_the_command(tmp_path: Path) -> None:
+    import threading
+
+    sentinel = tmp_path / "sentinel"
+    script = tmp_path / "touch.sh"
+    script.write_text(f"#!/bin/sh\n: > '{sentinel}'\ncat > /dev/null\n", encoding="ascii")
+    script.chmod(0o700)
+    cancel = threading.Event()
+    cancel.set()
+    result = real().run([str(script)], timeout=20, stdin="payload", cancel=cancel)
+    assert not sentinel.exists()
+    assert result.status is CallStatus.TIMEOUT

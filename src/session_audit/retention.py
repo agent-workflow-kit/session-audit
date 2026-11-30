@@ -122,6 +122,9 @@ class Report:
     warnings: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # skipped items, for stderr
     recoveries: list[str] = field(default_factory=list)  # retro ids housekeeping recovered
+    # the retros a planning run would delete (the apply form deletes them before the publication
+    # rule runs, so the plan must count their publication rows as gone too)
+    planned_retros: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -599,6 +602,7 @@ def _plan_page(
         tables["retros"] += 1
         skip.add(retro_id)
         page.append(retro_id)
+        report.planned_retros.add(retro_id)
     if page and _has_table(conn, "retro_attempts"):  # a read-only plan never applies migration 4400
         slots = ",".join("?" * len(page))
         tables["retro_attempts"] += conn.execute(
@@ -943,18 +947,18 @@ def retro_agents(
         ).rowcount
 
 
-_PUBLICATION_REMOVABLE = """
-state <> 'sending' AND created_at < ?
-AND NOT (
-  state IN ('published', 'unknown')
-  AND EXISTS (SELECT 1 FROM retros r WHERE r.id = retro_publications.retro_id)
-  AND NOT EXISTS (
-    SELECT 1 FROM retro_publications n
-    WHERE n.retro_id = retro_publications.retro_id AND n.target = retro_publications.target
-      AND n.state IN ('published', 'unknown')
-      AND (n.created_at > retro_publications.created_at
-           OR (n.created_at = retro_publications.created_at AND n.id > retro_publications.id))))
+_PUBLICATION_BASE = "state <> 'sending' AND created_at < ?"
+_PUBLICATION_KEPT = """
+state IN ('published', 'unknown')
+AND EXISTS (SELECT 1 FROM retros r WHERE r.id = retro_publications.retro_id)
+AND NOT EXISTS (
+  SELECT 1 FROM retro_publications n
+  WHERE n.retro_id = retro_publications.retro_id AND n.target = retro_publications.target
+    AND n.state IN ('published', 'unknown')
+    AND (n.created_at > retro_publications.created_at
+         OR (n.created_at = retro_publications.created_at AND n.id > retro_publications.id)))
 """
+_PUBLICATION_REMOVABLE = f"{_PUBLICATION_BASE} AND NOT ({_PUBLICATION_KEPT})"
 
 
 def retro_publications(
@@ -975,6 +979,15 @@ def retro_publications(
         report.tables["retro_publications"] += conn.execute(
             f"SELECT COUNT(*) FROM retro_publications WHERE {_PUBLICATION_REMOVABLE}", (cutoff,)
         ).fetchone()[0]
+        # the rows kept only because their retro exists: gone when this plan deletes that retro
+        kept = conn.execute(
+            f"SELECT retro_id FROM retro_publications WHERE {_PUBLICATION_BASE} "  # noqa: S608
+            f"AND ({_PUBLICATION_KEPT})",
+            (cutoff,),
+        ).fetchall()
+        report.tables["retro_publications"] += sum(
+            1 for (retro_id,) in kept if retro_id in report.planned_retros
+        )
         return
     with transaction() as tx:
         if not _has_table(tx, "retro_publications"):

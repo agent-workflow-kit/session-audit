@@ -215,3 +215,17 @@ def test_the_log_entry_carries_the_count(
     entry = json.loads(lines[-1])
     assert entry["action"] == "prune" and entry["tables"]["retro_publications"] == 1
     validate(entry, "session-audit/log.json")
+
+
+def test_the_plan_counts_the_rows_of_a_retro_the_same_plan_deletes(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    conn = open_db(home)
+    add_retro(conn, RETRO, "done", NOW_MS - 1000 * DAY_MS)  # old enough for the retro rule
+    add(conn, "pb-pubaaaaa", state="published", reason=None)
+    add(conn, "pb-failaaaa", state="failed")
+    plan = prune(capsys, gw, "--dry-run")
+    assert plan.doc["tables"]["retros"] == 1 and plan.doc["tables"]["retro_publications"] == 2
+    real = prune(capsys, gw)
+    assert real.doc["tables"]["retro_publications"] == 2
+    assert real.doc["tables"] == plan.doc["tables"] and left(conn) == set()

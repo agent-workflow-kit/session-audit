@@ -33,6 +33,7 @@ from .. import retro as retro_module
 from ..audit import AuditFailed, AuditWriter
 from ..command import Command, Context, StdoutFailed
 from ..config import CommandTarget, FileTarget, Target, config_paths, home_dir
+from ..gateway import discard_stream
 from ..grammar import (
     GrammarError,
     parse_decision_id,
@@ -1060,25 +1061,55 @@ def send_claimed(
         if written is None and writer.outcome(fields, "unknown", "runner_lost") is not None:
             audit_incomplete(ctx, warnings)
         signals.raise_if_pending()
-        raise failure_error("unknown", "runner_lost", pid)
+        return report_final(ctx, failure_error("unknown", "runner_lost", pid))
+    # The row is final: the outcome record and the post hook run to completion even when a second
+    # signal arrives meanwhile (it is re-raised afterwards, so the exit is by the signal).
+    second: Interrupted | None = None
     result = {"published": "ok", "failed": "failed", "unknown": "unknown"}[sent.state]
-    if writer.outcome(fields, result, sent.reason) is not None:
-        audit_incomplete(ctx, warnings)
+
+    def record_outcome() -> None:
+        if writer.outcome(fields, result, sent.reason) is not None:
+            audit_incomplete(ctx, warnings)
+
+    try:
+        record_outcome()
+    except Interrupted as exc:
+        second = exc
+        record_outcome()
     warnings.extend(sent.warnings)
     for token in sent.warnings:
         if token == "publish_ref_ignored" and not ctx.json:
             ctx.note("warning: the command's output named no usable ref (publish_ref_ignored)")
     # P19, whatever the outcome; then the exit: by the signal when one came (no envelope), else the
     # result. After P18 the outcome stands: a failed write to stdout changes neither state nor exit.
-    post(sent.state, sent.reason)
+    try:
+        post(sent.state, sent.reason)
+    except Interrupted as exc:  # the hook ran (or was ended) once: it is never run again
+        second = second or exc
+    if second is not None:
+        raise second
     signals.raise_if_pending()
     if sent.state != "published":
-        raise failure_error(sent.state, sent.reason, pid)
+        return report_final(ctx, failure_error(sent.state, sent.reason, pid))
     try:
         print_result(ctx, name, target, plan, sha, warnings, claimed, sent)
     except StdoutFailed:
-        pass
+        discard_stream(ctx.out.stream())  # else the exit flush of the interpreter fails (120)
     return 0
+
+
+def report_final(ctx: Context, error: errors.CliError) -> int:
+    """The error of a run whose row is already final, printed like ``cli`` prints one, except that
+    a standard output that cannot be written is discarded and the error's own exit code stays
+    (the outcome stands; ``cli`` would turn it into 1)."""
+    for line in errors.stderr_lines(error, prog="session-audit"):
+        ctx.stderr_line(line)
+    if ctx.json:
+        try:
+            ctx.emit_json(error.envelope())
+        except StdoutFailed:
+            discard_stream(ctx.out.stream())
+    return error.exit_code
 
 
 def print_result(

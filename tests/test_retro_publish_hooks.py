@@ -884,3 +884,183 @@ def test_ignoring_stop_changes_nothing_outside_the_main_thread() -> None:
     thread.start()
     thread.join()
     assert errors_seen == [] and signal.getsignal(signal.SIGTSTP) == before
+
+
+# --- review round 1 ------------------------------------------------------------------------------
+
+
+def sentinel_script(tmp_path: Path) -> tuple[Path, Path]:
+    """A publish command that writes a sentinel before it reads stdin (it proves it was spawned)."""
+    sentinel = tmp_path / "spawned"
+    script = tmp_path / "sentinel-command"
+    script.write_text(f"#!/bin/sh\n: > '{sentinel}'\ncat > /dev/null\n", encoding="ascii")
+    script.chmod(0o700)
+    return script, sentinel
+
+
+def test_a_command_not_yet_spawned_when_the_signal_comes_is_never_spawned(
+    capsys: pytest.CaptureFixture[str],
+    gw: HookGateway,
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script, sentinel = sentinel_script(tmp_path)
+    gw.script = str(script)
+    prepare(home, with_hooks(base=cfg(script=script)))
+    real = publish.start_send
+
+    def started_then_signal(held: Any) -> bool:
+        started = real(held)
+        fire()
+        return started
+
+    monkeypatch.setattr(publish, "start_send", started_then_signal)
+    assert run(capsys, gw, RETRO).code == 143
+    assert not sentinel.exists()
+    assert rows(home)[0]["reason"] == "interrupted"
+
+
+def publish_meanwhile(
+    monkeypatch: pytest.MonkeyPatch, home: Path, before: Callable[[], None] | None = None
+) -> None:
+    """The pair is published by another run right before this run's claim transaction (after the
+    last decision), so the claim itself raises ``AlreadyPublished``."""
+    real = publish.claim
+
+    def claim(*args: Any, **kwargs: Any) -> Any:
+        if before is not None:
+            before()
+        add_publication(home)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(publish, "claim", claim)
+
+
+def test_the_already_published_race_fires_no_hook(
+    capsys: pytest.CaptureFixture[str],
+    gw: HookGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(home, with_hooks())
+    publish_meanwhile(monkeypatch, home)
+    out = done(run(capsys, gw, RETRO))
+    assert out["already"] is True and gw.hook_calls == [] and gw.ran == []
+    assert audit(home) == []
+
+
+def test_the_already_published_race_with_a_pending_signal_exits_by_the_signal(
+    capsys: pytest.CaptureFixture[str],
+    gw: HookGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(home, with_hooks())
+    publish_meanwhile(monkeypatch, home, before=fire)
+    result = run(capsys, gw, RETRO)
+    assert result.code == 143 and gw.hook_calls == [] and gw.ran == []
+
+
+def interrupt_once(monkeypatch: pytest.MonkeyPatch, result_name: str) -> None:
+    """The second signal lands in the first ``AuditWriter.outcome`` call of ``result_name``."""
+    from session_audit.audit import AuditWriter
+    from session_audit.interrupt import Interrupted
+
+    real = AuditWriter.outcome
+    pending = [True]
+
+    def outcome(self: Any, fields: Any, result: str, reason: Any) -> Any:
+        if result == result_name and pending:
+            pending.clear()
+            raise Interrupted(15)
+        return real(self, fields, result, reason)
+
+    monkeypatch.setattr(AuditWriter, "outcome", outcome)
+
+
+def test_a_second_signal_after_the_final_write_still_records_the_outcome_and_posts(
+    capsys: pytest.CaptureFixture[str],
+    gw: HookGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(home, with_hooks())
+    interrupt_once(monkeypatch, "ok")
+    result = run(capsys, gw, RETRO)
+    assert result.code == 143 and result.out == ""
+    assert rows(home)[0]["state"] == "published"
+    assert [r["result"] for r in audit(home)] == ["attempted", "ok"]
+    (post,) = gw.named("after")
+    assert post["payload"]["state"] == "published"
+
+
+def test_a_second_signal_inside_the_post_hook_exits_by_the_signal_after_one_firing(
+    capsys: pytest.CaptureFixture[str], gw: HookGateway, home: Path
+) -> None:
+    from session_audit.interrupt import Interrupted
+
+    prepare(home, with_hooks())
+
+    def second_signal(command: str) -> None:
+        if command == "after":
+            raise Interrupted(15)
+
+    gw.on_hook = second_signal
+    result = run(capsys, gw, RETRO)
+    assert result.code == 143 and len(gw.named("after")) == 1
+    assert [r["result"] for r in audit(home)] == ["attempted", "ok"]
+
+
+DRIVER = """
+import sys
+from session_audit.cli import main
+from tests.test_retro_publish_send import SendGateway
+from tests.test_retro_publish_dry_run import RETRO
+gateway = SendGateway()
+gateway.answers.append("yes")
+code = main(
+    ["retro", "publish", "--json", RETRO],
+    gateway=gateway, stdin_is_tty=True, stdout_is_tty=False, stderr_is_tty=True,
+)
+sys.exit(code)
+"""
+
+
+def run_with_closed_stdout(tmp_path: Path) -> int:
+    """The CLI in its own process, its standard output a pipe whose reader is gone."""
+    import subprocess
+    import sys
+
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    root = Path(__file__).resolve().parent.parent
+    try:
+        completed = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", DRIVER],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=write_end,
+            stderr=subprocess.PIPE,
+            timeout=120,
+            check=False,
+        )
+    finally:
+        os.close(write_end)
+    assert b"Traceback" not in completed.stderr, completed.stderr
+    return completed.returncode
+
+
+def test_a_closed_stdout_after_a_published_send_still_exits_0(home: Path, tmp_path: Path) -> None:
+    prepare(home)
+    assert run_with_closed_stdout(tmp_path) == 0
+    assert rows(home)[0]["state"] == "published"
+
+
+def test_a_closed_stdout_after_a_nonzero_send_still_exits_with_the_errors_own_code(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(home)
+    monkeypatch.setenv("FAKE_PUBLISH_MODE", "exit:1")
+    assert run_with_closed_stdout(tmp_path) == 12
+    assert rows(home)[0]["state"] in {"failed", "unknown"}  # a nonzero exit is unknown (12)
