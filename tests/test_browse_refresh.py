@@ -116,7 +116,9 @@ def shown(
     return app, Watch(app, monkeypatch)
 
 
-def test_an_unchanged_store_is_never_read_again(shown: tuple[BrowseApp, Watch], gw: TickGateway) -> None:
+def test_an_unchanged_store_is_never_read_again(
+    shown: tuple[BrowseApp, Watch], gw: TickGateway
+) -> None:
     app, watch = shown
 
     async def scenario(app: BrowseApp, pilot: Any) -> None:
@@ -146,7 +148,8 @@ def test_a_change_inside_the_limit_is_read_when_the_limit_expires(
         await until(app, pilot, lambda: watch.reads == 1)
         await settle(app, pilot)
         assert rid(9)[:12] in frame(app) or rid(9) in frame(app)
-        assert app.model.selected() is not None and app.model.selected().key == keep.key
+        now = app.model.selected()
+        assert now is not None and now.key == keep.key
         await ticks(app, pilot, watch)
         gw.clock.advance(1000)
         await ticks(app, pilot, watch)
@@ -163,7 +166,9 @@ def test_a_write_during_a_read_is_seen_by_the_next_poll(
     the stamp different from the one the view holds and is read next."""
     app, watch = shown
     watch.after = lambda number: (
-        add_retro(home, KEY_A, retro_id=rid(10), session=S1, created=10_000) if number == 1 else None
+        add_retro(home, KEY_A, retro_id=rid(10), session=S1, created=10_000)
+        if number == 1
+        else None
     )
 
     async def scenario(app: BrowseApp, pilot: Any) -> None:

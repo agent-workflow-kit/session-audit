@@ -1,6 +1,6 @@
 """Child process of the ``browse`` pty tests that need a changed model:
-``python -I browse_pty_child.py crash|slow|hold <marker>`` runs ``session-audit browse`` on the pty it
-was started on.
+``python -I browse_pty_child.py crash|slow|hold <marker>`` runs ``session-audit browse`` on the
+pty it was started on.
 
 ``crash``: the second ``Model.poll`` (the first one after the screen opened, made by the ``r``
 key) raises ``RuntimeError`` inside the real Textual driver. ``slow``: every ``Model.run`` after
