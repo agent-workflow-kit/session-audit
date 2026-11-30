@@ -37,6 +37,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .eventstore import (
@@ -126,6 +127,8 @@ class Report:
     # the retros a planning run would delete (the apply form deletes them before the publication
     # rule runs, so the plan must count their publication rows as gone too)
     planned_retros: set[str] = field(default_factory=set)
+    # the rollup pass counts (``rollup_counts``) when ``rollup.enabled`` ran or planned one
+    rollup: dict[str, Any] | None = None
 
 
 @dataclass
@@ -146,11 +149,16 @@ class Settings:
 
 
 def expired_sessions(
-    conn: sqlite3.Connection, cutoff_ms: int, *, unrolled_only: bool = False
+    conn: sqlite3.Connection,
+    cutoff_ms: int,
+    *,
+    unrolled_only: bool = False,
+    not_before_ms: int | None = None,
 ) -> Iterator[str]:
     """The ids of the sessions older than the cutoff, in id order, read a page at a time.
     ``unrolled_only`` (the rollup pass) leaves out a session with ``rolled_at`` set; a store
-    without migration 4500 has no such column and no rolled session."""
+    without migration 4500 has no such column and no rolled session. ``not_before_ms`` (the
+    rollup pass of ``prune``) leaves out a session older than it: retention deletes that one."""
     after = ""
     rolled = has_rollups(conn)
     sql = _age_sql(rolled, unrolled_only=unrolled_only and rolled)
@@ -160,7 +168,8 @@ def expired_sessions(
             return
         for session_id, age in rows:
             if age is not None and age < cutoff_ms:
-                yield session_id
+                if not_before_ms is None or age >= not_before_ms:
+                    yield session_id
         after = rows[-1][0]
 
 

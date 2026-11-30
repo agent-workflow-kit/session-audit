@@ -1,6 +1,7 @@
 {
   "dry_run": true,
   "recoveries": [],
+  "rollup": null,
   "tables": {
     "agent_records": 0,
     "agents": 1,

@@ -38,10 +38,16 @@ from ..command import Command, Context
 from ..grammar import INGEST_BUDGET_MAX, RETENTION_MAX, GrammarError, parse_duration
 from ..lease import IngestTarget, acquire
 from ..log import timestamp_ms
-from ..rollup import Counts, plan_pass, run_pass
+from ..rollup import (  # noqa: F401  (RENEW_SLACK_SECONDS is re-exported)
+    RENEW_SLACK_SECONDS,
+    Counts,
+    bound_lease,
+    log_pass,
+    plan_pass,
+    run_pass,
+)
 
 AFTER_MIN = timedelta(days=1)
-RENEW_SLACK_SECONDS = 600.0  # the lease is renewed this long after the budget, then left to expire
 HINT_NO_CLEAN_INGEST = (
     "some sessions wait for a clean full ingest: run `session-audit ingest` without --path, "
     "--since or --session, and fix any unsafe file or unusable root it reports"
@@ -148,17 +154,8 @@ def print_report(ctx: Context, document: dict[str, Any]) -> None:
 
 
 def _log(ctx: Context, store: Any, counts: Counts, *, complete: bool) -> None:
-    if counts.events_rolled or counts.rolled:
-        assert ctx.actor is not None
-        store.log.append(
-            ctx.actor,
-            "rollup",
-            complete=complete,
-            sessions=counts.rolled,
-            events=counts.events_rolled,
-            rows=counts.rows,
-            vacuumed=False,
-        )
+    assert ctx.actor is not None
+    log_pass(store, ctx.actor, counts, complete=complete)
 
 
 def run(ctx: Context, args: argparse.Namespace) -> int:
@@ -182,7 +179,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         counts = Counts()
         print_report(ctx, build_report(counts, dry_run=False, already_running=True, cutoff=cutoff))
         return 0
-    lease.renew_until = ctx.gateway.monotonic() + budget.total_seconds() + RENEW_SLACK_SECONDS
+    bound_lease(lease, ctx.gateway, budget)
     counts = Counts()  # live: what the pass committed is known even when it raises
     try:
         try:

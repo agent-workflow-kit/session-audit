@@ -1,6 +1,5 @@
 """``rollup.after`` and ``rollup.budget`` (the pass's config keys), ``Gateway.path_absent`` and the
-``rollup`` log entry (#45, PR 3). ``rollup.enabled`` belongs to the ``prune`` integration (PR 4)
-and must not be accepted before it has an effect."""
+``rollup`` log entry (#45, PR 3); ``rollup.enabled`` (PR 4, the prune integration)."""
 
 from __future__ import annotations
 
@@ -60,21 +59,29 @@ def test_out_of_range_values_and_unknown_keys_are_refused(text: str, field: str)
     assert field_of(loaded) == field
 
 
-def test_enabled_false_is_accepted_and_does_nothing() -> None:
+def test_enabled_false_is_the_default_and_true_is_accepted() -> None:
     gw = tree()
     write(gw, "rollup: {enabled: false}\n")
     assert ok(gw).rollup.enabled is False
     assert ok(tree()).rollup.enabled is False
+    write(gw, "rollup: {enabled: true, after: 7d, budget: 30s}\n")
+    s = ok(gw)
+    assert s.rollup.enabled is True and s.rollup.after == 7 * DAY
 
 
-def test_enabled_true_is_refused_with_a_message_that_names_the_command_to_run() -> None:
+@pytest.mark.parametrize("value", ["1", '"true"', '"on"', "null", "yes_please", "[true]"])
+def test_enabled_must_be_a_yaml_boolean(value: str) -> None:
     gw = tree()
-    write(gw, "rollup: {enabled: true}\n")
-    loaded = load(gw)
-    assert field_of(loaded) == "rollup.enabled"
-    assert loaded.error is not None
-    assert "not available until the prune integration" in loaded.error.message
-    assert "session-audit rollup" in loaded.error.message
+    write(gw, f"rollup: {{enabled: {value}}}\n")
+    assert field_of(load(gw)) == "rollup.enabled"
+    assert "not available" not in load(gw).error.message  # type: ignore[union-attr]
+
+
+def test_after_at_or_above_retention_sessions_is_accepted_without_a_warning() -> None:
+    gw = tree()
+    write(gw, "retention: {sessions: 30d}\nrollup: {enabled: true, after: 90d}\n")
+    s = ok(gw)
+    assert s.rollup.enabled and s.rollup.after > s.retention.sessions
 
 
 # --- Gateway.path_absent ------------------------------------------------------------------------

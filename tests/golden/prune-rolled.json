@@ -1,0 +1,43 @@
+{
+  "dry_run": false,
+  "recoveries": [],
+  "rollup": {
+    "complete": true,
+    "events": {
+      "kept": 0,
+      "rolled": 42
+    },
+    "rows": 36,
+    "sessions": {
+      "remaining": 0,
+      "rolled": 2
+    },
+    "waiting": {
+      "first_seen_gone": 0,
+      "no_clean_ingest": 0,
+      "present": 0,
+      "rereading": 0
+    }
+  },
+  "tables": {
+    "agent_records": 0,
+    "agents": 0,
+    "digests": 0,
+    "events": 0,
+    "files": 0,
+    "harness_runs": 0,
+    "log_entries": 0,
+    "pruned_sessions": 0,
+    "retro_agents": 0,
+    "retro_attempts": 0,
+    "retro_publications": 0,
+    "retro_resume_starts": 0,
+    "retro_sessions": 0,
+    "retro_starts": 0,
+    "retros": 0,
+    "review_records": 0,
+    "rollups": 0,
+    "sessions": 0
+  },
+  "warnings": []
+}

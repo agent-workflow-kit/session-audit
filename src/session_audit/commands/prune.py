@@ -4,7 +4,12 @@ The flow of a real run (``retention`` holds the rules):
 
 1. The ingest lease is taken as ingest takes it. When it is held, session retention (sessions and
    the old ``pruned_sessions`` rows) is skipped with the warning ``ingest_busy`` and the rest runs.
-   The lease is released as soon as session retention is done.
+   When ``rollup.enabled`` is true the rollup pass runs right after session retention under the same
+   lease (``_rollup_pass``; skipped with it when the lease is busy, ``rollup`` null then).
+   The lease is released as soon as session retention (and the pass) is done. A pass that fails
+   (an ``Exception``, after its own ``complete: false`` log entry) does not stop the run: every
+   step below still runs and the ``prune`` entry is written, then the run fails with the pass's
+   error. ``KeyboardInterrupt`` and the like propagate at once.
 2. ``harness_runs``, the record rows (``agent_records`` and ``review_records`` by their own age,
    every row of a source not in ``harness.records``), final retros with their artifacts and
    digests, expired digests, ``retro_starts``, ``retro_resume_starts`` and ``retro_sessions``,
@@ -35,7 +40,7 @@ from typing import Any
 from .. import args as a
 from .. import errors, retrorecovery
 from ..command import Command, Context
-from ..lease import IngestTarget, acquire
+from ..lease import IngestTarget, Lease, acquire
 from ..retention import (
     PRUNE_TABLES,
     Report,
@@ -45,6 +50,7 @@ from ..retention import (
     harness_runs,
     ingest_is_running,
     log_entries,
+    ms,
     plan_sessions,
     record_rows,
     retro_agents,
@@ -55,6 +61,7 @@ from ..retention import (
     retros,
     session_retention,
 )
+from ..rollup import Counts, bound_lease, log_pass, plan_pass, run_pass
 from ..store import ReadConnection, Store, read_consistent, state_dir
 
 
@@ -85,6 +92,7 @@ def build_report(report: Report, *, dry_run: bool) -> dict[str, Any]:
         "tables": {name: report.tables[name] for name in PRUNE_TABLES},
         "recoveries": list(report.recoveries),
         "warnings": list(report.warnings),
+        "rollup": report.rollup,
     }
 
 
@@ -100,6 +108,11 @@ def print_report(ctx: Context, report: Report, document: dict[str, Any]) -> None
     ctx.say(" ".join(f"{k}={v}" for k, v in document["tables"].items()))
     for text in document["warnings"]:
         ctx.say(f"warning: {text}")
+    if document["rollup"] is not None:
+        from .rollup import summary  # lazy: both are command modules
+
+        shown = {"dry_run": document["dry_run"], "already_running": False, **document["rollup"]}
+        ctx.say("\n".join(summary(shown)))
 
 
 def run(ctx: Context, args: argparse.Namespace) -> int:
@@ -109,6 +122,8 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         directory = ctx.state_directory or state_dir(os.environ, home_dir(os.environ))
         # The plan is repeated (with a fresh report) when a writer disturbs its read.
         report = read_consistent(ctx.gateway, directory, lambda conn: _plan(ctx, directory, conn))
+        if ctx.settings.rollup.enabled and "ingest_busy" not in report.warnings:
+            report.rollup = _plan_rollup(ctx, directory)
         print_report(ctx, report, build_report(report, dry_run=True))
         return 0
     report = Report()
@@ -120,9 +135,76 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         with contextlib.suppress(errors.CliError, sqlite3.Error):
             store.checkpoint()
         raise
-    store.checkpoint()
+    try:
+        store.checkpoint()
+    except errors.CliError:
+        if report.rollup is not None:
+            # The rollup is committed: say what it did (stderr, so a --json error document stays
+            # alone on stdout), then fail with the checkpoint's retryable exit 12.
+            from .rollup import summary  # lazy: both are command modules
+
+            shown = {"dry_run": False, "already_running": False, **report.rollup}
+            for line in summary(shown):
+                ctx.stderr_line(line)
+        raise
     print_report(ctx, report, build_report(report, dry_run=False))
     return 0
+
+
+def _retention_cutoff(ctx: Context, now: Any) -> int:
+    """The sessions older than this are deleted by retention before the pass looks at anything."""
+    return epoch_ms(now) - ms(ctx.settings.retention.sessions)
+
+
+def _plan_rollup(ctx: Context, directory: str) -> dict[str, Any]:
+    """What the pass would do after the retention step (``--dry-run``: nothing is written, no
+    lease is taken). The sessions retention would delete are left out, as the real pass finds
+    them gone."""
+    # The plan is a lower bound: when retention deletes the owner of copied (counted 0) events it
+    # re-owns the copies (counted 1, retention.py) and the real pass then rolls them too.
+    rollup = ctx.settings.rollup
+    now = ctx.gateway.now()
+    counts = plan_pass(
+        ctx.gateway,
+        directory,
+        ctx.settings.transcript_roots,
+        after=rollup.after,
+        budget=rollup.budget,
+        now=now,
+        not_before_ms=_retention_cutoff(ctx, now),
+    )
+    return counts.document()
+
+
+def _rollup_pass(ctx: Context, store: Store, lease: Lease, report: Report) -> None:
+    """The rollup pass, right after session retention and under its lease (Counting rules 9). The
+    lease is renewed only until the budget plus ten minutes (a pass wedged in a file-system call
+    loses it and fails closed). A pass that fails after committing batches logs them (``complete``
+    false) and the failure wins (the checkpoint still runs, as for every other step)."""
+    rollup = ctx.settings.rollup
+    gateway = ctx.gateway
+    assert ctx.actor is not None
+    now = gateway.now()
+    counts = Counts()  # live: what the pass committed is known even when it raises
+    bound_lease(lease, gateway, rollup.budget)
+    try:
+        run_pass(
+            store,
+            lease,
+            gateway,
+            ctx.settings.transcript_roots,
+            after=rollup.after,
+            budget=rollup.budget,
+            now=now,
+            counts=counts,
+            not_before_ms=_retention_cutoff(ctx, now),
+        )
+    except BaseException:
+        with contextlib.suppress(errors.CliError, OSError, sqlite3.Error):
+            log_pass(store, ctx.actor, counts, complete=False)
+        raise
+    log_pass(store, ctx.actor, counts, complete=counts.complete)
+    report.rollup = counts.document()
 
 
 def _now(ctx: Context) -> Any:
@@ -169,6 +251,7 @@ def _apply(ctx: Context, store: Store, report: Report) -> None:
     def now_ms() -> int:
         return epoch_ms(gateway.now())
 
+    pass_error: Exception | None = None  # the failure of the rollup pass, raised after the rest
     lease = acquire(store, IngestTarget())
     if lease is None:
         report.warnings.append("ingest_busy")
@@ -176,6 +259,11 @@ def _apply(ctx: Context, store: Store, report: Report) -> None:
         try:
             with lease:
                 session_retention(store, lease, now_ms, settings, report)
+                if ctx.settings.rollup.enabled:
+                    try:
+                        _rollup_pass(ctx, store, lease, report)
+                    except Exception as exc:  # noqa: BLE001 - re-raised below, after the rest
+                        pass_error = exc
         finally:
             with contextlib.suppress(errors.CliError):
                 lease.release()
@@ -207,6 +295,8 @@ def _apply(ctx: Context, store: Store, report: Report) -> None:
         tables={name: report.tables[name] for name in PRUNE_TABLES},
         recovered=len(report.recoveries),
     )
+    if pass_error is not None:
+        raise pass_error  # the other steps ran; the run fails with the pass's error
 
 
 COMMANDS = (
