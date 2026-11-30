@@ -82,24 +82,26 @@ session-audit rollup --yes
 uv tool install 'session-audit[tui] @ git+https://github.com/agent-workflow-kit/session-audit'
 session-audit browse
 session-audit browse --tz America/New_York --include-self-improve
+session-audit browse --focus ra-abcd2345
 ```
 
 | Key | Does |
 |---|---|
 | `q`, `ctrl+c` | quit |
 | `?` | the keys and the command line that gives the current view |
-| `1`, `2`, `tab`, `shift+tab` | switch between the usage and sessions views |
-| `enter` | drill into the selected usage row, or open the selected session |
+| `1`, `2`, `3`, `tab`, `shift+tab` | switch between the usage, sessions and retros views |
+| `enter` | drill into the selected usage row, open the selected session or retro, or (in a retro, on a session ref line) open that session |
 | `escape`, `backspace` | back (the text filter, then a session, then the last drill) |
-| `j`, `k`, arrows, `g`, `G` | move |
+| `j`, `k`, arrows, `g`, `G` | move (in a retro they move a line cursor, marked `>`) |
 | `/` | filter the loaded rows by text (`escape` clears it) |
 | `b` | choose one or two usage dimensions, such as `project,model` or `label=team` |
 | `t` | cycle the usage window: 1d, 7d, 30d, 90d, all |
-| `s` | cycle the sessions sort |
+| `s` | cycle the sessions sort, or the retros state filter |
+| `R` | in a session, list the retros whose digest holds it |
 | `c` | clear the drill filters |
 | `r` | read again now |
 
-It writes nothing, starts no program and holds no connection to the store between reads. Every string from the store is shown as plain text with control characters made visible. It exits 2 `tui_missing` without the extra, `no_terminal` unless standard input and standard error are terminals (standard output may be redirected), and `terminal_unsupported` when `TERM` is unset or `dumb` or standard error is not UTF-8; `--json` is refused. Below 60x16 it shows only a size message. This release has the usage and sessions views; the retros view and `--focus` come later.
+It writes nothing, starts no program and holds no connection to the store between reads. Every string from the store is shown as plain text with control characters made visible. It exits 2 `tui_missing` without the extra, `no_terminal` unless standard input and standard error are terminals (standard output may be redirected), and `terminal_unsupported` when `TERM` is unset or `dumb` or standard error is not UTF-8; `--json` is refused. Below 60x16 it shows only a size message. `--focus ID` opens on one retro (`ra-` and at least 4 characters) or one session (a prefix of at least 8); unknown is exit 10, ambiguous exit 21, malformed exit 2. This release has no automatic refresh yet (`r` reads again).
 
 ## Retros
 

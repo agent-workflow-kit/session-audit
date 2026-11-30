@@ -27,4 +27,4 @@ session.flags: []
 session.harness: -
 session.records.agent_spawn.state: not_collected
 data 0 s old | last ingest: 2026-01-01T00:00:00Z
-q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions
+q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions  3 retros
