@@ -11,7 +11,8 @@ The checks run in a fixed order, and nothing of the store is read before them:
    imported (it is the one module that imports the toolkit; a failing import is ``tui_missing``),
    the installed toolkit is checked for the three private attributes the app relies on (exit 1,
    ``internal error (incompatible textual)``), the first view is read once (exit 12 and 20 as for
-   the read commands), the app is built and run with the signals in deferred mode.
+   the read commands), the app is built and run with the signals in deferred mode
+   (a second signal is ignored, never raised into the toolkit's event loop).
 """
 
 from __future__ import annotations
@@ -109,7 +110,11 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     app = BrowseApp(model, ctx)
     signals = ctx.interrupts
     try:
-        with signals.defer() if signals is not None else contextlib.nullcontext():
+        with (
+            signals.defer(force_on_second=False)
+            if signals is not None
+            else contextlib.nullcontext()
+        ):
             code = gateway.run_app(app)
     finally:
         app.finish()

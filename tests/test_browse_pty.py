@@ -200,15 +200,18 @@ def test_exported_columns_and_lines_do_not_override_the_real_terminal_size(
     session.restored()
 
 
-def test_a_second_signal_after_the_terminal_is_restored_keeps_the_first_exit_code(
+def test_a_second_signal_while_the_first_is_handled_is_ignored_and_keeps_the_first_exit_code(
     child: Callable[..., Child],
 ) -> None:
+    """Both signals are sent back to back, so the second one always arrives while the first is
+    being handled (the app notices the first within 0.2 s, and the handlers stay installed until
+    the command returns). It must neither hang the event loop nor print a traceback; a signal sent
+    after the handlers are gone would just kill the process with the default action, a race that
+    no test can pin down."""
     session = child()
     drawn(session)
     os.kill(session.pid, signal.SIGHUP)
-    session.read_until(ALTERNATE_OFF)  # the app has left the alternate screen
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(session.pid, signal.SIGTERM)
+    os.kill(session.pid, signal.SIGTERM)
     assert session.finish() == 129, session.output[-300:]
     session.restored()
 

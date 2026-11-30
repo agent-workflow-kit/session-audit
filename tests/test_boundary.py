@@ -61,8 +61,10 @@ FORBIDDEN_METHODS = frozenset(
         "touch",
     }
 )
-# Methods the gateway has under the same name: a call on ``gateway`` is the sanctioned route.
-GATEWAY_METHODS = frozenset({"write_text", "write_bytes", "mkdir", "touch"})
+# The one method the gateway has under a forbidden name: ``gateway.mkdir`` or ``<x>.gateway.mkdir``
+# (``self.gateway``, ``ctx.gateway``) is the sanctioned route; the gateway has no ``write_text``,
+# ``write_bytes`` or ``touch``, so a call to those on anything named ``gateway`` is still flagged.
+GATEWAY_METHODS = frozenset({"mkdir"})
 # Dotted names (after import aliases are resolved) that are forbidden to call or to import.
 FORBIDDEN_NAMES = frozenset(
     {
@@ -210,7 +212,7 @@ def violations(source: str, filename: str) -> list[str]:
             sanctioned = chain is not None and chain in SAFE_OPEN_USERS.get(filename, [])
             if (
                 chain is not None
-                and len(chain) >= 2
+                and len(chain) in (2, 3)
                 and chain[-2] == "gateway"
                 and chain[-1] in GATEWAY_METHODS
             ):
@@ -368,6 +370,12 @@ def test_the_gateway_itself_is_exempt(tmp_path: Path) -> None:
         "import signal\nsignal.signal(2, None)",
         "import signal\nsignal.setitimer(0, 1)",
         "import signal as s\ns.alarm(1)",
+        "def f(gateway):\n    gateway.write_text('p', 'x')",
+        "def f(gateway):\n    gateway.write_bytes('p', b'x')",
+        "def f(gateway):\n    gateway.touch('p')",
+        "class C:\n    def f(self):\n        self.gateway.write_text('p', 'x')",
+        "def f(a):\n    a.b.gateway.mkdir('d', 0o700)",
+        "def f(gateway):\n    gateway.fs.mkdir('d', 0o700)",
     ],
 )
 def test_each_way_around_the_gateway_is_caught(source: str) -> None:
@@ -384,7 +392,7 @@ def test_each_way_around_the_gateway_is_caught(source: str) -> None:
         "import json, re, hashlib, argparse, sys",
         "from . import gateway",
         "def f(gateway):\n    gateway.mkdir('d', 0o700)",
-        "class C:\n    def f(self):\n        self.gateway.write_text('p', 'x')",
+        "class C:\n    def f(self):\n        self.gateway.mkdir('d', 0o700)",
         "import os\nos.stat('s')\nos.path.exists('s')\nos.lstat('s')",
         "from pathlib import Path\nPath('s').exists()\nPath('s').is_dir()\nPath('s').stat()",
         "import shutil\nshutil.which('git')",

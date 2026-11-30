@@ -70,6 +70,7 @@ class Signals:
         self._count = 0
         self._deferred = False
         self._forced = False
+        self._force_on_second = True
         self._events: list[threading.Event] = []
 
     # -- what the code polls -------------------------------------------------------------------
@@ -97,14 +98,18 @@ class Signals:
     # -- modes ---------------------------------------------------------------------------------
 
     @contextlib.contextmanager
-    def defer(self) -> Iterator[None]:
-        """The deferred mode (see the module text) for the duration of the block."""
-        previous = self._deferred
+    def defer(self, *, force_on_second: bool = True) -> Iterator[None]:
+        """The deferred mode (see the module text) for the duration of the block. With
+        ``force_on_second=False`` a second signal does nothing instead of raising: for code that
+        runs an event loop (``browse``), where a raise from the handler can land inside the loop's
+        own callbacks and be logged and lost there, which leaves the loop waiting forever."""
+        previous = (self._deferred, self._force_on_second)
         self._deferred = True
+        self._force_on_second = force_on_second
         try:
             yield
         finally:
-            self._deferred = previous
+            self._deferred, self._force_on_second = previous
 
     @contextlib.contextmanager
     def watch(self, *, preset: bool = False) -> Iterator[threading.Event]:
@@ -141,7 +146,7 @@ class Signals:
             for event in list(self._events):
                 event.set()
             return
-        if self._deferred and not self._forced:
+        if self._deferred and self._force_on_second and not self._forced:
             self._forced = True
             raise Interrupted(self._first)
         # a later signal while the first one unwinds, or after a forced exit: nothing more to do

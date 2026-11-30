@@ -61,16 +61,41 @@ def start(ctx: Context, **kwargs: Any) -> tuple[Model, BrowseApp]:
     )
 
 
+def _idle(app: BrowseApp) -> bool:
+    """No read is in flight or running and the document shown answers the current query (a failed
+    read leaves the view marked stale, which also counts: nothing more is coming)."""
+    thread = app._thread  # noqa: SLF001
+    model = app.model
+    return (
+        (thread is None or not thread.is_alive())
+        and model._inflight is None  # noqa: SLF001
+        and (not model.loading() or model.stale_text() is not None)
+    )
+
+
 async def settle(app: BrowseApp, pilot: Pilot[None]) -> None:
-    """Wait until the worker thread's answer has been handled and the screen redrawn."""
-    for _ in range(200):
+    """Wait until the worker thread's answer has been handled (no ticket in flight, the view not
+    loading), then until the rendered screen is the same in two consecutive captures (the table
+    lays itself out after the data arrives, over more than one message). Both waits are bounded."""
+    for _ in range(500):
         await pilot.pause()
-        thread = app._thread  # noqa: SLF001
-        if (thread is None or not thread.is_alive()) and app.model._inflight is None:  # noqa: SLF001
-            await pilot.pause()
-            return
+        if _idle(app):
+            break
         await asyncio.sleep(0.01)
-    raise AssertionError("the read did not finish")
+    else:
+        raise AssertionError("the read did not finish")
+    previous = frame(app)
+    for _ in range(100):
+        await pilot.pause()
+        await asyncio.sleep(0.005)
+        current = frame(app)
+        if current == previous and _idle(app):
+            await pilot.pause()
+            if frame(app) == current:
+                return
+            current = frame(app)
+        previous = current
+    raise AssertionError("the screen did not settle")
 
 
 def drive[T](

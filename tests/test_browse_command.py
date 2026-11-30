@@ -312,7 +312,7 @@ def test_a_failing_import_is_tui_missing_before_any_store_read(
 
 
 def _owner(name: str) -> type:
-    """The class of ``App``'s MRO that defines ``name`` (``_close_messages_no_wait`` is inherited)."""
+    """The class of ``App``'s MRO that defines ``name``."""
     return next(cls for cls in textual.app.App.__mro__ if name in vars(cls))
 
 
