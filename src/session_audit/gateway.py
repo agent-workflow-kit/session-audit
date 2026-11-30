@@ -414,6 +414,12 @@ class Gateway(Protocol):
         is False: the rollup gate treats everything but a plain absence as present."""
         ...
 
+    def disk_free(self, path: str | os.PathLike[str]) -> int:
+        """Bytes a non-privileged process can still write on the file system that holds ``path``
+        (``statvfs``: ``f_bavail`` x ``f_frsize``). ``rollup --vacuum`` checks it before it
+        starts. Raises ``OSError`` when the file system cannot be asked."""
+        ...
+
     def list_dir(self, path: str | bytes | os.PathLike[str]) -> list[str]:
         """The entry names of a directory, sorted."""
         ...
@@ -1130,6 +1136,10 @@ class SystemGateway:
         except ValueError:  # an embedded NUL: not a plain absence
             return False
         return False
+
+    def disk_free(self, path: str | os.PathLike[str]) -> int:
+        info = os.statvfs(path)
+        return int(info.f_bavail) * int(info.f_frsize)
 
     def list_dir(self, path: str | bytes | os.PathLike[str]) -> list[str]:
         return sorted(os.listdir(Path(os.fsdecode(path))))

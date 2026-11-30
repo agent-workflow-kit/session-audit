@@ -824,9 +824,12 @@ def bound_lease(lease: Any, gateway: Gateway, budget: timedelta) -> None:
     lease.renew_until = gateway.monotonic() + budget.total_seconds() + RENEW_SLACK_SECONDS
 
 
-def log_pass(store: Store, actor: str, counts: Counts, *, complete: bool) -> None:
-    """Append the ``rollup`` log entry of a pass that rolled anything (never ``vacuumed`` here)."""
-    if counts.events_rolled or counts.rolled:
+def log_pass(
+    store: Store, actor: str, counts: Counts, *, complete: bool, vacuumed: bool = False
+) -> None:
+    """Append the ``rollup`` log entry of a pass that rolled anything or vacuumed (``prune``
+    never vacuums)."""
+    if counts.events_rolled or counts.rolled or vacuumed:
         store.log.append(
             actor,
             "rollup",
@@ -834,7 +837,7 @@ def log_pass(store: Store, actor: str, counts: Counts, *, complete: bool) -> Non
             sessions=counts.rolled,
             events=counts.events_rolled,
             rows=counts.rows,
-            vacuumed=False,
+            vacuumed=vacuumed,
         )
 
 

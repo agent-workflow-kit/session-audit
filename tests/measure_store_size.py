@@ -3,6 +3,10 @@ verification: store size). Not part of the default suite; run it by hand:
 
     uv run python -m tests.measure_store_size --files 120 --lines 5000 --dir <scratch-dir>
 
+With ``--rollup`` it then deletes the corpus, runs the ``ingest`` and ``rollup`` steps that let the
+gate pass, rolls everything up with ``rollup --vacuum`` and adds ``rollup_*`` keys: ``state.db``
+bytes after the vacuum and per rolled event, the rows written and the vacuum's report.
+
 It writes a corpus under ``<dir>/home/.claude/projects`` (every id and token count synthetic), runs
 the real ``ingest`` command in process with a private HOME, prints one JSON line (files, lines,
 events, corpus bytes, ``state.db`` bytes after a checkpoint, bytes per event, seconds, runs needed
@@ -25,6 +29,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 from session_audit.cli import main
 
@@ -61,7 +66,52 @@ def write_corpus(root: Path, files: int, lines: int) -> int:
     return total
 
 
-def run(files: int, lines: int, directory: Path, budget: str, keep: bool) -> dict[str, object]:
+def _cli_json(gateway: Any, *argv: str) -> dict[str, object]:
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        code = main([*argv, "--json"], gateway=gateway, stdin_is_tty=False)
+    if code != 0:
+        raise SystemExit(f"{argv[0]} exited {code}: {buffer.getvalue()[:300]}")
+    document: dict[str, object] = json.loads(buffer.getvalue())
+    return document
+
+
+def roll_up(gateway: Any, projects: Path, db: Path, events: int) -> dict[str, object]:
+    """Vanish the corpus, let the gate pass (mark, clean ingest) and roll everything up with
+    ``--vacuum``; the measurements of the result."""
+    for path in projects.glob("*/*.jsonl"):
+        path.unlink()
+    _cli_json(gateway, "ingest")  # lists nothing: every file is gone
+    _cli_json(gateway, "rollup", "--yes", "--after", "1d")  # marks them
+    _cli_json(gateway, "ingest")  # the clean ingest after the mark
+    report = _cli_json(gateway, "rollup", "--yes", "--after", "1d", "--vacuum")
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    left = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+    conn.close()
+    rolled = report["events"]["rolled"]  # type: ignore[index]
+    size = db.stat().st_size
+    return {
+        "rollup_complete": report["complete"],
+        "rollup_events_rolled": rolled,
+        "rollup_events_left": left,
+        "rollup_rows": report["rows"],
+        "rollup_vacuum": report["vacuum"],
+        "rollup_db_bytes": size,
+        "rollup_db_bytes_per_rolled_event": round(size / max(events, 1), 1),
+    }
+
+
+def run(
+    files: int,
+    lines: int,
+    directory: Path,
+    budget: str,
+    keep: bool,
+    rollup: bool = False,
+    gateway: Any = None,
+) -> dict[str, object]:
+    """``gateway`` None is the real one (a hand run); a test passes its own."""
     if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
         raise SystemExit(f"--dir {directory} exists and is not an empty directory; refusing it")
     home = directory / "home"
@@ -88,7 +138,7 @@ def run(files: int, lines: int, directory: Path, budget: str, keep: bool) -> dic
             runs += 1
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
-                code = main(["ingest", "--json", "--budget", budget], stdin_is_tty=False)
+                code = main(["ingest", "--json", "--budget", budget], gateway=gateway, stdin_is_tty=False)
             if code != 0:
                 raise SystemExit(f"ingest exited {code}: {buffer.getvalue()[:300]}")
             doc = json.loads(buffer.getvalue())
@@ -102,6 +152,7 @@ def run(files: int, lines: int, directory: Path, budget: str, keep: bool) -> dic
         counted = conn.execute("SELECT count(*) FROM events WHERE counted = 1").fetchone()[0]
         conn.close()
         size = db.stat().st_size
+        extra = roll_up(gateway, projects, db, events) if rollup else {}
         return {
             "files": files,
             "lines": files * lines,
@@ -115,6 +166,7 @@ def run(files: int, lines: int, directory: Path, budget: str, keep: bool) -> dic
             "runs": runs,
             "budget": budget,
             "complete": doc["complete"],
+            **extra,
         }
     finally:
         for key, value in saved.items():
@@ -135,8 +187,9 @@ def cli() -> None:
     parser.add_argument("--dir", type=Path, required=True)
     parser.add_argument("--budget", default="60m")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--rollup", action="store_true", help="roll everything up and vacuum")
     ns = parser.parse_args()
-    print(json.dumps(run(ns.files, ns.lines, ns.dir, ns.budget, ns.keep)))
+    print(json.dumps(run(ns.files, ns.lines, ns.dir, ns.budget, ns.keep, ns.rollup)))
 
 
 if __name__ == "__main__":

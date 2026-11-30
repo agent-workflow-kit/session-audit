@@ -19,8 +19,10 @@ The flow of a real run:
 ``--dry-run`` takes no lease, applies no migration, creates no store and writes nothing, not even
 the gate's ``gone_seq`` marks.
 
-``--vacuum`` (and ``Gateway.disk_free``) arrives with #45's last step; until then the flag is
-unknown and ``vacuum`` is always null.
+``--vacuum`` (``vacuum.py``): after a complete pass, still under the lease, ``VACUUM`` shrinks
+``state.db`` when its checks pass; the report's ``vacuum`` object says whether it ran and why not.
+It is null without the flag and in a dry run. A vacuum that fails does not make the pass
+incomplete: the committed rollup is logged with its own ``complete``.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from ..command import Command, Context
 from ..grammar import INGEST_BUDGET_MAX, RETENTION_MAX, GrammarError, parse_duration
 from ..lease import IngestTarget, acquire
 from ..log import timestamp_ms
+from ..vacuum import VacuumResult, skipped, vacuum
 from ..rollup import (  # noqa: F401  (RENEW_SLACK_SECONDS is re-exported)
     RENEW_SLACK_SECONDS,
     Counts,
@@ -62,6 +65,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--budget", metavar="DURATION", help="time budget of the pass (default rollup.budget)"
+    )
+    parser.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="after a complete pass, shrink state.db with VACUUM (needs free disk about equal "
+        "to the live data)",
     )
     a.add_dry_run(parser)
     a.add_yes(parser)
@@ -106,7 +115,12 @@ def _confirm(ctx: Context, after: timedelta) -> None:
 
 
 def build_report(
-    counts: Counts, *, dry_run: bool, already_running: bool, cutoff: str
+    counts: Counts,
+    *,
+    dry_run: bool,
+    already_running: bool,
+    cutoff: str,
+    vacuum_result: VacuumResult | None = None,
 ) -> dict[str, Any]:
     document = counts.document()
     if already_running:
@@ -121,7 +135,7 @@ def build_report(
         "waiting": document["waiting"],
         "events": document["events"],
         "rows": document["rows"],
-        "vacuum": None,
+        "vacuum": None if vacuum_result is None else vacuum_result.document(),
         "warnings": warnings,
     }
 
@@ -139,6 +153,14 @@ def summary(document: dict[str, Any]) -> list[str]:
         lines.append("rollup: not run, an ingest, prune or rollup holds the lease")
     elif not document["complete"]:
         lines.append(f"rollup: incomplete, {sessions['remaining']} sessions remaining")
+    result = document["vacuum"]
+    if result is not None and result["ran"]:
+        lines.append(
+            f"rollup: vacuum shrank state.db from {result['bytes_before']} to "
+            f"{result['bytes_after']} bytes"
+        )
+    elif result is not None:
+        lines.append(f"rollup: vacuum skipped ({result['reason']})")
     return lines
 
 
@@ -153,9 +175,11 @@ def print_report(ctx: Context, document: dict[str, Any]) -> None:
     ctx.say("\n".join(summary(document)))
 
 
-def _log(ctx: Context, store: Any, counts: Counts, *, complete: bool) -> None:
+def _log(
+    ctx: Context, store: Any, counts: Counts, *, complete: bool, vacuumed: bool = False
+) -> None:
     assert ctx.actor is not None
-    log_pass(store, ctx.actor, counts, complete=complete)
+    log_pass(store, ctx.actor, counts, complete=complete, vacuumed=vacuumed)
 
 
 def run(ctx: Context, args: argparse.Namespace) -> int:
@@ -177,10 +201,18 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     lease = acquire(store, IngestTarget())
     if lease is None:
         counts = Counts()
-        print_report(ctx, build_report(counts, dry_run=False, already_running=True, cutoff=cutoff))
+        result = skipped(store, "incomplete") if args.vacuum else None
+        print_report(
+            ctx,
+            build_report(
+                counts, dry_run=False, already_running=True, cutoff=cutoff, vacuum_result=result
+            ),
+        )
         return 0
     bound_lease(lease, ctx.gateway, budget)
     counts = Counts()  # live: what the pass committed is known even when it raises
+    result: VacuumResult | None = None
+    pass_done = False  # run_pass returned: a later failure (the vacuum) leaves it complete
     try:
         try:
             try:
@@ -195,21 +227,34 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
                         now=now,
                         counts=counts,
                     )
+                    pass_done = True
+                    if args.vacuum:
+                        result = (
+                            vacuum(store, lease) if counts.complete else skipped(store, "incomplete")
+                        )
             finally:
                 with contextlib.suppress(errors.CliError):
                     lease.release()
         except BaseException:
             # Committed batches are rolled for good: log them (complete false), the failure wins.
             with contextlib.suppress(errors.CliError, OSError, sqlite3.Error):
-                _log(ctx, store, counts, complete=False)
+                _log(ctx, store, counts, complete=pass_done and counts.complete)
             raise
-        _log(ctx, store, counts, complete=counts.complete)
+        _log(
+            ctx,
+            store,
+            counts,
+            complete=counts.complete,
+            vacuumed=result is not None and result.ran,
+        )
     except BaseException:
         # The deleted bytes should leave the disk even when a step failed; the failure wins.
         with contextlib.suppress(errors.CliError, sqlite3.Error):
             store.checkpoint()
         raise
-    document = build_report(counts, dry_run=False, already_running=False, cutoff=cutoff)
+    document = build_report(
+        counts, dry_run=False, already_running=False, cutoff=cutoff, vacuum_result=result
+    )
     try:
         store.checkpoint()
     except errors.CliError:

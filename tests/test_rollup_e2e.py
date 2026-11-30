@@ -351,7 +351,6 @@ def test_it_needs_confirmation_and_checks_its_flags(
     for flag, value in (("--after", "12h"), ("--after", "4000d"), ("--budget", "3601")):
         code, out, err = cli(gw, capsys, "rollup", "--json", "--yes", flag, value)
         assert code == 2 and json.loads(out)["error"]["details"]["field"] == flag
-    assert cli(gw, capsys, "rollup", "--vacuum", "--yes")[0] == 2  # not before the vacuum step
 
 
 def test_it_exits_0_already_running_when_the_lease_is_held(
