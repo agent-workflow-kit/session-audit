@@ -156,16 +156,22 @@ class AuditWriter:
     def __init__(self, gateway: Gateway, directory: str) -> None:
         self._gateway = gateway
         self._directory = directory
+        self._once = False
+        self._outcome_written = False
 
     def attempted(self, fields: Mapping[str, Any]) -> None:
         """Append the ``attempted`` record and sync it. Raises ``AuditFailed``."""
         self._append({**fields, "result": "attempted", "changed": None, "reason": None}, sync=True)
 
     def outcome(
-        self, fields: Mapping[str, Any], result: str, reason: str | None
+        self, fields: Mapping[str, Any], result: str, reason: str | None, *, once: bool = False
     ) -> AuditFailed | None:
         """Append an outcome record (``ok``, ``failed`` or ``unknown``). A failure is returned, not
-        raised: the publication already happened."""
+        raised: the publication already happened. With ``once`` a retry after a signal that landed
+        once the record was appended is a no-op."""
+        if once and self._outcome_written:
+            return None
+        self._once = once
         changed = {"ok": True, "failed": False}.get(result)
         try:
             self._append({**fields, "result": result, "changed": changed, "reason": reason})
@@ -190,6 +196,8 @@ class AuditWriter:
                 log = self._open(AUDIT_NAME, append=True)
                 try:
                     self._write(log, fields, sync)
+                    if self._once and fields.get("result") != "attempted":
+                        self._outcome_written = True  # set at once: a signal may land after it
                 finally:
                     log.close()
             finally:

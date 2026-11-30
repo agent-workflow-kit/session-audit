@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from ..command import Command
 from . import (
+    browse,
     cron,
     export,
     ingest,
@@ -45,6 +46,7 @@ MODULES = (
     export,
     validate,
     cron,
+    browse,
 )
 
 COMMANDS: tuple[Command, ...] = tuple(c for module in MODULES for c in module.COMMANDS)

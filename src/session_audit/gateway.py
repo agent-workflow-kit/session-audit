@@ -153,6 +153,26 @@ class FileContent:
     truncated: bool = False
 
 
+@dataclass(frozen=True)
+class TerminalInfo:
+    """What ``browse`` needs to know about the terminal before it starts a full-screen program:
+    ``term`` is ``$TERM`` (None when unset) and ``encoding`` the encoding of standard error (None
+    when it has none)."""
+
+    term: str | None
+    encoding: str | None
+
+
+class RunnableApp(Protocol):
+    """A full-screen program the gateway can run (the ``browse`` app): ``run`` returns when it
+    ends and ``return_code`` is the exit code it asked for (None for a plain exit)."""
+
+    @property
+    def return_code(self) -> int | None: ...
+
+    def run(self) -> object: ...
+
+
 class DirHandle(Protocol):
     """An open directory descriptor. Every name is a single path component in raw bytes and is
     looked up relative to the descriptor, never through a path, so a component swapped for a
@@ -349,6 +369,27 @@ class Gateway(Protocol):
         """Write ``text`` to stderr exactly as given and flush: no sanitizer, no line added. The
         caller has checked every character (``Context.stderr_raw``). ``OSError`` and ``ValueError``
         (a closed stream) pass through."""
+        ...
+
+    def terminal(self) -> TerminalInfo:
+        """``$TERM`` and the encoding of standard error (``browse``'s terminal check)."""
+        ...
+
+    def drop_env_prefix(self, prefix: str) -> list[str]:
+        """Remove every variable whose name starts with ``prefix`` from this process's environment
+        and return the names removed (never the values). ``browse`` drops ``TEXTUAL*`` before the
+        toolkit is imported."""
+        ...
+
+    def drop_env_names(self, names: tuple[str, ...]) -> list[str]:
+        """Remove the variables called exactly ``names`` from this process's environment and
+        return the names removed (never the values). ``browse`` drops ``COLUMNS`` and ``LINES``,
+        which would override the real size of the terminal."""
+        ...
+
+    def run_app(self, app: RunnableApp) -> int | None:
+        """Run a full-screen program on the terminal until it ends and return its exit code
+        (``app.return_code``)."""
         ...
 
     def process_start(self, pid: int) -> str | None:
@@ -1033,6 +1074,26 @@ class SystemGateway:
     def write_stderr(self, text: str) -> None:
         write_exact(sys.stderr, text)
         sys.stderr.flush()
+
+    def terminal(self) -> TerminalInfo:
+        encoding = getattr(sys.stderr, "encoding", None)
+        return TerminalInfo(os.environ.get("TERM"), encoding if isinstance(encoding, str) else None)
+
+    def drop_env_prefix(self, prefix: str) -> list[str]:
+        names = sorted(name for name in os.environ if name.startswith(prefix))
+        for name in names:
+            del os.environ[name]
+        return names
+
+    def drop_env_names(self, names: tuple[str, ...]) -> list[str]:
+        found = sorted(name for name in set(names) if name in os.environ)
+        for name in found:
+            del os.environ[name]
+        return found
+
+    def run_app(self, app: RunnableApp) -> int | None:
+        app.run()
+        return app.return_code
 
     def process_start(self, pid: int) -> str | None:
         if pid <= 0:

@@ -67,6 +67,7 @@ PRUNE_TABLES = (
     "retro_attempts",
     "retro_sessions",
     "retro_agents",
+    "retro_publications",
     "pruned_sessions",
     "rollups",
 )
@@ -122,6 +123,9 @@ class Report:
     warnings: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # skipped items, for stderr
     recoveries: list[str] = field(default_factory=list)  # retro ids housekeeping recovered
+    # the retros a planning run would delete (the apply form deletes them before the publication
+    # rule runs, so the plan must count their publication rows as gone too)
+    planned_retros: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -604,6 +608,7 @@ def _plan_page(
         tables["retros"] += 1
         skip.add(retro_id)
         page.append(retro_id)
+        report.planned_retros.add(retro_id)
     if page and _has_table(conn, "retro_attempts"):  # a read-only plan never applies migration 4400
         slots = ",".join("?" * len(page))
         tables["retro_attempts"] += conn.execute(
@@ -945,6 +950,56 @@ def retro_agents(
     with transaction() as tx:
         report.tables["retro_agents"] += tx.execute(
             f"DELETE FROM retro_agents WHERE {where}", (cutoff,)
+        ).rowcount
+
+
+_PUBLICATION_BASE = "state <> 'sending' AND created_at < ?"
+_PUBLICATION_KEPT = """
+state IN ('published', 'unknown')
+AND EXISTS (SELECT 1 FROM retros r WHERE r.id = retro_publications.retro_id)
+AND NOT EXISTS (
+  SELECT 1 FROM retro_publications n
+  WHERE n.retro_id = retro_publications.retro_id AND n.target = retro_publications.target
+    AND n.state IN ('published', 'unknown')
+    AND (n.created_at > retro_publications.created_at
+         OR (n.created_at = retro_publications.created_at AND n.id > retro_publications.id)))
+"""
+_PUBLICATION_REMOVABLE = f"{_PUBLICATION_BASE} AND NOT ({_PUBLICATION_KEPT})"
+
+
+def retro_publications(
+    conn: sqlite3.Connection,
+    transaction: Transaction | None,
+    now_ms: int,
+    report: Report,
+) -> None:
+    """Remove the ``retro_publications`` rows older than 400 days whose state is not ``sending``
+    (a dead ``sending`` row is the next ``retro publish``'s to resolve; a resolved one is a final
+    row like any), except the newest ``published`` or ``unknown`` row of each pair whose retro
+    still exists, so ``already`` and ``previous_unknown`` keep working (``transaction`` is None
+    for the planning form). Run after ``retro_agents``; ``audit.jsonl`` is never pruned."""
+    cutoff = now_ms - ms(RETRO_SESSION_MAX_AGE)
+    if transaction is None:
+        if not _has_table(conn, "retro_publications"):  # a plan never applies migration 4200
+            return
+        report.tables["retro_publications"] += conn.execute(
+            f"SELECT COUNT(*) FROM retro_publications WHERE {_PUBLICATION_REMOVABLE}", (cutoff,)
+        ).fetchone()[0]
+        # the rows kept only because their retro exists: gone when this plan deletes that retro
+        kept = conn.execute(
+            f"SELECT retro_id FROM retro_publications WHERE {_PUBLICATION_BASE} "  # noqa: S608
+            f"AND ({_PUBLICATION_KEPT})",
+            (cutoff,),
+        ).fetchall()
+        report.tables["retro_publications"] += sum(
+            1 for (retro_id,) in kept if retro_id in report.planned_retros
+        )
+        return
+    with transaction() as tx:
+        if not _has_table(tx, "retro_publications"):
+            return
+        report.tables["retro_publications"] += tx.execute(
+            f"DELETE FROM retro_publications WHERE {_PUBLICATION_REMOVABLE}", (cutoff,)
         ).rowcount
 
 

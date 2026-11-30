@@ -579,6 +579,11 @@ class Model:
 
     # -- the refresh policy -----------------------------------------------------------------------
 
+    def cancel(self) -> None:
+        """Ask the read that runs, if any, to stop (the app is ending)."""
+        if self._inflight is not None:
+            self._inflight.cancel.set()
+
     def force(self) -> None:
         """``r``: read now, whatever the rate limit says (after the read that runs, if one does)."""
         self._forced = True

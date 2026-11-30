@@ -1,11 +1,14 @@
 [project]
 name = "session-audit"
-version = "0.43.0"
+version = "0.44.0"
 description = "Analyze Claude session transcripts and outcomes: retros and usage analytics."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = ["pyyaml>=6", "pydantic>=2.7"]
+
+[project.optional-dependencies]
+tui = ["textual>=8.2,<9", "rich>=15,<16"]
 
 [project.scripts]
 session-audit = "session_audit.cli:main"
@@ -32,6 +35,8 @@ dev = [
     "rfc3339-validator>=0.1.4",
     "types-pyyaml>=6",
     "tzdata>=2024.1",
+    "textual>=8.2,<9",
+    "rich>=15,<16",
 ]
 
 [tool.ruff]

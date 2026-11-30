@@ -1,0 +1,30 @@
+session-audit browse | session | project=/a/b
+session.session_id: 33333333-3333-4333-8333-333333333333
+session.project: /a/b/c
+session.entrypoint: unknown
+session.version: -
+session.started_at: 2021-05-06T07:03:20Z
+session.ended_at: 2021-05-06T07:03:20Z
+session.active_seconds: -
+session.models[0]: model-b
+session.tokens.input: 1
+session.tokens.output: 20
+session.tokens.cache_read: 3
+session.tokens.cache_write: 0
+session.tokens.subagents: 0
+session.cost.reported_usd: -
+session.cost.estimated_usd: 0.0
+session.cost.unknown_tokens: 24
+session.tool_calls: 0
+session.tool_errors: 0
+session.denials: 0
+session.interruptions: 0
+session.agents: 0
+session.compactions: 0
+session.parse_errors: 0
+session.unknown_line_types: 0
+session.flags: []
+session.harness: -
+session.records.agent_spawn.state: not_collected
+data 0 s old | last ingest: 2026-01-01T00:00:00Z
+q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions

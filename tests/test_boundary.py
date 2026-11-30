@@ -47,7 +47,24 @@ SAFE_OPEN_USERS = {
     "commands/ingest.py": [["discovery", "open"]],
     "digest.py": [["self", "discovery", "open"]],
 }
-FORBIDDEN_METHODS = frozenset({"open", "read_text", "read_bytes", "iterdir", "glob", "rglob"})
+FORBIDDEN_METHODS = frozenset(
+    {
+        "open",
+        "read_text",
+        "read_bytes",
+        "iterdir",
+        "glob",
+        "rglob",
+        "write_text",
+        "write_bytes",
+        "mkdir",
+        "touch",
+    }
+)
+# The one method the gateway has under a forbidden name: ``gateway.mkdir`` or ``<x>.gateway.mkdir``
+# (``self.gateway``, ``ctx.gateway``) is the sanctioned route; the gateway has no ``write_text``,
+# ``write_bytes`` or ``touch``, so a call to those on anything named ``gateway`` is still flagged.
+GATEWAY_METHODS = frozenset({"mkdir"})
 # Dotted names (after import aliases are resolved) that are forbidden to call or to import.
 FORBIDDEN_NAMES = frozenset(
     {
@@ -194,6 +211,13 @@ def violations(source: str, filename: str) -> list[str]:
             # digest (which reads the stored bytes of a transcript through it).
             sanctioned = chain is not None and chain in SAFE_OPEN_USERS.get(filename, [])
             if (
+                chain is not None
+                and len(chain) in (2, 3)
+                and chain[-2] == "gateway"
+                and chain[-1] in GATEWAY_METHODS
+            ):
+                sanctioned = True
+            if (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr in FORBIDDEN_METHODS
                 and not sanctioned
@@ -260,6 +284,10 @@ def test_the_gateway_itself_is_exempt(tmp_path: Path) -> None:
         "from pathlib import Path\nPath('t.jsonl').read_text()",
         "from pathlib import Path\nPath('t.jsonl').read_bytes()",
         "from pathlib import Path\nlist(Path('.').iterdir())",
+        "from pathlib import Path\nPath('t').write_text('x')",
+        "from pathlib import Path\nPath('t').write_bytes(b'x')",
+        "from pathlib import Path\nPath('t').mkdir()",
+        "from pathlib import Path\nPath('t').touch()",
         "from pathlib import Path\nlist(Path('.').rglob('*.jsonl'))",
         "import os\nos.open('t', os.O_RDONLY)",
         "import os\nos.fdopen(3)",
@@ -342,6 +370,12 @@ def test_the_gateway_itself_is_exempt(tmp_path: Path) -> None:
         "import signal\nsignal.signal(2, None)",
         "import signal\nsignal.setitimer(0, 1)",
         "import signal as s\ns.alarm(1)",
+        "def f(gateway):\n    gateway.write_text('p', 'x')",
+        "def f(gateway):\n    gateway.write_bytes('p', b'x')",
+        "def f(gateway):\n    gateway.touch('p')",
+        "class C:\n    def f(self):\n        self.gateway.write_text('p', 'x')",
+        "def f(a):\n    a.b.gateway.mkdir('d', 0o700)",
+        "def f(gateway):\n    gateway.fs.mkdir('d', 0o700)",
     ],
 )
 def test_each_way_around_the_gateway_is_caught(source: str) -> None:
@@ -357,6 +391,8 @@ def test_each_way_around_the_gateway_is_caught(source: str) -> None:
         "from pathlib import Path\nPath('a') / 'b'",
         "import json, re, hashlib, argparse, sys",
         "from . import gateway",
+        "def f(gateway):\n    gateway.mkdir('d', 0o700)",
+        "class C:\n    def f(self):\n        self.gateway.mkdir('d', 0o700)",
         "import os\nos.stat('s')\nos.path.exists('s')\nos.lstat('s')",
         "from pathlib import Path\nPath('s').exists()\nPath('s').is_dir()\nPath('s').stat()",
         "import shutil\nshutil.which('git')",
@@ -399,3 +435,112 @@ def test_the_sanction_is_the_exact_chain_of_each_file(tmp_path: Path) -> None:
         "digest.py:3: .open() call",
         "digest.py:4: .open() call",
     ]
+
+
+# -- the toolkit (``browse``, #41) -------------------------------------------------------------
+
+TOOLKIT_PACKAGES = frozenset({"textual", "rich"})
+TOOLKIT_USER = "tui/app.py"
+# The one module that may import ``tui.app`` (the toolkit's only user), and only inside a function.
+LAZY_USERS = frozenset({"commands/browse.py"})
+
+
+def _imported(node: ast.AST) -> list[str]:
+    """The dotted modules an import statement names (a relative import is resolved against the
+    package: ``from ..tui import app`` is ``tui.app``)."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom):
+        base = node.module or ""
+        return [f"{base}.{alias.name}" if base else alias.name for alias in node.names] + [base]
+    return []
+
+
+def _inside_function(tree: ast.AST) -> set[int]:
+    inside: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            inside.update(id(child) for child in ast.walk(node))
+    return inside
+
+
+def toolkit_violations(source: str, filename: str) -> list[str]:
+    """Where ``source`` reaches the toolkit or the app module other than as allowed: ``textual``
+    and ``rich`` only in ``tui/app.py``; ``tui.app`` only in ``commands/browse.py``, inside a
+    function (so importing the CLI never imports the toolkit)."""
+    found: list[str] = []
+    tree = ast.parse(source, filename)
+    inside = _inside_function(tree)
+    for node in ast.walk(tree):
+        names = list(_imported(node))
+        if isinstance(node, ast.Call):
+            chain = _chain(node.func)
+            target = node.args[0] if node.args else None
+            if (
+                chain is not None
+                and chain[-1] in {"import_module", "__import__"}
+                and isinstance(target, ast.Constant)
+                and isinstance(target.value, str)
+            ):
+                names.append(target.value)
+        for name in names:
+            parts = name.split(".")
+            where = f"{filename}:{getattr(node, 'lineno', 0)}: imports {name}"
+            if parts[0] in TOOLKIT_PACKAGES and filename != TOOLKIT_USER:
+                found.append(where)
+            elif parts[-2:] == ["tui", "app"] or parts[:3] == ["session_audit", "tui", "app"]:
+                if filename not in LAZY_USERS or id(node) not in inside:
+                    found.append(where)
+    return found
+
+
+def test_only_the_app_module_imports_the_toolkit_and_only_browse_imports_the_app() -> None:
+    found: list[str] = []
+    for path in sorted(SOURCE_ROOT.rglob("*.py")):
+        name = path.relative_to(SOURCE_ROOT).as_posix()
+        found += toolkit_violations(path.read_text(encoding="utf-8"), name)
+    assert found == []
+    assert (
+        toolkit_violations("import textual.app\nfrom rich.text import Text\n", TOOLKIT_USER) == []
+    )
+    assert (SOURCE_ROOT / "tui" / "app.py").is_file()
+
+
+@pytest.mark.parametrize(
+    ("source", "filename"),
+    [
+        ("import textual", "cli.py"),
+        ("from textual.app import App", "browsemodel.py"),
+        ("import rich.text", "commands/usage.py"),
+        ("from rich import text", "tui/__init__.py"),
+        ("import importlib\nimportlib.import_module('textual.app')", "commands/browse.py"),
+        ("from .tui import app", "cli.py"),
+        ("from ..tui import app", "commands/usage.py"),
+        ("from ..tui.app import BrowseApp", "commands/browse.py"),  # at module level
+        ("import session_audit.tui.app", "commands/browse.py"),
+        ("from session_audit.tui.app import BrowseApp", "browsemodel.py"),
+        ("def f():\n    from ..tui.app import BrowseApp", "commands/usage.py"),
+        (
+            "def f():\n    import importlib\n    importlib.import_module('session_audit.tui.app')",
+            "cli.py",
+        ),
+    ],
+)
+def test_each_way_to_reach_the_toolkit_outside_its_module_is_caught(
+    source: str, filename: str
+) -> None:
+    assert toolkit_violations(source, filename), (source, filename)
+
+
+@pytest.mark.parametrize(
+    ("source", "filename"),
+    [
+        ("def run():\n    from ..tui.app import BrowseApp", "commands/browse.py"),
+        ("def run():\n    from ..tui import app", "commands/browse.py"),
+        ("import importlib.util\nimportlib.util.find_spec('textual')", "commands/browse.py"),
+        ("from importlib.util import find_spec\nfind_spec('textual')", "commands/browse.py"),
+        ("from .browsemodel import Model", "tui/app.py"),
+    ],
+)
+def test_the_lazy_import_and_the_probe_are_allowed(source: str, filename: str) -> None:
+    assert toolkit_violations(source, filename) == []

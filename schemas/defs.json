@@ -2629,6 +2629,11 @@
           "type": "integer",
           "minimum": 0
         },
+        "retro_publications": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Publication rows removed by their age (printed from the release that adds retro publish; a reader treats a missing key as 0)."
+        },
         "agent_records": {
           "type": "integer",
           "minimum": 0,
@@ -2750,7 +2755,10 @@
                 "session_blocked",
                 "session_needs_input",
                 "mode_unsupported",
-                "confirmation_required"
+                "confirmation_required",
+                "tui_missing",
+                "no_terminal",
+                "terminal_unsupported"
               ]
             },
             "retryable": {

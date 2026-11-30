@@ -587,6 +587,7 @@ def test_the_dry_run_reports_what_the_real_run_deletes_and_writes_nothing(
         "retro_attempts": 1,
         "retro_sessions": 1,
         "retro_agents": 0,
+        "retro_publications": 0,
         "pruned_sessions": 1,
         "rollups": 0,
     }

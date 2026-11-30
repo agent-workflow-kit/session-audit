@@ -255,10 +255,17 @@ VALID: list[list[str]] = [
     ["cron", "install"],
     ["cron", "install", "--ingest-every", "30m", "--dry-run"],
     ["cron", "uninstall", "--dry-run"],
+    ["browse"],
+    ["browse", "--tz", "America/New_York", "--include-self-improve"],
 ]
 
+# ``browse`` has no JSON form: it refuses ``--json`` (exit 2), so it is not run with it appended.
+NO_JSON = {"browse"}
 
-@pytest.mark.parametrize("argv", VALID, ids=lambda a: " ".join(a)[:70])
+
+@pytest.mark.parametrize(
+    "argv", [a for a in VALID if a[0] not in NO_JSON], ids=lambda a: " ".join(a)[:70]
+)
 def test_every_valid_command_line_reaches_its_run(
     argv: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -287,10 +294,25 @@ def test_every_command_of_the_interface_is_registered_once() -> None:
         ("validate",),
         ("cron", "install"),
         ("cron", "uninstall"),
+        ("browse",),
     }
     assert {tuple(a[: len(c.path)]) for a in VALID for c in COMMANDS if a[0] == c.path[0]} >= set(
         paths
     )
+
+
+@pytest.mark.parametrize("argv", [a for a in VALID if a[0] in NO_JSON], ids=" ".join)
+def test_browse_parses_its_flags_and_refuses_json(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    from session_audit.cli import _COMMAND_ATTR, build_parser
+
+    namespace = build_parser(COMMANDS, Output(lambda: None)).parse_args(argv)
+    assert getattr(namespace, _COMMAND_ATTR).path == ("browse",)
+    code, out, err = run(capsys, [*argv, "--json"], tty=True)
+    error = envelope(out)
+    assert (code, error["code"], error["details"]) == (2, "usage", {"field": "--json"})
+    assert CALLS == []  # refused before the command ran
 
 
 def test_actor_is_accepted_only_by_commands_that_change_the_store() -> None:

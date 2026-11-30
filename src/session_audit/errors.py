@@ -62,7 +62,14 @@ _HOOKS = {"pre-retro", "post-retro", "post-attention", "pre-publish", "post-publ
 
 # code -> the reasons it may carry (a code that is absent has none, except usage, below).
 REASONS: dict[str, set[str]] = {
-    "usage": {"mode_unsupported", "confirmation_required"},
+    "usage": {
+        "mode_unsupported",
+        "confirmation_required",
+        # browse (issue #41)
+        "tui_missing",
+        "no_terminal",
+        "terminal_unsupported",
+    },
     "refused": {
         "scope_too_large",
         "daily_limit",

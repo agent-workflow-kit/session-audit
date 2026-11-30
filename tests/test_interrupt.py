@@ -141,6 +141,30 @@ def test_a_deferring_command_gets_the_first_signal_as_a_flag_and_the_second_rais
     assert seen == [(True, signal.SIGINT), "unwinding"]
 
 
+def test_a_deferring_command_can_ignore_every_later_signal(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``defer(force_on_second=False)`` (``browse``): a raise from the handler can land inside the
+    event loop's own callbacks and be logged and lost there, so the second signal does nothing."""
+    seen: list[Any] = []
+
+    def work(ctx: Context, args: argparse.Namespace) -> int:
+        assert ctx.interrupts is not None
+        with ctx.interrupts.defer(force_on_second=False):
+            os.kill(os.getpid(), signal.SIGHUP)
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
+            seen.append((ctx.interrupts.pending, ctx.interrupts.first))
+        with ctx.interrupts.defer():  # the default is restored for the next block
+            assert ctx.interrupts.first == signal.SIGHUP
+            os.kill(os.getpid(), signal.SIGTERM)  # the first second-signal of this mode raises
+        seen.append("not reached")
+        return 0
+
+    assert run(capsys, ["w"], commands=(command(work),)) == (129, "", "")
+    assert seen == [(True, signal.SIGHUP)]
+
+
 def test_leaving_the_deferred_block_restores_the_raising_mode(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

@@ -72,7 +72,34 @@ session-audit rollup --yes
 - `rollup` replaces the per-event rows of sessions older than `rollup.after` (default 30 days) whose transcripts are all gone from disk with 15-minute totals; every number the tool prints stays the same, only a `usage --since`/`--until` bound inside a rolled-up 15-minute slot is rounded (and reported as `window_rounded`). The per-event rows cannot be restored from the store, so it asks for confirmation (`--yes` without a terminal); `--dry-run` shows what it would do and writes nothing.
 - `prune` applies the retention keys (`retention.*`) and the housekeeping of unfinished retros; it asks for no confirmation because it only applies configured policy.
 - With `harness.records` listing `agent-spawn` and/or `review-run`, `ingest` also copies those tools' ids, states, times, counts and costs, and `sessions`, `show`, `export sessions` and `usage --by review_repo|review_state` join them to sessions by recorded ids only. `prune` removes those rows by their own age (`retention.sessions`) and every row of a source you removed from the list; a full table (100,000 rows) frees up only that way. `validate` warns `records_unusable` when the last collection found a source missing, too old or failing, and `validate --probe` re-checks each listed source's `--version` (nothing else is started).
-- Every command takes `--json`. Times in `--since` and `--until` are an ISO time, a date, or a duration ago such as `7d`.
+- Every command except `browse` takes `--json`. Times in `--since` and `--until` are an ISO time, a date, or a duration ago such as `7d`.
+
+## Browsing in a terminal
+
+`browse` is a read-only terminal browser over the same documents the read commands print: usage drill-down by day, week, month, project, model and the other `usage` dimensions, the session list, and one session. It needs the optional `tui` extra (it adds Textual) and a terminal; no other command loads it.
+
+```bash
+uv tool install 'session-audit[tui] @ git+https://github.com/agent-workflow-kit/session-audit'
+session-audit browse
+session-audit browse --tz America/New_York --include-self-improve
+```
+
+| Key | Does |
+|---|---|
+| `q`, `ctrl+c` | quit |
+| `?` | the keys and the command line that gives the current view |
+| `1`, `2`, `tab`, `shift+tab` | switch between the usage and sessions views |
+| `enter` | drill into the selected usage row, or open the selected session |
+| `escape`, `backspace` | back (the text filter, then a session, then the last drill) |
+| `j`, `k`, arrows, `g`, `G` | move |
+| `/` | filter the loaded rows by text (`escape` clears it) |
+| `b` | choose one or two usage dimensions, such as `project,model` or `label=team` |
+| `t` | cycle the usage window: 1d, 7d, 30d, 90d, all |
+| `s` | cycle the sessions sort |
+| `c` | clear the drill filters |
+| `r` | read again now |
+
+It writes nothing, starts no program and holds no connection to the store between reads. Every string from the store is shown as plain text with control characters made visible. It exits 2 `tui_missing` without the extra, `no_terminal` unless standard input and standard error are terminals (standard output may be redirected), and `terminal_unsupported` when `TERM` is unset or `dumb` or standard error is not UTF-8; `--json` is refused. Below 60x16 it shows only a size message. This release has the usage and sessions views; the retros view and `--focus` come later.
 
 ## Retros
 
@@ -207,6 +234,7 @@ The id goes in argv as one argument and is never put in a shell string. `--budge
 - **`retro run` exits 12 `claude_session_missing` or `claude_session_too_old`**: install claude-session 0.45.2 or later. On Linux and WSL2 also install bubblewrap and socat; `validate --probe` reports `sandbox_unavailable`.
 - **`retro run` exits 20**: read `details.reason`: `scope_too_large`, `daily_limit`, `config_unsafe` (fix the config's ownership, or run on a terminal if you lowered `retro.sandbox`), `live_sessions_only`, `empty_scope`, `already_running`, `store_newer`.
 - **`retro resume` exits 20**: read `details.reason`. `in_use` (the retro's run is still live), `not_resumable` (a `done` or `canceled` retro, a non-final one, or an attempt that ran without a confirmed sandbox: use `retro run --again`), `resume_limit` (`retro.max_attempts`), `cleanup_pending` (an earlier session is not forgotten yet: run `prune`), `key_answered` and `already_running` (another retro has the key), `daily_limit`, and `digest_missing`, `digest_mismatch`, `format_changed` or `skill_changed` (the stored digest expired, was changed, or belongs to another release: use `retro run --again`).
+- **`browse` exits 2**: read `details.reason`. `tui_missing` (install the `tui` extra, see Browsing in a terminal), `no_terminal` (run it in a terminal), `terminal_unsupported` (set `TERM`, and a UTF-8 locale such as `LANG=C.UTF-8`).
 - **Exit 20 `store_newer`**: the store was written by a newer version; upgrade the tool.
 
 The exit codes and refusal reasons are in [`docs/interface.md`](docs/interface.md#exit-codes).
