@@ -493,6 +493,7 @@ class _Run:
                     self.ctx.settings.retention.log,
                     self.ctx.settings.transcript_roots,
                     self.ctx.settings.zone(),
+                    (),
                 )
                 report = retention.Report()
                 retention.expire_digests(

@@ -577,6 +577,8 @@ def test_the_dry_run_reports_what_the_real_run_deletes_and_writes_nothing(
         "events": 9,
         "files": 3,
         "harness_runs": 1,
+        "agent_records": 0,
+        "review_records": 0,
         "retros": 1,
         "digests": 2,
         "log_entries": 1,

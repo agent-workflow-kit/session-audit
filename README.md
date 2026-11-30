@@ -68,6 +68,7 @@ session-audit prune
 - `usage --by` takes at most two dimensions: `day`, `week`, `month`, `project`, `model`, `kind`, `entrypoint`, `tool`, `session`, `label=<key>`.
 - `export` prints JSON lines for `sessions`, `usage` or `retros`.
 - `prune` applies the retention keys (`retention.*`) and the housekeeping of unfinished retros; it asks for no confirmation because it only applies configured policy.
+- With `harness.records` listing `agent-spawn` and/or `review-run`, `ingest` also copies those tools' ids, states, times, counts and costs, and `sessions`, `show`, `export sessions` and `usage --by review_repo|review_state` join them to sessions by recorded ids only. `prune` removes those rows by their own age (`retention.sessions`) and every row of a source you removed from the list; a full table (100,000 rows) frees up only that way. `validate` warns `records_unusable` when the last collection found a source missing, too old or failing, and `validate --probe` re-checks each listed source's `--version` (nothing else is started).
 - Every command takes `--json`. Times in `--since` and `--until` are an ISO time, a date, or a duration ago such as `7d`.
 
 ## Retros

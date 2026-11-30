@@ -20,7 +20,7 @@ DAY = timedelta(days=1)
 
 
 def settings(sessions: timedelta = 400 * DAY) -> Settings:
-    return Settings(sessions, 180 * DAY, 7 * DAY, 90 * DAY, (), ZoneInfo("UTC"))
+    return Settings(sessions, 180 * DAY, 7 * DAY, 90 * DAY, (), ZoneInfo("UTC"), ())
 
 
 @pytest.fixture

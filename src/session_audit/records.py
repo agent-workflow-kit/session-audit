@@ -1011,8 +1011,8 @@ class _Collection:
                 budget_ended = True
                 break
             if rows >= ROW_CAP and entry.agent_id not in stored:
-                # todo(#43): a capped table recovers only as rows age out; PR 5 owns the
-                # remediation (prune by source and age). No show: its upsert would be refused.
+                # No show: its upsert would be refused. A capped table recovers only as ``prune``
+                # removes rows past retention (``retention.record_rows``); nothing is evicted here.
                 self.capped = True
             else:
                 rows += self.fetch(entry, allow_new=rows < ROW_CAP)
@@ -1149,7 +1149,7 @@ class _ReviewCollection(_Collection):
             ):
                 self.counts.errors += 1
             elif verdict is Upsert.INSERTED and rows >= ROW_CAP:
-                # todo(#43): a capped table recovers only as rows age out (PR 5, prune).
+                # Recovers only as ``prune`` removes rows past retention; nothing is evicted here.
                 self.capped = True
             elif verdict is not Upsert.UNCHANGED:
                 conn.execute(_REVIEW_UPSERT, record.values())

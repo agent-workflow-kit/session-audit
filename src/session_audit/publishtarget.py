@@ -11,20 +11,33 @@ gateway, ``lstat`` and descriptor walks only, never a path that is followed blin
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import hashlib
+import json
 import os
+import re
 import stat as statmod
+import threading
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
-from .gateway import DirHandle, Gateway
+from .gateway import CallStatus, DirHandle, Gateway
+from .grammar import is_publication_id
 
 __all__ = [
+    "COMMAND_STDOUT_LIMIT",
     "TARGET_UNSAFE",
+    "SendResult",
     "check_command",
     "check_directory",
     "open_directory",
     "probe_directory",
     "refused_directories",
+    "resolve_file",
+    "send_command",
+    "send_file",
 ]
 
 TARGET_UNSAFE = "target_unsafe"
@@ -273,3 +286,300 @@ def probe_directory(gateway: Gateway, path: str, refused: Sequence[str], home: s
                 outcome = TARGET_UNSAFE  # a stray probe file is a hazard, whatever came before
         handle.close()
     return outcome
+
+
+# --- sending (P17; interface, Retro publish, Targets) -------------------------------------------
+
+COMMAND_STDOUT_LIMIT = 64 * 1024  # the command's stdout and stderr are read to this many bytes
+STDERR_SHOWN = 4096
+_REF = re.compile(r"[A-Za-z0-9._~:/?#@!$&'()*+,;=%\[\]-]{1,512}", re.ASCII)
+_RETRO_ID = re.compile(r"ra-[a-z2-7]{8}", re.ASCII)
+_MAX_JSON_DEPTH = 4
+_EX_TEMPFAIL = 75
+_WRITE_CHUNK = 1 << 16
+
+
+@dataclass(frozen=True)
+class SendResult:
+    """What a send decided: the final ``state`` (``published``, ``failed`` or ``unknown``), its
+    ``reason`` token (None for published), the command's ``ref`` (grammar-checked, or None), the
+    closed ``warnings`` (``publish_ref_ignored``), stderr ``notes`` (tool text) and the command's
+    stderr (untrusted: shown sanitized and only with ``--verbose``)."""
+
+    state: str
+    reason: str | None = None
+    ref: str | None = None
+    warnings: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    stderr: str = ""
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError("duplicate key")
+        found[key] = value
+    return found
+
+
+def _refuse_constant(_name: str) -> Any:
+    raise ValueError("NaN and infinity are not JSON")
+
+
+def _depth(value: object) -> int:
+    if isinstance(value, dict):
+        return 1 + max((_depth(v) for v in value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max((_depth(v) for v in value), default=0)
+    return 0
+
+
+def parse_ref(stdout: str) -> tuple[str | None, bool]:
+    """``(ref, ignored)`` from a command's stdout: empty is ``(None, False)``; one strict JSON
+    object (no duplicate keys, no NaN, depth at most 4) with an optional ``ref`` string of the ref
+    grammar gives it; anything else is ``(None, True)`` (the publication stays published)."""
+    if not stdout.strip():
+        return None, False
+    try:
+        document = json.loads(
+            stdout, object_pairs_hook=_no_duplicates, parse_constant=_refuse_constant
+        )
+    except (ValueError, RecursionError):
+        return None, True
+    if not isinstance(document, dict) or _depth(document) > _MAX_JSON_DEPTH:
+        return None, True
+    if "ref" not in document:
+        return None, False
+    ref = document["ref"]
+    if not isinstance(ref, str) or not _REF.fullmatch(ref):
+        return None, True
+    return ref, False
+
+
+def send_command(
+    gateway: Gateway,
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    payload: bytes,
+    env: Mapping[str, str],
+    cancel: threading.Event | None = None,
+) -> SendResult:
+    """Run the configured command: ``argv`` exactly as configured (never a shell), the payload on
+    stdin, ``env`` as the whole environment, ``cwd`` ``/``, umask 077, its own process group ended
+    at the timeout, on the output cap and after the leader exits. Maps the outcome to the states
+    of Idempotency: exit 0 with every payload byte written and stdin closed cleanly is published;
+    exit 0 otherwise is ``unknown/stdin_incomplete``; exit 75 is ``failed/not_sent``; a program
+    that never ran is ``failed/spawn_failed``; any other exit, a timeout, a signal and the stdout
+    cap are unknown."""
+    result = gateway.run(
+        list(argv),
+        timeout=timeout,
+        stdin=payload.decode("ascii"),
+        env=dict(env),
+        cwd="/",
+        stdout_limit=COMMAND_STDOUT_LIMIT,
+        cancel=cancel,
+        reap_group=True,
+        umask=0o077,
+    )
+    shown = result.stderr[:STDERR_SHOWN]
+    notes: tuple[str, ...] = ()
+    if result.reaped:
+        notes = (f"{result.reaped} process(es) the command left in its group were ended",)
+    if result.status is CallStatus.SPAWN_FAILED:
+        return SendResult("failed", "spawn_failed", notes=notes)
+    if result.status is CallStatus.TIMEOUT:
+        interrupted = cancel is not None and cancel.is_set()
+        return SendResult(
+            "unknown",
+            "interrupted" if interrupted else "command_timeout",
+            notes=notes,
+            stderr=shown,
+        )
+    if result.status is CallStatus.OUTPUT_LIMIT:
+        return SendResult("unknown", "output_limit", notes=notes, stderr=shown)
+    if result.status is CallStatus.SIGNALED:
+        return SendResult("unknown", "command_signaled", notes=notes, stderr=shown)
+    if result.returncode == _EX_TEMPFAIL:
+        return SendResult("failed", "not_sent", notes=notes, stderr=shown)
+    if result.returncode != 0:
+        return SendResult("unknown", "command_failed", notes=notes, stderr=shown)
+    if not result.stdin_complete:
+        return SendResult("unknown", "stdin_incomplete", notes=notes, stderr=shown)
+    ref, ignored = parse_ref(result.stdout)
+    return SendResult(
+        "published",
+        ref=ref,
+        warnings=("publish_ref_ignored",) if ignored else (),
+        notes=notes,
+        stderr=shown,
+    )
+
+
+def note_names(retro_id: str, publication_id: str) -> tuple[bytes, bytes]:
+    """``(temporary, final)`` names of a note, after both ids are checked against their grammars
+    (a path is never built from anything else)."""
+    if not _RETRO_ID.fullmatch(retro_id) or not is_publication_id(publication_id):
+        raise ValueError("a note name is built from a retro id and a publication id only")
+    return f".{publication_id}.tmp".encode("ascii"), f"{retro_id}-{publication_id}.md".encode(
+        "ascii"
+    )
+
+
+def _matches(gateway: Gateway, handle: DirHandle, name: bytes, payload: bytes) -> bool:
+    """Whether ``name`` is a regular file of the user whose size and SHA-256 equal ``payload``."""
+    try:
+        info = handle.lstat(name)
+        if not statmod.S_ISREG(info.st_mode) or info.st_uid != gateway.uid():
+            return False
+        if info.st_size != len(payload):
+            return False
+        reader = handle.open_file(name)
+    except OSError:
+        return False
+    try:
+        gateway.set_blocking(reader)
+        data = reader.read(len(payload) + 1)
+    except OSError:
+        return False
+    finally:
+        reader.close()
+    return data == payload
+
+
+def _write_all(writer: Any, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        written = writer.write(view[:_WRITE_CHUNK])
+        if not written:
+            raise OSError(errno.EIO, "short write")
+        view = view[written:]
+
+
+def _unlink(handle: DirHandle, name: bytes) -> bool:
+    try:
+        handle.unlink(name)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def send_file(
+    gateway: Gateway, handle: DirHandle, retro_id: str, publication_id: str, payload: bytes
+) -> SendResult:
+    """Write the note through the directory descriptor: a temporary name created exclusively
+    (``O_EXCL | O_NOFOLLOW``, mode 0600), the payload written in full and synced, then a hard link
+    to the final name, which never replaces (``EEXIST`` is ``failed/target_exists``; a refusal of
+    hard links is ``failed/link_unsupported``, never a rename). After the link the publication is
+    published; a failed unlink or sync is only a note."""
+    temporary, final = note_names(retro_id, publication_id)
+    try:
+        writer = handle.create_exclusive(temporary, 0o600)
+    except OSError:
+        return SendResult("failed", "write_failed")  # not ours: nothing to remove
+    try:
+        return _write_note(gateway, handle, writer, temporary, final, payload)
+    except BaseException:
+        # A signal (or anything else) mid-send: the temporary name this call created holds the
+        # payload and is removed, never left behind. A note already linked stays (the caller ends
+        # the row ``unknown``, the safe direction).
+        with contextlib.suppress(Exception):
+            writer.close()
+        with contextlib.suppress(Exception):
+            _unlink(handle, temporary)
+        raise
+
+
+def _write_note(
+    gateway: Gateway,
+    handle: DirHandle,
+    writer: Any,
+    temporary: bytes,
+    final: bytes,
+    payload: bytes,
+) -> SendResult:
+    try:
+        _write_all(writer, payload)
+        gateway.fsync_file(writer)
+    except (OSError, ValueError):
+        writer.close()
+        _unlink(handle, temporary)
+        return SendResult("failed", "write_failed")
+    try:
+        writer.close()
+    except OSError:
+        _unlink(handle, temporary)
+        return SendResult("failed", "write_failed")
+    try:
+        handle.link(temporary, final)
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            _unlink(handle, temporary)
+            return SendResult("failed", "target_exists")
+        if exc.errno in _LINK_REFUSED:
+            _unlink(handle, temporary)
+            return SendResult("failed", "link_unsupported")
+        landed = _matches(gateway, handle, final, payload)
+        _unlink(handle, temporary)
+        if landed:
+            return SendResult("published")
+        return SendResult("failed", "write_failed")
+    notes: list[str] = []
+    if not _unlink(handle, temporary):
+        notes.append("the temporary note name could not be removed")
+    try:
+        handle.fsync()
+    except OSError:
+        notes.append("the note directory could not be synced")
+    return SendResult("published", notes=tuple(notes))
+
+
+def resolve_file(
+    gateway: Gateway,
+    handle: DirHandle,
+    retro_id: str,
+    publication_id: str,
+    payload_sha256: str,
+    payload_bytes: int,
+) -> tuple[str, str | None, bool]:
+    """Look at the note of a dead ``sending`` file row, outside the write lock: ``(state, reason,
+    unlinked)``. ``published`` when ``<retro_id>-<id>.md`` is a regular file of the user whose size
+    and SHA-256 equal the row's, ``failed/runner_lost`` when no entry has that name, else
+    ``unknown/runner_lost``. The row's stale temporary name is unlinked (``unlinked`` is False when
+    that failed: the caller prints a warning)."""
+    temporary, final = note_names(retro_id, publication_id)
+    state: tuple[str, str | None]
+    try:
+        info = handle.lstat(final)
+    except FileNotFoundError:
+        state = ("failed", "runner_lost")
+    except OSError:
+        state = ("unknown", "runner_lost")
+    else:
+        same = (
+            statmod.S_ISREG(info.st_mode)
+            and info.st_uid == gateway.uid()
+            and info.st_size == payload_bytes
+            and _digest(gateway, handle, final, payload_bytes) == payload_sha256
+        )
+        state = ("published", None) if same else ("unknown", "runner_lost")
+    return state[0], state[1], _unlink(handle, temporary)
+
+
+def _digest(gateway: Gateway, handle: DirHandle, name: bytes, size: int) -> str | None:
+    try:
+        reader = handle.open_file(name)
+    except OSError:
+        return None
+    try:
+        gateway.set_blocking(reader)
+        data = reader.read(size + 1)
+    except OSError:
+        return None
+    finally:
+        reader.close()
+    return hashlib.sha256(data).hexdigest()

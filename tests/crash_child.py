@@ -34,7 +34,7 @@ def main(state_dir: str, mode: str) -> int:
 
         retention.delete_session_batch = paused  # type: ignore[assignment]
     day = timedelta(days=1)
-    settings = Settings(400 * day, 180 * day, 7 * day, 90 * day, (), ZoneInfo("UTC"))
+    settings = Settings(400 * day, 180 * day, 7 * day, 90 * day, (), ZoneInfo("UTC"), ())
     retention.session_retention(
         store, lease, lambda: epoch_ms(gateway.now()), settings, Report(), batch=50
     )

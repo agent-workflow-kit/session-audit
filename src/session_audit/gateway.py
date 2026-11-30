@@ -27,7 +27,9 @@ child's group, instead of the gateway's), ``on_start`` (called with the exact ch
 the spawn) and ``cancel`` (an event that ends the call like a timeout when it is set). With
 ``reap_group`` (issue #42, ``retro publish``) the whole group is ended after the leader exits on
 its own, as for ``run_hook``; the result's ``stdin_complete`` says whether every byte of ``stdin``
-was written and the pipe closed cleanly.
+was written and the pipe closed cleanly, and ``reaped`` counts the group members that were still
+alive when the leader exited and were ended. ``umask`` sets the child's umask (in the child only:
+the tool's own is untouched).
 
 ``spawn`` starts the same kind of child but does not wait: it returns a ``ProcessHandle`` (pid,
 ``wait`` with a timeout, ``signal``, ``end_group``, ``result``). The handle keeps draining the
@@ -119,6 +121,11 @@ class CallResult:
     # it, and a child that exits before the first write may race into a broken pipe (the safe
     # direction: not complete).
     stdin_complete: bool = True
+    # With ``reap_group``: how many processes were still alive in the child's group when its
+    # leader had exited on its own (they were ended). 0 otherwise, and 0 where the member list is
+    # unavailable (no ``/proc``, as on macOS): the stderr note "N process(es) were ended" is then
+    # omitted although the group was ended.
+    reaped: int = 0
 
     @property
     def exited(self) -> bool:
@@ -270,6 +277,7 @@ class Gateway(Protocol):
         on_start: Callable[[int], None] | None = None,
         cancel: threading.Event | None = None,
         reap_group: bool = False,
+        umask: int | None = None,
     ) -> CallResult: ...
 
     def spawn(
@@ -382,6 +390,11 @@ class Gateway(Protocol):
 
     def fstat(self, handle: BinaryIO) -> os.stat_result:
         """``fstat`` of an open file: the authority on what was opened."""
+        ...
+
+    def pread(self, handle: BinaryIO, size: int, offset: int) -> bytes:
+        """``pread`` on an open file: up to ``size`` bytes at ``offset``, the file position
+        untouched."""
         ...
 
     def set_blocking(self, handle: BinaryIO) -> None:
@@ -662,6 +675,7 @@ class SystemGateway:
         on_start: Callable[[int], None] | None = None,
         cancel: threading.Event | None = None,
         reap_group: bool = False,
+        umask: int | None = None,
     ) -> CallResult:
         return self._run(
             argv,
@@ -674,6 +688,7 @@ class SystemGateway:
             on_start=on_start,
             cancel=cancel,
             reap_group=reap_group,
+            umask=umask,
         )
 
     def spawn(
@@ -745,6 +760,7 @@ class SystemGateway:
         cancel: threading.Event | None = None,
         kill_grace: float | None = None,
         on_start: Callable[[int], None] | None = None,
+        umask: int | None = None,
     ) -> CallResult:
         """``run``; with ``escape`` the bytes that are not UTF-8 survive a round trip: output is
         decoded and stdin encoded with ``surrogateescape`` (the crontab, which holds the user's
@@ -768,6 +784,7 @@ class SystemGateway:
                 process_group=0,  # the child leads its own process group (pgid == pid)
                 close_fds=True,
                 preexec_fn=_spawn_preexec(),
+                umask=-1 if umask is None else umask,  # set in the child only, thread-safe
             )
         except OSError as exc:
             return CallResult(
@@ -861,9 +878,12 @@ class SystemGateway:
                     stdin_complete=not pending and not broken,
                 )
             complete = not pending and not broken
+            left = 0
             if reap_group:
                 # The leader exited on its own: whatever it left in its group is ended now.
                 ended = True
+                members = _group_member_states(popen.pid, self._proc) or []
+                left = sum(1 for state in members if state not in ("Z", "X"))
                 self._end_group(popen, kill_grace)
             code = popen.returncode
             text = _text(out[:stdout_limit], escape), _text(err[:stdout_limit])
@@ -874,6 +894,7 @@ class SystemGateway:
                     stderr=text[1],
                     detail=_detail(CallStatus.OUTPUT_LIMIT, timeout, stdout_limit),
                     stdin_complete=complete,
+                    reaped=left,
                 )
             if code < 0:
                 return CallResult(
@@ -882,8 +903,11 @@ class SystemGateway:
                     stderr=text[1],
                     signal=-code,
                     stdin_complete=complete,
+                    reaped=left,
                 )
-            return CallResult(CallStatus.EXITED, code, text[0], text[1], stdin_complete=complete)
+            return CallResult(
+                CallStatus.EXITED, code, text[0], text[1], stdin_complete=complete, reaped=left
+            )
         finally:
             selector.close()
             for stream in (popen.stdin, popen.stdout, popen.stderr):
@@ -1065,6 +1089,9 @@ class SystemGateway:
 
     def fstat(self, handle: BinaryIO) -> os.stat_result:
         return os.fstat(handle.fileno())
+
+    def pread(self, handle: BinaryIO, size: int, offset: int) -> bytes:
+        return os.pread(handle.fileno(), size, offset)
 
     def set_blocking(self, handle: BinaryIO) -> None:
         os.set_blocking(handle.fileno(), True)
