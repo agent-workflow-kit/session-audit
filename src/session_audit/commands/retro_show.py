@@ -9,16 +9,14 @@ tool's constants (model text, the digest, names, labels) goes through the saniti
 from __future__ import annotations
 
 import argparse
-import sqlite3
 from typing import Any
 
 from .. import errors
 from ..command import Command, Context
 from ..grammar import GrammarError, parse_retro_prefix
+from ..readdocs import RetroShowRequest, retro_show_document
 from ..retrofiles import read_digest
-from ..retroquery import resolve_retro, with_superseded
-from ..retroview import load_retro
-from ..sessionquery import one_line, put, read_store
+from ..sessionquery import one_line, put
 from ..textsafe import decode_utf8
 
 
@@ -34,27 +32,8 @@ def check(ctx: Context, args: argparse.Namespace) -> None:
         raise errors.from_grammar(exc) from None
 
 
-def not_fit(retro_id: str) -> errors.CliError:
-    return errors.CliError(
-        "not_found",
-        "the stored retro does not fit the documented layout",
-        details={"id": retro_id},
-    )
-
-
 def run(ctx: Context, args: argparse.Namespace) -> int:
-    def read(conn: sqlite3.Connection | None) -> dict[str, Any]:
-        try:
-            retro_id = resolve_retro(conn, args.retro_id)
-        except GrammarError as exc:
-            raise errors.from_grammar(exc) from None
-        assert conn is not None
-        found = load_retro(conn, retro_id)
-        if found is None:
-            raise not_fit(retro_id)
-        return with_superseded(conn, found)
-
-    retro = read_store(ctx, read)
+    retro, _extras = retro_show_document(ctx, RetroShowRequest(args.retro_id))
     digest: str | None = None
     if args.digest:
         raw = read_digest(ctx.gateway, ctx.state_path(), retro["id"])

@@ -1,0 +1,6 @@
+by session
+22222222-2222-4222-8222-222222222222  1 session  162 tokens  est $0.00 reported - +162 unpriced  calls 0 errors 0 denials 0
+1 row (more matched; raise --limit)
+total  3 sessions  216 tokens  est $0.00 reported - +216 unpriced  calls 1 errors 1 denials 0
+last ingest: 2026-01-01T00:00:00Z
+--- stderr ---

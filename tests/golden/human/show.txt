@@ -1,0 +1,16 @@
+session 11111111-1111-4111-8111-111111111111
+project: /a/b
+entrypoint: interactive  version: 1.0
+started: 2021-05-06T07:00:00Z  ended: 2021-05-06T07:00:03Z
+models: model-a, model-b
+tokens: input 1 output 15 cache_read 3 cache_write 0 subagents 11
+cost: $0.00 (estimated)
+tool calls 1  errors 1  denials 0  interruptions 0
+agents: 1
+  x1  Explore  11 tokens
+usage rows: 3
+  2021-05-06  main  model-a  19 tokens
+  2021-05-06  main  -  0 tokens
+  2021-05-06  x1  model-b  11 tokens
+last ingest: 2026-01-01T00:00:00Z
+--- stderr ---
