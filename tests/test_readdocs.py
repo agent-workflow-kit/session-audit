@@ -109,7 +109,7 @@ def same(document: dict[str, Any]) -> dict[str, Any]:
         lambda: readdocs.RetroListRequest(ListFilters(skill="bare")),
         lambda: readdocs.RetroListRequest(ListFilters(since_ms=2**70)),
         lambda: readdocs.RetroListRequest(ListFilters(since_ms=2**63)),
-        lambda: readdocs.RetroListRequest(ListFilters(since_ms=-1)),
+        lambda: readdocs.RetroListRequest(ListFilters(since_ms=-(2**63) - 1)),
         lambda: readdocs.RetroListRequest(ListFilters(since_ms=True)),  # type: ignore[arg-type]
         lambda: readdocs.RetroListRequest(ListFilters(since_ms="5")),  # type: ignore[arg-type]
         lambda: readdocs.RetroListRequest(ListFilters(session_id="bogus")),
@@ -119,12 +119,20 @@ def same(document: dict[str, Any]) -> dict[str, Any]:
         lambda: readdocs.RetroListRequest(limit=5000),
         lambda: readdocs.RetroListRequest(session="1234"),
         lambda: readdocs.RetroListRequest(ListFilters(session_id=S1), session=S2),
+        lambda: readdocs.SessionsRequest(Filters(labels=(5,))),  # type: ignore[arg-type]
+        lambda: readdocs.SessionsRequest(Filters(labels=("ab",))),  # type: ignore[arg-type]
     ],
 )
 def test_a_request_the_cli_would_refuse_is_a_usage_error(build: Any) -> None:
     with pytest.raises(CliError) as caught:
         build()
     assert caught.value.exit_code == 2
+
+
+def test_a_retro_list_request_accepts_a_pre_1970_since() -> None:
+    since_ms = -315619200000  # 1960-01-01
+    request = readdocs.RetroListRequest(ListFilters(since_ms=since_ms))
+    assert request.filters.since_ms == since_ms
 
 
 @pytest.mark.parametrize(

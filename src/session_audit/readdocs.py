@@ -153,7 +153,11 @@ def check_session_filters(filters: Filters) -> None:
     if filters.entrypoint is not None and filters.entrypoint not in ENTRYPOINTS:
         raise errors.usage("invalid entrypoint", field="--entrypoint")
     for pair in filters.labels:
-        if len(pair) != 2 or not all(isinstance(part, str) for part in pair):
+        if (
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or not all(isinstance(part, str) for part in pair)
+        ):
             raise errors.usage("invalid label", field="--label")
         key, value = pair
         try:
@@ -240,7 +244,9 @@ class RetroListRequest:
             a.check_skill(self.filters.skill)
         since_ms = self.filters.since_ms
         if since_ms is not None and (
-            isinstance(since_ms, bool) or not isinstance(since_ms, int) or not 0 <= since_ms < 2**63
+            isinstance(since_ms, bool)
+            or not isinstance(since_ms, int)
+            or not -(2**63) <= since_ms < 2**63
         ):
             raise errors.usage("invalid time", field="--since")
         if self.filters.session_id is not None:

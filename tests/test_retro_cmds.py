@@ -242,6 +242,15 @@ def test_list_since_keeps_created_at_on_or_after(
     assert result.doc["retros"] == []
 
 
+def test_list_since_accepts_a_pre_1970_date(
+    gw: RetroGateway, corpus: Corpus, store: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ids = seeded(corpus, store)
+    result = run(capsys, gw, "retro", "list", "--json", "--since", "1960-01-01")
+    assert result.code == 0
+    assert len(result.doc["retros"]) == len(ids)
+
+
 def test_list_limit_and_truncated(
     gw: RetroGateway, corpus: Corpus, store: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
