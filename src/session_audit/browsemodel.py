@@ -298,6 +298,7 @@ class _Slot:
     stale: str | None = None
     selected: Hashable = None
     index: int = 0
+    line: int = 0  # the line cursor of a retro view (the session refs can be opened)
     rows: tuple[Row, ...] | None = None
     lines: dict[Hashable, tuple[DetailLine, ...]] = field(default_factory=dict)
     shown: tuple[str, tuple[Row, ...], tuple[Row, ...], dict[Hashable, int]] | None = None
@@ -314,6 +315,7 @@ class Ticket:
     stamp: object
     started: float
     cancel: threading.Event
+    want_store: bool = False  # a retro read also reads the store's freshness (same transaction)
 
 
 @dataclass(frozen=True)
@@ -382,18 +384,12 @@ class Model:
         A malformed value is exit 2 with ``details.field: --focus``; unknown is exit 10 and
         ambiguous exit 21, as for ``show`` and ``retro show``."""
         model = cls(ctx, zone=zone, include_self_improve=include_self_improve)
-        is_retro = isinstance(value, str) and value.lower().startswith("ra-")  # as `retro show`
-        try:
-            if is_retro:
-                request: Any = readdocs.RetroShowRequest(parse_retro_prefix(value, field="--focus"))
-            else:
-                request = readdocs.ShowRequest(parse_session_prefix(value, field="--focus"))
-        except GrammarError as exc:
-            raise _focus_error(exc) from None
+        request = cls.parse_focus(value)
+        is_retro = isinstance(request, readdocs.RetroShowRequest)
         stamp = model.refresh.stamp()
         started = model.refresh.started()
         if is_retro:
-            document, extras = readdocs.retro_show_document(ctx, request)
+            document, extras = readdocs.retro_show_document(ctx, request, want_store=True)
             slot = _Slot("retro", document["id"])
         else:
             document, extras = readdocs.show_document(ctx, request)
@@ -404,6 +400,17 @@ class Model:
         model._apply(slot, document, extras)
         model._stack.append(slot)
         return model
+
+    @staticmethod
+    def parse_focus(value: str) -> readdocs.RetroShowRequest | readdocs.ShowRequest:
+        """The request a ``--focus`` value stands for (``ra-`` in any case: a retro, else a session
+        prefix). A malformed value is exit 2 with ``details.field: --focus``; nothing is read."""
+        try:
+            if isinstance(value, str) and value.lower().startswith("ra-"):  # as `retro show`
+                return readdocs.RetroShowRequest(parse_retro_prefix(value, field="--focus"))
+            return readdocs.ShowRequest(parse_session_prefix(value, field="--focus"))
+        except GrammarError as exc:
+            raise _focus_error(exc) from None
 
     # -- the current view -------------------------------------------------------------------------
 
@@ -572,10 +579,10 @@ class Model:
         if isinstance(request, readdocs.SessionsRequest):
             return readdocs.sessions_document(ctx, request, cancel)
         if isinstance(request, readdocs.RetroListRequest):
-            return readdocs.retro_list_document(ctx, request, cancel)
+            return readdocs.retro_list_document(ctx, request, cancel, want_store=ticket.want_store)
         if isinstance(request, readdocs.ShowRequest):
             return readdocs.show_document(ctx, request, cancel)
-        return readdocs.retro_show_document(ctx, request, cancel)
+        return readdocs.retro_show_document(ctx, request, cancel, want_store=ticket.want_store)
 
     # -- the refresh policy -----------------------------------------------------------------------
 
@@ -619,7 +626,13 @@ class Model:
     def _begin(self, slot: _Slot, key: Hashable) -> Ticket:
         stamp = self.refresh.stamp()  # before the read: a write during it is seen at the next poll
         ticket = Ticket(
-            slot, key, self._request_of(slot), stamp, self.refresh.started(), threading.Event()
+            slot,
+            key,
+            self._request_of(slot),
+            stamp,
+            self.refresh.started(),
+            threading.Event(),
+            want_store=slot.kind in ("retros", "retro"),
         )
         slot.dirty = False
         slot.stamp = stamp
@@ -660,6 +673,8 @@ class Model:
         slot.rows = slot.shown = None
         slot.lines = {}
         store = document.get("store")
+        if not isinstance(store, dict):
+            store = extras.store  # the retro documents carry none: it came with the same read
         if isinstance(store, dict):
             self.store = store
 
@@ -837,6 +852,18 @@ class Model:
             at = min(max(index, 0), len(rows) - 1)
             self.current.selected, self.current.index = rows[at].key, at
 
+    def line(self) -> int:
+        """The line cursor of a retro view (0 elsewhere): the line ``enter`` acts on."""
+        slot = self.current
+        count = len(self.detail_lines()) if slot.kind == "retro" else 0
+        slot.line = min(max(slot.line, 0), max(count - 1, 0))
+        return slot.line
+
+    def move_line(self, index: int) -> None:
+        slot = self.current
+        count = len(self.detail_lines()) if slot.kind == "retro" else 0
+        slot.line = min(max(index, 0), max(count - 1, 0))
+
     def selected(self) -> Row | None:
         at = self.cursor()
         return None if at < 0 else self.visible()[at]
@@ -870,6 +897,13 @@ class Model:
         detail pane and the note says why."""
         self._changed()
         slot = self.current
+        if slot.kind == "retro":
+            lines = self.detail_lines()
+            found = lines[self.line()].session_id if lines else None
+            if found is None:
+                self.note = "no session ref on this line"
+                return Outcome("shown", self.note)
+            return self.open_session(found)
         if slot.kind in DETAIL_VIEWS:
             return Outcome("none")
         row = self.selected() if key is None else self._find(key)
