@@ -104,10 +104,10 @@ def test_a_listing_with_no_directory_within_the_limit_is_not_enough(
 
 def test_a_dry_run_looks_every_path_up_once_and_then_answers_from_memory() -> None:
     class Counting(FakeGateway):
-        calls = 0
+        lstats = 0
 
         def lstat(self, path: object) -> os.stat_result:
-            self.calls += 1
+            self.lstats += 1
             return super().lstat(path)  # type: ignore[arg-type]
 
     gw = Counting()
@@ -118,13 +118,13 @@ def test_a_dry_run_looks_every_path_up_once_and_then_answers_from_memory() -> No
     presence = Presence(gw, ("/r",))
     paths = [b"/r/proj/here.jsonl", b"/r/proj/gone.jsonl"]
     presence.freeze(paths)
-    seen = gw.calls
+    seen = gw.lstats
     gw.add_file("/r/proj/gone.jsonl", "now it exists")  # changes nothing for a frozen answer
     gw.files.pop("/r/proj/here.jsonl")
     presence.refresh()
     assert presence.absent(paths[0]) is False and presence.absent(paths[1]) is True
     assert presence.absent(b"/r/proj/unknown.jsonl") is False  # never looked up: present
-    assert gw.calls == seen
+    assert gw.lstats == seen
 
 
 def test_a_looked_up_root_is_looked_at_again_before_every_decision() -> None:
