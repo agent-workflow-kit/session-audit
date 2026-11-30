@@ -150,6 +150,21 @@ def drawn(session: Child) -> None:
     session.read_until(b"no store yet")  # the empty state: the private HOME holds no store
 
 
+def wait_for(session: Child, path: Path) -> None:
+    while not path.exists():
+        assert session.remaining() > 0, f"{path.name} did not appear"
+        if not session.pump(0.05) and not path.exists():  # the terminal closed: the child is gone
+            assert session.proc is not None
+            try:  # the child may not be reaped yet; poll() would then lose its exit code
+                code = session.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                code = session.proc.poll()
+            raise AssertionError(
+                f"{path.name} did not appear: the child closed the terminal "
+                f"(exit code {code}), output tail {session.output[-300:]!r}"
+            )
+
+
 def test_q_exits_zero_after_a_frame_and_restores_the_terminal(
     child: Callable[..., Child], tmp_path: Path, _private_environment: Path
 ) -> None:
@@ -201,18 +216,28 @@ def test_exported_columns_and_lines_do_not_override_the_real_terminal_size(
 
 
 def test_a_second_signal_while_the_first_is_handled_is_ignored_and_keeps_the_first_exit_code(
-    child: Callable[..., Child],
+    child: Callable[..., Child], tmp_path: Path
 ) -> None:
-    """Both signals are sent back to back, so the second one always arrives while the first is
-    being handled (the app notices the first within 0.2 s, and the handlers stay installed until
-    the command returns). It must neither hang the event loop nor print a traceback; a signal sent
-    after the handlers are gone would just kill the process with the default action, a race that
-    no test can pin down."""
-    session = child()
+    """The child (``hold``) does not let the app look at the signals until its handler has run
+    twice, and reports each call through a marker file. The test sends SIGHUP, waits until the
+    handler has run for it, then sends SIGTERM: the second signal arrives exactly while the first
+    is being handled, in this order, however loaded the machine is. (Sending both back to back
+    was racy: the kernel hands a process signal to any thread, so SIGHUP could still be unflagged
+    while the main thread had already flagged and handled SIGTERM, and the exit was 143. Python
+    runs handlers that are already flagged in numeric order, HUP before TERM, not in arrival
+    order, so only a signal flagged late is handled late.)
+    The second must neither hang the event loop nor print a traceback, and the exit stays 129."""
+    marker = tmp_path / "handled"
+    session = child(command=[sys.executable, "-I", str(CHILD), "hold", str(marker)])
     drawn(session)
+    first, second = Path(f"{marker}.1"), Path(f"{marker}.2")
     os.kill(session.pid, signal.SIGHUP)
+    wait_for(session, first)
+    assert not second.exists()
     os.kill(session.pid, signal.SIGTERM)
+    wait_for(session, second)
     assert session.finish() == 129, session.output[-300:]
+    assert b"Traceback" not in session.output
     session.restored()
 
 
