@@ -40,6 +40,22 @@
     ],
     "parse_errors": 0,
     "project": "/a/b",
+    "records": {
+      "agent_spawn": {
+        "conflict": false,
+        "matches": 0,
+        "record": null,
+        "state": "not_collected",
+        "via": null
+      },
+      "review_run": {
+        "conflict": false,
+        "matches": 0,
+        "record": null,
+        "state": "not_collected",
+        "via": null
+      }
+    },
     "session_id": "11111111-1111-4111-8111-111111111111",
     "started_at": "2021-05-06T07:00:00Z",
     "tokens": {
@@ -56,7 +72,19 @@
   },
   "store": {
     "last_complete_ingest_at": "2026-01-01T00:00:00Z",
-    "last_ingest_at": "2026-01-01T00:00:00Z"
+    "last_ingest_at": "2026-01-01T00:00:00Z",
+    "records": {
+      "agent_spawn": {
+        "checked_at": null,
+        "last_ok_at": null,
+        "state": null
+      },
+      "review_run": {
+        "checked_at": null,
+        "last_ok_at": null,
+        "state": null
+      }
+    }
   },
   "truncated": false,
   "usage": [

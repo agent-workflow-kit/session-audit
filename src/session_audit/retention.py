@@ -57,10 +57,14 @@ PRUNE_TABLES = (
     "events",
     "files",
     "harness_runs",
+    "agent_records",
+    "review_records",
     "retros",
     "digests",
     "log_entries",
     "retro_starts",
+    "retro_resume_starts",
+    "retro_attempts",
     "retro_sessions",
     "retro_agents",
     "pruned_sessions",
@@ -125,6 +129,8 @@ class Settings:
     log: timedelta
     roots: tuple[str, ...]
     zone: ZoneInfo
+    records: tuple[str, ...]  # ``harness.records``: the record sources that count (no default:
+    # forgetting it would delete every record row)
 
 
 # --- sessions ---------------------------------------------------------------------------------
@@ -440,6 +446,94 @@ def harness_runs(
                 ).rowcount
 
 
+# --- records (1.x, #43: interface, Record enrichment, Retention, prune and validate) ------------
+
+_RECORD_SOURCES = {
+    "agent-spawn": ("agent_records", "agent_id", "updated_at", "agent_record_runs"),
+    "review-run": (
+        "review_records",
+        "run_id",
+        "coalesce(finished_at, escalated_at, created_at)",
+        None,
+    ),
+}
+
+
+def record_rows(
+    conn: sqlite3.Connection,
+    transaction: Transaction | None,
+    now_ms: int,
+    settings: Settings,
+    report: Report,
+) -> None:
+    """Remove record rows (``transaction`` is None for the planning form). A record lives by its
+    own age: an ``agent_records`` row by its ``updated_at`` (with its run rows), a
+    ``review_records`` row by ``coalesce(finished_at, escalated_at, created_at)``, both against
+    ``retention.sessions``, never by the age of a session it joins. Every row of a source that is
+    not in ``harness.records`` goes whatever its age, with the ``meta records.<source>*`` rows (the
+    failure cache and the cursor included); a source that is listed keeps its ``meta`` rows. A
+    store without the tables (a migration 4300 not yet applied) has nothing to remove. A row
+    changed since it was read is the collection's: it stays."""
+    cutoff = now_ms - settings.sessions // timedelta(milliseconds=1)
+    for source, (table, key, age, child) in _RECORD_SOURCES.items():
+        listed = source in settings.records
+        if _has_table(conn, table) and (child is None or _has_table(conn, child)):
+            _record_table(conn, transaction, report, table, key, age, child, cutoff, listed)
+        if not listed and transaction is not None and _has_table(conn, "meta"):
+            with transaction() as tx:
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ? OR substr(key, 1, ?) = ?",
+                    (f"records.{source}", len(source) + 9, f"records.{source}."),
+                )
+
+
+def _record_table(
+    conn: sqlite3.Connection,
+    transaction: Transaction | None,
+    report: Report,
+    table: str,
+    key: str,
+    age: str,
+    child: str | None,
+    cutoff: int,
+    listed: bool,
+) -> None:
+    # Rows are paged by rowid (both tables are rowid tables), so the loop advances whatever a key
+    # holds: a key may be a BLOB or not valid UTF-8 (both pass the length CHECK), and a key
+    # cursor would stall on one. A key travels as bytes (``CAST(key AS BLOB)`` out) and its run
+    # rows are matched as text or as bytes. A listed source's rows go when their age is before
+    # the cutoff or is not an integer (a TEXT age would sort above any number and never expire).
+    condition = f"({age} < ? OR typeof({age}) <> 'integer')" if listed else "1"
+    params: tuple[int, ...] = (cutoff,) if listed else ()
+    after = 0
+    while True:
+        rows = conn.execute(
+            f"SELECT rowid, CAST({key} AS BLOB), {age} FROM {table} "
+            f"WHERE rowid > ? AND {condition} ORDER BY rowid LIMIT ?",
+            (after, *params, _PAGE),
+        ).fetchall()
+        if not rows:
+            return
+        after = rows[-1][0]  # strictly increasing: the loop ends
+        if transaction is None:
+            report.tables[table] += len(rows)
+            continue
+        with transaction() as tx:
+            for rowid, row_key, stamp in rows:
+                # A row the collection changed since the read (its age moved) stays.
+                gone = tx.execute(
+                    f"DELETE FROM {table} WHERE rowid = ? AND {age} IS ? AND ({condition})",
+                    (rowid, stamp, *params),
+                ).rowcount
+                report.tables[table] += gone
+                if gone and child is not None:
+                    tx.execute(
+                        f"DELETE FROM {child} WHERE {key} = CAST(? AS TEXT) "
+                        f"OR CAST({key} AS BLOB) = ?",
+                        (row_key, row_key),
+                    )
+
+
 # --- retros and digests -----------------------------------------------------------------------
 
 
@@ -518,11 +612,24 @@ def retros(
                 tables["retros"] += 1
                 skip.add(retro_id)
                 page.append(retro_id)
-            if transaction is not None and page:
+            if page:
                 slots = ",".join("?" * len(page))
-                with transaction() as conn:
-                    conn.execute(f"DELETE FROM retro_artifacts WHERE retro_id IN ({slots})", page)
-                    conn.execute(f"DELETE FROM retros WHERE id IN ({slots})", page)
+                if transaction is None:
+                    # a read-only plan never applies migration 4400: the table may not exist yet
+                    if _has_table(store_conn, "retro_attempts"):
+                        tables["retro_attempts"] += store_conn.execute(
+                            f"SELECT COUNT(*) FROM retro_attempts WHERE retro_id IN ({slots})",
+                            page,
+                        ).fetchone()[0]
+                else:
+                    with transaction() as conn:
+                        conn.execute(
+                            f"DELETE FROM retro_artifacts WHERE retro_id IN ({slots})", page
+                        )
+                        tables["retro_attempts"] += conn.execute(
+                            f"DELETE FROM retro_attempts WHERE retro_id IN ({slots})", page
+                        ).rowcount
+                        conn.execute(f"DELETE FROM retros WHERE id IN ({slots})", page)
         if handle is None:
             return
         _expired_digests(store_conn, gateway, handle, digest_cutoff, apply, skip, report)
@@ -587,15 +694,33 @@ def retro_starts(
     conn: sqlite3.Connection, now: datetime, settings: Settings, report: Report, *, apply: bool
 ) -> None:
     """Rows of a local day before ``today - 2 days`` (the two days before today are kept)."""
+    _starts_before_cutoff(conn, "retro_starts", now, settings, report, apply)
+
+
+def retro_resume_starts(
+    conn: sqlite3.Connection, now: datetime, settings: Settings, report: Report, *, apply: bool
+) -> None:
+    """``retro_starts``' twin for the starts of a resumed attempt (#44): the same two-day rule."""
+    _starts_before_cutoff(conn, "retro_resume_starts", now, settings, report, apply)
+
+
+def _starts_before_cutoff(
+    conn: sqlite3.Connection,
+    table: str,
+    now: datetime,
+    settings: Settings,
+    report: Report,
+    apply: bool,
+) -> None:
     today: date = now.astimezone(settings.zone).date()
     cutoff = (today - timedelta(days=RETRO_START_KEEP_DAYS)).isoformat()
     if apply:
-        count = conn.execute("DELETE FROM retro_starts WHERE day < ?", (cutoff,)).rowcount
+        count = conn.execute(f"DELETE FROM {table} WHERE day < ?", (cutoff,)).rowcount
+    elif _has_table(conn, table):  # a read-only plan never applies migration 4400
+        count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE day < ?", (cutoff,)).fetchone()[0]
     else:
-        count = conn.execute(
-            "SELECT COUNT(*) FROM retro_starts WHERE day < ?", (cutoff,)
-        ).fetchone()[0]
-    report.tables["retro_starts"] += count
+        count = 0
+    report.tables[table] += count
 
 
 class TranscriptRoots:

@@ -555,6 +555,9 @@
               "type": "null"
             }
           ]
+        },
+        "records": {
+          "$ref": "defs.json#/$defs/records"
         }
       },
       "required": [
@@ -1148,6 +1151,22 @@
               "type": "null"
             }
           ]
+        },
+        "records": {
+          "type": "object",
+          "properties": {
+            "agent_spawn": {
+              "$ref": "defs.json#/$defs/record_collection"
+            },
+            "review_run": {
+              "$ref": "defs.json#/$defs/record_collection"
+            }
+          },
+          "required": [
+            "agent_spawn",
+            "review_run"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -1206,6 +1225,155 @@
       },
       "maxProperties": 6012,
       "description": "Metric id to value, computed from the store."
+    },
+    "retro_attempt": {
+      "type": "object",
+      "description": "One archived earlier attempt of a resumed retro (interface, Retro resume): the figures of that attempt; no text.",
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 19
+        },
+        "state": {
+          "enum": [
+            "failed",
+            "escalated"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/retro_reason"
+        },
+        "csession_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/csession_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cost_usd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "num_turns": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sandbox_active": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "attempt",
+        "state",
+        "reason",
+        "csession_id",
+        "outcome",
+        "cost_usd",
+        "num_turns",
+        "sandbox_active",
+        "finished_at"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "failed"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "runner_lost",
+                  "session_not_started",
+                  "claude_session_error",
+                  "agent_spawn_error",
+                  "session_failed",
+                  "no_artifact",
+                  "artifact_invalid",
+                  "identity_mismatch",
+                  "marker_mismatch",
+                  "no_valid_findings"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "escalated"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "hook_escalated",
+                  "session_blocked",
+                  "session_needs_input"
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "retro": {
       "type": "object",
@@ -1501,6 +1669,20 @@
             }
           ],
           "description": "The agent-spawn agent of an interactive retro (null for headless or before 16a recorded it); always printed, absent in older documents."
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "The attempt the row describes (1 to 20); always printed, absent in older documents (1). csession_id, cost_usd, num_turns, outcome, sandbox_active, cleanup and finished_at describe this attempt."
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/retro_attempt"
+          },
+          "maxItems": 19,
+          "description": "The archived earlier attempts, oldest first; always printed, [] for a retro with one attempt, absent in older documents."
         }
       },
       "required": [
@@ -1721,6 +1903,12 @@
             "interactive"
           ],
           "description": "How the retro was launched; always printed, absent in older documents (headless)."
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "The attempt the row describes; always printed, absent in older documents (1)."
         }
       },
       "required": [
@@ -1904,6 +2092,393 @@
       ],
       "description": "Why a publication is failed, unknown or canceled (interface, Retro publish, Idempotency); a published row has none."
     },
+    "publish_pipeline": {
+      "type": "object",
+      "properties": {
+        "redacted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mentions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "html": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "images": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "links": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "slash_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "markers": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "redacted",
+        "mentions",
+        "html",
+        "images",
+        "links",
+        "slash_lines",
+        "markers"
+      ],
+      "additionalProperties": false,
+      "description": "How many times each step of the publish text pipeline changed model text (interface, Retro publish, Text pipeline): redacted (markers written), mentions (@ and its references), html (<), images (![), links (://, ]( and www.), slash_lines (a leading space added) and markers (<U+XXXX> written by the sanitizer)."
+    },
+    "publication": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retro_id": {
+          "$ref": "defs.json#/$defs/retro_id"
+        },
+        "target": {
+          "$ref": "defs.json#/$defs/publish_target_name"
+        },
+        "target_type": {
+          "enum": [
+            "command",
+            "file"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_state"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload_sha256": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "payload_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "payload_format": {
+          "const": 1
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "summary",
+              "findings",
+              "candidates"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "again_of": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/publication_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/actor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confirmed": {
+          "enum": [
+            "prompt",
+            "yes"
+          ]
+        },
+        "ref": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9._~:/?#@!$&'()*+,;=%\\[\\]-]{1,512}(?![\\s\\S])",
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "retro_id",
+        "target",
+        "target_type",
+        "state",
+        "reason",
+        "payload_sha256",
+        "payload_bytes",
+        "payload_format",
+        "include",
+        "again_of",
+        "actor",
+        "confirmed",
+        "ref",
+        "created_at",
+        "finished_at"
+      ],
+      "additionalProperties": false,
+      "description": "A publication (the retro_publications row without its lease and hashes of the target). For a dry run id, state, created_at and finished_at are null and actor and confirmed are what a run would record; ref is the command's own text (grammar-checked, untrusted)."
+    },
+    "publish_payload": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": "session-audit.publish/1"
+        },
+        "retro_id": {
+          "$ref": "defs.json#/$defs/retro_id"
+        },
+        "key": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "digest_sha256": {
+          "$ref": "defs.json#/$defs/sha256"
+        },
+        "created_at": {
+          "$ref": "defs.json#/$defs/timestamp"
+        },
+        "finished_at": {
+          "$ref": "defs.json#/$defs/timestamp"
+        },
+        "sessions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "summary",
+              "findings",
+              "candidates"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 1048576,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "findings": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "defs.json#/$defs/finding_id"
+                  },
+                  "category": {
+                    "$ref": "defs.json#/$defs/category"
+                  },
+                  "severity": {
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high"
+                    ]
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "detail": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "defs.json#/$defs/evidence"
+                    },
+                    "minItems": 1,
+                    "maxItems": 8
+                  }
+                },
+                "required": [
+                  "id",
+                  "category",
+                  "severity",
+                  "title",
+                  "detail",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 50
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidates": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "defs.json#/$defs/candidate_id"
+                  },
+                  "target_class": {
+                    "$ref": "defs.json#/$defs/target_class"
+                  },
+                  "risk": {
+                    "enum": [
+                      "high",
+                      "medium"
+                    ]
+                  },
+                  "target_hint": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "proposal": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "findings": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "defs.json#/$defs/finding_id"
+                    },
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "id",
+                  "target_class",
+                  "risk",
+                  "target_hint",
+                  "proposal",
+                  "findings"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 20
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1048576,
+          "x-untrusted": true
+        }
+      },
+      "required": [
+        "format",
+        "retro_id",
+        "key",
+        "digest_sha256",
+        "created_at",
+        "finished_at",
+        "sessions",
+        "include",
+        "summary",
+        "findings",
+        "candidates",
+        "body"
+      ],
+      "additionalProperties": false,
+      "description": "The payload of a command target, format 1 (interface, Retro publish, Payload): what the command reads on stdin. summary, title, detail, target_hint, proposal and body are untrusted model text, already redacted and neutralized; body is also fenced, the other fields are not."
+    },
     "ingest_files": {
       "type": "object",
       "properties": {
@@ -2054,10 +2629,30 @@
           "type": "integer",
           "minimum": 0
         },
+        "agent_records": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Agent record rows removed by their own age or because agent-spawn is not in harness.records; their run rows go with them (printed from the release that adds record enrichment; a reader treats a missing key as 0)."
+        },
+        "review_records": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Review record rows removed by their own age or because review-run is not in harness.records (printed from the release that adds record enrichment; a reader treats a missing key as 0)."
+        },
         "rollups": {
           "type": "integer",
           "minimum": 0,
           "description": "Rolled-up rows of pruned sessions (printed from the release that adds rollup; a reader treats a missing key as 0)."
+        },
+        "retro_attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Archived attempts of pruned retros (printed from the release that adds retro resume; a reader treats a missing key as 0)."
+        },
+        "retro_resume_starts": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Resume start rows older than two days (printed from the release that adds retro resume; a reader treats a missing key as 0)."
         }
       },
       "required": [
@@ -2563,6 +3158,858 @@
       ],
       "additionalProperties": false,
       "description": "What one rollup pass did (or, in a dry run, would do now)."
+    },
+    "record_agent_run": {
+      "type": "object",
+      "properties": {
+        "run": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "csession_id": {
+          "type": "string",
+          "minLength": 11,
+          "maxLength": 11,
+          "pattern": "^cs-[a-z2-7]{8}(?![\\s\\S])"
+        },
+        "claude_session_id": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/session_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_kind": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+        },
+        "promoted": {
+          "type": "boolean"
+        },
+        "auto_resumed": {
+          "type": "boolean"
+        },
+        "adopted_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ended_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "end_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^[a-z][a-z0-9_-]{0,127}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exit_code": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cost_usd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "run",
+        "csession_id",
+        "claude_session_id",
+        "run_kind",
+        "mode",
+        "promoted",
+        "auto_resumed",
+        "adopted_at",
+        "ended_at",
+        "outcome",
+        "end_reason",
+        "exit_code",
+        "cost_usd"
+      ],
+      "additionalProperties": false,
+      "description": "One stored run of an agent-spawn agent that names this session (Record enrichment)."
+    },
+    "record_agent": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "minLength": 11,
+          "maxLength": 11,
+          "pattern": "^ag-[a-z2-7]{8}(?![\\s\\S])"
+        },
+        "csession_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 11,
+              "maxLength": 11,
+              "pattern": "^cs-[a-z2-7]{8}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_kind": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "park_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "needs_attention": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_outcome": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_end_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^[a-z][a-z0-9_-]{0,127}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "forked_from": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 11,
+              "maxLength": 11,
+              "pattern": "^ag-[a-z2-7]{8}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ephemeral": {
+          "type": "boolean"
+        },
+        "created_at": {
+          "$ref": "defs.json#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "defs.json#/$defs/timestamp"
+        },
+        "torn_down_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "$ref": "defs.json#/$defs/record_agent_run"
+          },
+          "maxItems": 64
+        },
+        "run_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "source": {
+          "const": "agent-spawn"
+        }
+      },
+      "required": [
+        "agent_id",
+        "csession_id",
+        "status",
+        "kind",
+        "run_kind",
+        "mode",
+        "placement",
+        "park_reason",
+        "needs_attention",
+        "last_outcome",
+        "last_end_reason",
+        "run",
+        "forked_from",
+        "ephemeral",
+        "created_at",
+        "updated_at",
+        "torn_down_at",
+        "runs",
+        "run_count",
+        "source"
+      ],
+      "additionalProperties": false,
+      "description": "The agent-spawn agent record joined to a session; ids, tokens, times and costs only."
+    },
+    "record_review": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 11,
+          "maxLength": 11,
+          "pattern": "^rr-[a-z2-7]{8}(?![\\s\\S])"
+        },
+        "agent_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 11,
+              "maxLength": 11,
+              "pattern": "^ag-[a-z2-7]{8}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "csession_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 11,
+              "maxLength": 11,
+              "pattern": "^cs-[a-z2-7]{8}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exit_code": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+        },
+        "skill": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-untrusted": true
+        },
+        "repo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "x-untrusted": true
+        },
+        "pr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 266,
+          "x-untrusted": true
+        },
+        "previous_run": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 11,
+              "maxLength": 11,
+              "pattern": "^rr-[a-z2-7]{8}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "risk": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "severity_counts": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "blocker": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483648
+                },
+                "major": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483648
+                },
+                "minor": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483648
+                },
+                "nit": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483648
+                },
+                "info": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483648
+                },
+                "unspecified": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483648
+                }
+              },
+              "required": [
+                "blocker",
+                "major",
+                "minor",
+                "nit",
+                "info",
+                "unspecified"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "coverage_status": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "teardown": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "maxItems": 16
+        },
+        "created_at": {
+          "$ref": "defs.json#/$defs/timestamp"
+        },
+        "escalated_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "const": "review-run"
+        }
+      },
+      "required": [
+        "run_id",
+        "agent_id",
+        "csession_id",
+        "state",
+        "phase",
+        "reason",
+        "exit_code",
+        "mode",
+        "skill",
+        "repo",
+        "pr",
+        "previous_run",
+        "verdict",
+        "risk",
+        "severity_counts",
+        "coverage_status",
+        "teardown",
+        "warnings",
+        "created_at",
+        "escalated_at",
+        "finished_at",
+        "source"
+      ],
+      "additionalProperties": false,
+      "description": "The review-run run record joined to a session; skill, repo and pr are untrusted text."
+    },
+    "record_slot_agent": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "matched",
+            "unmatched",
+            "not_collected"
+          ]
+        },
+        "via": {
+          "anyOf": [
+            {
+              "enum": [
+                "session_id",
+                "csession_id",
+                "agent_id",
+                "both"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "matches": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "conflict": {
+          "type": "boolean"
+        },
+        "record": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/record_agent"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "via",
+        "matches",
+        "conflict",
+        "record"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "matched"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "via": {
+                "type": "string"
+              },
+              "record": {
+                "type": "object"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "via": {
+                "type": "null"
+              },
+              "record": {
+                "type": "null"
+              },
+              "matches": {
+                "const": 0
+              },
+              "conflict": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "record_slot_review": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "matched",
+            "unmatched",
+            "not_collected"
+          ]
+        },
+        "via": {
+          "anyOf": [
+            {
+              "enum": [
+                "session_id",
+                "csession_id",
+                "agent_id",
+                "both"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "matches": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "conflict": {
+          "type": "boolean"
+        },
+        "record": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/record_review"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "via",
+        "matches",
+        "conflict",
+        "record"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "matched"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "via": {
+                "type": "string"
+              },
+              "record": {
+                "type": "object"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "via": {
+                "type": "null"
+              },
+              "record": {
+                "type": "null"
+              },
+              "matches": {
+                "const": 0
+              },
+              "conflict": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "records": {
+      "type": "object",
+      "properties": {
+        "agent_spawn": {
+          "$ref": "defs.json#/$defs/record_slot_agent"
+        },
+        "review_run": {
+          "$ref": "defs.json#/$defs/record_slot_review"
+        }
+      },
+      "required": [
+        "agent_spawn",
+        "review_run"
+      ],
+      "additionalProperties": false,
+      "description": "The record enrichment of a session (1.x): two slots; both not_collected while harness.records is empty."
+    },
+    "record_collection": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "anyOf": [
+            {
+              "enum": [
+                "skipped",
+                "absent",
+                "too_old",
+                "failed",
+                "partial",
+                "ok"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checked_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_ok_at": {
+          "anyOf": [
+            {
+              "$ref": "defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "checked_at",
+        "last_ok_at"
+      ],
+      "additionalProperties": false,
+      "description": "The last stored collection of one record source."
     }
   }
 }

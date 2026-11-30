@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "session-audit/cli/retro-publish.json",
+  "title": "retro publish output",
+  "description": "Printed with --json on exit 0: a publication that was sent, a pair that was already published (already: true, nothing was sent), or a dry run (dry_run: true, nothing was sent or stored). A non-zero exit prints only the error envelope.",
+  "type": "object",
+  "properties": {
+    "dry_run": {
+      "type": "boolean"
+    },
+    "already": {
+      "type": "boolean",
+      "description": "True when the pair was already published and --again was not given: the stored published row is printed and nothing was sent."
+    },
+    "retro": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "../defs.json#/$defs/retro_id"
+        },
+        "key": {
+          "$ref": "../defs.json#/$defs/sha256"
+        },
+        "superseded": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "key",
+        "superseded"
+      ],
+      "additionalProperties": false
+    },
+    "payload_sha256": {
+      "$ref": "../defs.json#/$defs/sha256"
+    },
+    "payload_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1048576
+    },
+    "pipeline": {
+      "$ref": "../defs.json#/$defs/publish_pipeline"
+    },
+    "publication": {
+      "$ref": "../defs.json#/$defs/publication"
+    },
+    "would_refuse": {
+      "enum": [
+        null,
+        "already_running",
+        "previous_unknown",
+        "publish_limit"
+      ],
+      "description": "A dry run only: the refusal a real run would meet now. Null outside a dry run."
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "retro_superseded",
+          "publish_ref_ignored",
+          "audit_incomplete"
+        ]
+      },
+      "maxItems": 3,
+      "uniqueItems": true
+    },
+    "payload": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1048576,
+      "x-untrusted": true,
+      "description": "A dry run only: the exact payload bytes (ASCII JSON for a command target, the UTF-8 body for a file target)."
+    },
+    "publish_remaining": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000,
+      "description": "A dry run only: max(0, publish.per_day - the publications counted today)."
+    }
+  },
+  "required": [
+    "dry_run",
+    "already",
+    "retro",
+    "payload_sha256",
+    "payload_bytes",
+    "pipeline",
+    "publication",
+    "would_refuse",
+    "warnings"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "dry_run": {
+            "const": true
+          }
+        },
+        "required": [
+          "dry_run"
+        ]
+      },
+      "then": {
+        "required": [
+          "payload",
+          "publish_remaining"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "payload"
+              ]
+            },
+            {
+              "required": [
+                "publish_remaining"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "would_refuse": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ]
+}

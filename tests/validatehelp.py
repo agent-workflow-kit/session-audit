@@ -37,14 +37,20 @@ class ValidateGateway(ClockedGateway):
         self.crontab: str | None = None
         self.crontab_result: CallResult | None = None
         self.runs: list[list[str]] = []
+        self.run_timeouts: list[tuple[str, Any]] = []  # (program, timeout kwarg) per call
         self.process_start_error: OSError | None = None
+        # ``--version`` answers of other programs by command name (a record source)
+        self.versions: dict[str, CallResult] = {}
 
     def run(self, argv: Any, **kwargs: Any) -> CallResult:
         words = [str(a) for a in argv]
         self.runs.append(words)
+        self.run_timeouts.append((words[0], kwargs.get("timeout")))
         if self.fake is not None:
             forwarded = {**kwargs, "env": self.fake.env()}
             return SystemGateway.run(self, [str(self.fake.program), *words[1:]], **forwarded)
+        if words[1:] == ["--version"] and words[0] in self.versions:
+            return self.versions[words[0]]
         if words[1:] == ["--version"]:
             return self.version or CallResult(CallStatus.SPAWN_FAILED, detail="scripted missing")
         if words[1:] == ["kinds", "--json"] and self.kinds is not None:

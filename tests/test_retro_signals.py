@@ -107,6 +107,7 @@ def called_ids(cs: FakeClaudeSession, *words: str) -> list[list[str]]:
 POINTS = [
     "plan_check",
     "insert",
+    "write_digest_files",
     "pre_retro_hook",
     "mark_running",
     "write_files",
@@ -121,6 +122,7 @@ POINTS = [
 ]
 EXPECT: dict[str, tuple[str, str | None, bool, int]] = {
     "insert": ("canceled", "interrupted", False, 0),
+    "write_digest_files": ("canceled", "interrupted", False, 0),
     "pre_retro_hook": ("canceled", "interrupted", False, 0),
     "mark_running": ("canceled", "interrupted", False, 0),
     "write_files": ("canceled", "interrupted", False, 0),
@@ -155,11 +157,17 @@ def arm(
         )
     elif point == "mark_running":
         monkeypatch.setattr(launcher, "_mark_running", firing(launcher._mark_running, sig, second))
-    elif point == "write_files":
+    elif point == "write_digest_files":
         monkeypatch.setattr(
             retrolaunch.retrofiles,
-            "write_run_files",
-            firing(retrolaunch.retrofiles.write_run_files, sig, second),
+            "write_digest_files",
+            firing(retrolaunch.retrofiles.write_digest_files, sig, second),
+        )
+    elif point == "write_files":  # step 15's prompt file
+        monkeypatch.setattr(
+            retrolaunch.retrofiles,
+            "write_prompt_file",
+            firing(retrolaunch.retrofiles.write_prompt_file, sig, second),
         )
     elif point == "start":
         real_run = gw.run
@@ -285,7 +293,7 @@ def test_a_signal_at_every_step_ends_in_the_documented_state(
             assert wait_until_gone(int(pid_text))  # the signal ended the exec child
         assert called_ids(cs, "stop") == []  # it ended in time: no stop needed
         assert "status" in keys(cs)  # collected
-    if point in ("insert", "pre_retro_hook", "mark_running", "write_files"):
+    if point in ("insert", "write_digest_files", "pre_retro_hook", "mark_running", "write_files"):
         assert "start" not in keys(cs)
     # the retro's own files are gone
     state_dir = state_dir_of(corpus.home)
@@ -598,7 +606,9 @@ def test_a_signal_between_the_top_check_and_the_watch_never_starts_the_pre_retro
     assert not (state_dir_of(corpus.home) / "digests" / row["id"]).exists()
 
 
+@pytest.mark.parametrize("writer", ["write_digest_files", "write_prompt_file"])
 def test_a_signal_wins_over_a_files_error(
+    writer: str,
     corpus: Corpus,
     gw: RetroGateway,
     cs: FakeClaudeSession,
@@ -612,13 +622,70 @@ def test_a_signal_wins_over_a_files_error(
         fire(signal.SIGINT)
         raise retrofiles.FilesError("a directory of the retro already exists")
 
-    monkeypatch.setattr(retrofiles, "write_run_files", refuse)
+    monkeypatch.setattr(retrofiles, writer, refuse)
     result = launch(capsys, gw)
     assert (result.code, result.out) == (130, "")
     [row] = rows(corpus.home)
     assert (row["state"], row["reason"]) == ("canceled", "interrupted")
     assert rows(corpus.home, "retro_starts") == []  # refunded
     assert keys(cs) == []
+
+
+def test_a_signal_with_a_foreign_file_in_the_digest_directory_keeps_it_and_runs_no_hook(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    prepared_corpus(gw, corpus, capsys)
+    session_run(cs, "blocked")
+    pre = tmp_path / "pre"
+    write_config(corpus.home, hook_config(pre_retro=recorder(pre)))
+    digests = state_dir_of(corpus.home) / "digests"
+    seen: list[Path] = []
+
+    def refuse(_gateway: Any, state: str, retro_id: str, *args: Any, **kwargs: Any) -> Any:
+        # a directory this call did not make (and so does not own), then the signal and the error
+        digests.mkdir(mode=0o700, exist_ok=True)
+        (digests / retro_id).mkdir(mode=0o700)
+        (digests / retro_id / "mine").write_text("keep")
+        seen.append(digests / retro_id / "mine")
+        fire(signal.SIGINT)
+        raise retrofiles.FilesError("a directory of the retro already exists")
+
+    monkeypatch.setattr(retrofiles, "write_digest_files", refuse)
+    result = launch(capsys, gw)
+    assert (result.code, result.out) == (130, "")
+    [row] = rows(corpus.home)
+    assert (row["state"], row["reason"]) == ("canceled", "interrupted")
+    assert seen[0].read_text() == "keep"
+    assert payloads(pre) == [] and keys(cs) == []
+
+
+@pytest.mark.parametrize("point", ["start", "record_session"])
+def test_a_retro_canceled_after_its_session_exists_keeps_its_digest_directory(
+    point: str,
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared_corpus(gw, corpus, capsys)
+    session_run(cs, "blocked")
+    arm(monkeypatch, gw, point, signal.SIGTERM)
+    result = launch(capsys, gw)
+    assert (result.code, result.out) == (143, "")
+    [row] = rows(corpus.home)
+    assert (row["state"], row["reason"]) == ("canceled", "interrupted")
+    [session] = rows(corpus.home, "retro_sessions")  # a session was recorded
+    assert session["csession_id"] == CSID
+    # the session may have read the digest: it stays until retention
+    names = sorted(p.name for p in (state_dir_of(corpus.home) / "digests" / row["id"]).iterdir())
+    assert names == ["context.json", "digest.md", "manifest.json"]
+    assert not (state_dir_of(corpus.home) / "prompts" / row["id"]).exists()
 
 
 def test_a_signal_before_the_cleanup_still_bounds_a_slow_call_from_the_cleanup_start(

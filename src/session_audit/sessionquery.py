@@ -21,13 +21,13 @@ import itertools
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, tzinfo
 from typing import Any
 
-from . import derive
+from . import derive, records
 from .command import Context
 from .derive import SessionValues
 from .grammar import (
@@ -113,9 +113,11 @@ def read_store[T](ctx: Context, work: Callable[[sqlite3.Connection | None], T]) 
     return read_consistent(ctx.gateway, ctx.state_path(), work)
 
 
-def freshness(conn: sqlite3.Connection | None) -> dict[str, str | None]:
+def freshness(conn: sqlite3.Connection | None, listed: Iterable[str] = ()) -> dict[str, Any]:
     """The ``store`` object: ``meta.last_ingest_at`` and ``meta.last_complete_ingest_at`` (epoch
-    milliseconds, read untyped) as timestamps, null when never set or not a whole number."""
+    milliseconds, read untyped) as timestamps, null when never set or not a whole number, and
+    ``records``, the last stored collection of each source in ``listed`` (``harness.records``;
+    null states for a source that is not listed or never ran)."""
     found: dict[str, Any] = {}
     if conn is not None:
         found = dict(
@@ -127,6 +129,7 @@ def freshness(conn: sqlite3.Connection | None) -> dict[str, str | None]:
     return {
         "last_ingest_at": _stamp(found.get("last_ingest_at")),
         "last_complete_ingest_at": _stamp(found.get("last_complete_ingest_at")),
+        "records": records.store_records(conn, listed),
     }
 
 
@@ -287,10 +290,56 @@ def is_self_improve(snapshot: Snapshot | None) -> bool:
     return snapshot is not None and SELF_IMPROVE_LABEL in snapshot.labels
 
 
-def session_json(values: SessionValues, snapshot: Snapshot | None) -> dict[str, object]:
-    """The Session object: the derived values plus ``harness`` (null without a snapshot)."""
+class RecordJoin:
+    """The query-time join of sessions to the record snapshots (Record enrichment), for one read
+    transaction: the index of the listed sources is read once, and a session's records are read
+    only when it matched. With no source listed nothing is read at all."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection | None,
+        listed: Iterable[str],
+        *,
+        only: tuple[str, str | None] | None = None,
+    ) -> None:
+        """``only=(session_id, csession_id)`` reads just the rows that can join that one session
+        (``show``); the join of any other session is then not defined."""
+        self.conn = conn
+        listed = tuple(listed)
+        self.index = (
+            records.record_index(conn, listed, only=only)
+            if conn is not None
+            else records.RecordIndex()
+        )
+        self.active = conn is not None and any(source in records.SOURCES for source in listed)
+
+    def for_session(self, session_id: str, snapshot: Snapshot | None) -> dict[str, Any]:
+        if not self.active or self.conn is None:
+            return records.empty_records()
+        return records.records_for(self.conn, self.index, session_id, snapshot)
+
+    def review_key(
+        self, session_id: str, snapshot: Snapshot | None
+    ) -> tuple[str | None, str | None] | None:
+        if not self.active or self.conn is None:
+            return None
+        return records.review_key(self.conn, self.index, session_id, snapshot)
+
+
+def session_json(
+    values: SessionValues,
+    snapshot: Snapshot | None,
+    joined: RecordJoin | None = None,
+) -> dict[str, object]:
+    """The Session object: the derived values plus ``harness`` (null without a snapshot) and
+    ``records`` (both slots ``not_collected`` while ``joined`` is None or no source is listed)."""
     doc = values.to_json()
     doc["harness"] = None if snapshot is None else snapshot.to_json()
+    doc["records"] = (
+        records.empty_records()
+        if joined is None
+        else joined.for_session(values.session_id, snapshot)
+    )
     return doc
 
 

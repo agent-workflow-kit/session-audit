@@ -6,6 +6,7 @@ The fake validates every document it prints against claude-session's pinned sche
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -626,9 +627,9 @@ def test_start_output_with_a_malformed_directory_is_refused_without_forget_or_st
     assert rows(corpus.home, "retro_sessions") == []
     assert keys(cs) == ["start"]  # no exec, no forget, no stop
     assert rows(corpus.home, "retro_starts") == []
-    state = state_dir_of(corpus.home)  # nothing is left behind for a retro that never ran
+    state = state_dir_of(corpus.home)  # the prompt is gone; the digest stays for a resume (#44)
     assert not (state / "prompts" / row["id"]).exists()
-    assert not (state / "digests" / row["id"]).exists()
+    assert (state / "digests" / row["id"] / "context.json").is_file()
 
 
 @pytest.mark.parametrize(
@@ -991,14 +992,14 @@ def test_files_the_step_refused_are_not_deleted(
     session_run(cs)
     mine: list[Path] = []
 
-    def refuse(gateway: Any, state: str, retro_id: str, token: str, fenced: Any) -> Any:
+    def refuse(gateway: Any, state: str, retro_id: str, text: str) -> Any:
         keep = Path(state) / "prompts" / retro_id / "mine"
         keep.parent.mkdir(parents=True, mode=0o700)
         keep.write_text("not the tool's")
         mine.append(keep)
         raise retrofiles.FilesError("a directory of the retro already exists")
 
-    monkeypatch.setattr(retrofiles, "write_run_files", refuse)
+    monkeypatch.setattr(retrofiles, "write_prompt_file", refuse)
     error_of(launch(capsys, gw), 12, "store_unwritable")
     assert mine and mine[0].read_text() == "not the tool's"
 
@@ -1021,6 +1022,28 @@ def test_a_failing_log_after_the_insert_does_not_strand_the_row(
     assert result.code != 0
     row = the_retro(corpus.home)
     assert row["state"] == "digesting" and row["lease_pid"] is None  # recovery may take it at once
+
+
+def test_a_failing_identity_write_removes_the_digest_directory_this_call_made(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared_corpus(gw, corpus, capsys)
+    session_run(cs)
+
+    def boom(self: Any, columns: Any) -> None:
+        raise OSError(errno.EIO, "scripted write failure")
+
+    monkeypatch.setattr(retrostate.Retro, "set_columns", boom)
+    result = launch(capsys, gw)
+    assert result.code != 0  # the failure propagates: no exit 0
+    row = the_retro(corpus.home)
+    assert row["state"] == "digesting" and row["lease_pid"] is None  # recovery may take it at once
+    assert not (state_dir_of(corpus.home) / "digests" / row["id"]).exists()
+    assert keys(cs) == []
 
 
 def test_a_term_ignoring_exec_child_is_killed_after_the_grace_and_only_it(

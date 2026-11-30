@@ -1,0 +1,58 @@
+{
+  "digest_bytes": 0,
+  "digest_format": 4,
+  "digest_sha256": "<digest_sha256>",
+  "manifest_bytes": 0,
+  "manifest_sha256": "<manifest_sha256>",
+  "marker_sha256": "d526adffaa8346bb7b150bb2ffccdf7c7ec005ec017802659a65c48034a1f14a",
+  "metrics": {
+    "s1.agents": 0,
+    "s1.cache_read_tokens": 0,
+    "s1.cache_write_tokens": 0,
+    "s1.compactions": 0,
+    "s1.denials": 0,
+    "s1.estimated_usd": 0.0,
+    "s1.input_tokens": 1,
+    "s1.interruptions": 0,
+    "s1.output_tokens": 10,
+    "s1.tool_calls": 0,
+    "s1.tool_errors": 0,
+    "s2.agents": 0,
+    "s2.cache_read_tokens": 0,
+    "s2.cache_write_tokens": 0,
+    "s2.compactions": 0,
+    "s2.denials": 0,
+    "s2.estimated_usd": 0.0,
+    "s2.input_tokens": 1,
+    "s2.interruptions": 0,
+    "s2.output_tokens": 10,
+    "s2.tool_calls": 0,
+    "s2.tool_errors": 0,
+    "total.agents": 0,
+    "total.cache_read_tokens": 0,
+    "total.cache_write_tokens": 0,
+    "total.compactions": 0,
+    "total.denials": 0,
+    "total.estimated_usd": 0.0,
+    "total.input_tokens": 2,
+    "total.interruptions": 0,
+    "total.output_tokens": 20,
+    "total.tool_calls": 0,
+    "total.tool_errors": 0
+  },
+  "retro_id": "<retro_id>",
+  "sections": [
+    {
+      "ref": "s1",
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "sha256": "<sha256>"
+    },
+    {
+      "ref": "s2",
+      "session_id": "22222222-2222-4222-8222-222222222222",
+      "sha256": "<sha256>"
+    }
+  ],
+  "skipped": [],
+  "v": 1
+}

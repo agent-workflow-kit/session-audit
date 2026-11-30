@@ -10,6 +10,7 @@ from columns only: no artifact is decoded, so a row carries no model text.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -25,10 +26,12 @@ __all__ = [
     "resolve_retro",
     "resolve_retros",
     "superseded",
+    "superseded_by",
     "with_superseded",
 ]
 
 MAX_PREFIX_MATCHES = 20
+_RETRO_ID = re.compile(r"ra-[a-z2-7]{8}", re.ASCII)
 _ID_GLOB = "ra-[a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]"
 _PAGE = 200
 
@@ -103,6 +106,20 @@ def superseded(conn: sqlite3.Connection, retro_id: str) -> bool:
     return bool(row and row[0])
 
 
+def superseded_by(conn: sqlite3.Connection, retro_id: str) -> str | None:
+    """The id of the newest later ``done`` retro with the same key and a usable artifact (the one
+    that supersedes ``retro_id``), None when there is none."""
+    row = conn.execute(
+        "SELECT n.id FROM retros r JOIN retros n ON n.key = r.key AND n.state = 'done' "
+        f"AND {_ARTIFACT_OK.format(r='n')} "
+        "AND (n.created_at > r.created_at OR (n.created_at = r.created_at AND n.id > r.id)) "
+        "WHERE r.id = ? ORDER BY n.created_at DESC, n.id DESC LIMIT 1",
+        (retro_id,),
+    ).fetchone()
+    found = None if row is None else row[0]
+    return found if isinstance(found, str) and _RETRO_ID.fullmatch(found) else None
+
+
 def with_superseded(conn: sqlite3.Connection, retro: dict[str, Any]) -> dict[str, Any]:
     return {**retro, "superseded": superseded(conn, retro["id"])}
 
@@ -120,13 +137,20 @@ _LIST_COLUMNS = (
     "SELECT r.id, r.key, r.state, r.reason, r.created_at, r.started_at, r.finished_at, "
     "r.scope, r.resolved_scope, r.counts, r.skill, r.model, r.session_map, r.warnings, "
     "r.dropped, r.cost_usd, r.turns, r.sandbox, r.outcome, r.csession_id, r.redacted, "
-    "r.again_of, r.mode, "
+    "r.again_of, r.mode, {attempt} AS attempt, "
     f"{SUPERSEDED_SQL} AS superseded, "
     "EXISTS (SELECT 1 FROM retro_artifacts a WHERE a.retro_id = r.id) AS has_artifact, "
     "(SELECT a.summary FROM retro_artifacts a WHERE a.retro_id = r.id) AS summary, "
     "(SELECT s.cleanup_state FROM retro_sessions s WHERE s.csession_id = r.csession_id) "
     "AS cleanup_state FROM retros r"
 )
+
+
+def _list_columns(conn: sqlite3.Connection) -> str:
+    """``_LIST_COLUMNS`` for this store: a read never applies a migration, so a store that has not
+    taken 4400 yet has no ``retros.attempt`` and every retro is attempt 1."""
+    has_attempt = any(r[1] == "attempt" for r in conn.execute("PRAGMA table_info(retros)"))
+    return _LIST_COLUMNS.format(attempt="r.attempt" if has_attempt else "1")
 
 
 def _where(filters: ListFilters) -> tuple[str, list[Any]]:
@@ -161,7 +185,7 @@ def list_rows(
     body aside) is skipped and counted in ``unfit[0]``, not toward ``limit``."""
     where, params = _where(filters)
     cursor = conn.execute(
-        f"{_LIST_COLUMNS} WHERE {where} ORDER BY r.created_at DESC, r.id DESC", params
+        f"{_list_columns(conn)} WHERE {where} ORDER BY r.created_at DESC, r.id DESC", params
     )
     names = [column[0] for column in cursor.description]
     rows: list[dict[str, Any]] = []

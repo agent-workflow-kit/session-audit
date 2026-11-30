@@ -73,14 +73,14 @@ def test_the_row_has_every_column_written_as_the_data_model_says(
 ) -> None:
     prepared_corpus(gw, corpus, capsys)
     written: list[str] = []
-    real_write = retrofiles.write_run_files
+    real_write = retrofiles.write_prompt_file
 
     def keep_prompt(*args: Any, **kwargs: Any) -> Any:
-        files = real_write(*args, **kwargs)
-        written.append(Path(files.prompt).read_text())  # cleanup removes it at the end of the run
-        return files
+        path = real_write(*args, **kwargs)
+        written.append(Path(path).read_text())  # cleanup removes it at the end of the run
+        return path
 
-    monkeypatch.setattr(retrolaunch.retrofiles, "write_run_files", keep_prompt)
+    monkeypatch.setattr(retrolaunch.retrofiles, "write_prompt_file", keep_prompt)
     flags = ("--model", "some-model", "--session", S1[:8], "--session", S2, "--since", "3650d")
     plan_key = run_retro(capsys, gw, "--dry-run", *flags).doc["key"]
     session_run(cs, "blocked")
@@ -243,12 +243,14 @@ def test_a_step_15_file_that_cannot_be_written_ends_failed_and_refunds_the_start
     assert not (state / "prompts" / row["id"]).exists()
 
 
-def test_a_full_disk_at_step_15_is_retryable(
+@pytest.mark.parametrize("writer", ["write_digest_files", "write_prompt_file"])
+def test_a_full_disk_at_step_14_or_15_is_retryable(
     corpus: Corpus,
     gw: RetroGateway,
     cs: FakeClaudeSession,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    writer: str,
 ) -> None:
     prepared_corpus(gw, corpus, capsys)
     session_run(cs)
@@ -256,7 +258,7 @@ def test_a_full_disk_at_step_15_is_retryable(
     def full(*args: Any, **kwargs: Any) -> Any:
         raise retrofiles.FilesError("full", retryable=True)
 
-    monkeypatch.setattr(retrolaunch.retrofiles, "write_run_files", full)
+    monkeypatch.setattr(retrolaunch.retrofiles, writer, full)
     error = error_of(launch(capsys, gw), 12, "store_unwritable")
     assert error["details"]["retryable"] is True
     assert (the_retro(corpus.home)["state"]) == "failed"
@@ -632,6 +634,7 @@ def test_post_retro_and_post_attention_fire_once_for_a_failed_retro(
         "retro_id": row["id"],
         "failure_reason": "session_failed",
         "csession_id": CSID,
+        "attempt": 1,
     }
 
 

@@ -7,6 +7,7 @@ table could hold."""
 from __future__ import annotations
 
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -457,6 +458,63 @@ def test_a_row_whose_retro_records_another_session_is_skipped_without_a_call(
     script_cleanup(cs)
     assert run_cleanup(gw, corpus, verify=True)[0] == "skipped"
     assert keys(cs) == [] and made["project"].exists()
+
+
+def archive_attempt(home: Path, csid: str | None, attempt: int = 1) -> None:
+    """The ``retro_attempts`` row of an earlier attempt of the retro (#44)."""
+    conn = sqlite3.connect(state_dir_of(home) / "state.db")
+    try:
+        conn.execute(
+            "INSERT INTO retro_attempts "
+            "(retro_id, attempt, state, reason, csession_id, archived_at) "
+            "VALUES (?, ?, 'failed', 'session_failed', ?, 0)",
+            (RETRO, attempt, csid),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_a_row_the_archive_of_its_retro_records_is_cleaned_like_the_current_one(
+    gw: RetroGateway, corpus: Corpus, cs: FakeClaudeSession
+) -> None:
+    orphan(corpus.home, state="done", csid=OTHER)  # the retro's current attempt has another session
+    archive_attempt(corpus.home, CSID)  # ...and this one is the session of its first attempt
+    plant_session(corpus.home)
+    script_cleanup(cs)
+    assert run_cleanup(gw, corpus)[0] != "skipped"  # bound: the cleanup went on
+    assert keys(cs) == ["forget"]
+
+
+def test_a_row_the_archive_does_not_record_is_still_skipped_without_a_call(
+    gw: RetroGateway, corpus: Corpus, cs: FakeClaudeSession
+) -> None:
+    orphan(corpus.home, state="done", csid=OTHER)
+    archive_attempt(corpus.home, OTHER)  # an archived id that is not this row's
+    archive_attempt(corpus.home, None, attempt=2)
+    made = plant_transcripts(corpus)
+    plant_session(corpus.home)
+    script_cleanup(cs)
+    assert run_cleanup(gw, corpus, verify=True)[0] == "skipped"
+    assert keys(cs) == [] and made["project"].exists()
+
+
+def test_the_archive_of_another_retro_binds_nothing(
+    gw: RetroGateway, corpus: Corpus, cs: FakeClaudeSession
+) -> None:
+    orphan(corpus.home, state="done", csid=OTHER)
+    conn = sqlite3.connect(state_dir_of(corpus.home) / "state.db")
+    conn.execute(
+        "INSERT INTO retro_attempts (retro_id, attempt, state, reason, csession_id, archived_at) "
+        "VALUES ('ra-zzzzzzzz', 1, 'failed', 'session_failed', ?, 0)",
+        (CSID,),
+    )
+    conn.commit()
+    conn.close()
+    plant_session(corpus.home)
+    script_cleanup(cs)
+    assert run_cleanup(gw, corpus, verify=True)[0] == "skipped"
+    assert keys(cs) == []
 
 
 def test_a_row_whose_retro_has_no_session_recorded_is_skipped_without_a_call(

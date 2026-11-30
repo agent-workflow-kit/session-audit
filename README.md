@@ -43,7 +43,7 @@ session-audit retro run --since 7d --project ~/dev/my-project --dry-run
 session-audit cron install --ingest-every 1h
 ```
 
-`validate` checks the config, the transcript roots, the store and claude-session without writing anything. A dry-run retro prints the plan (which sessions, how many digest bytes, the content key) and spends nothing.
+`validate` checks the config, the transcript roots, the store and claude-session without writing anything (the one exception: with a `file` publish target configured it creates and removes two temporary dotfiles in that target's directory to test hard links). A dry-run retro prints the plan (which sessions, how many digest bytes, the content key) and spends nothing.
 
 ## Reading your usage
 
@@ -68,6 +68,7 @@ session-audit prune
 - `usage --by` takes at most two dimensions: `day`, `week`, `month`, `project`, `model`, `kind`, `entrypoint`, `tool`, `session`, `label=<key>`.
 - `export` prints JSON lines for `sessions`, `usage` or `retros`.
 - `prune` applies the retention keys (`retention.*`) and the housekeeping of unfinished retros; it asks for no confirmation because it only applies configured policy.
+- With `harness.records` listing `agent-spawn` and/or `review-run`, `ingest` also copies those tools' ids, states, times, counts and costs, and `sessions`, `show`, `export sessions` and `usage --by review_repo|review_state` join them to sessions by recorded ids only. `prune` removes those rows by their own age (`retention.sessions`) and every row of a source you removed from the list; a full table (100,000 rows) frees up only that way. `validate` warns `records_unusable` when the last collection found a source missing, too old or failing, and `validate --probe` re-checks each listed source's `--version` (nothing else is started).
 - Every command takes `--json`. Times in `--since` and `--until` are an ISO time, a date, or a duration ago such as `7d`.
 
 ## Retros
@@ -105,7 +106,7 @@ session-audit validate --probe
 session-audit validate --json
 ```
 
-`validate` is offline and read-only: it never writes, migrates, recovers or runs a hook. It prints one `name: ok` or `name: failed (reason)` line per check (`config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and with `--probe` also `probe_kinds` and `probe_sandbox`) and one `warning: NAME` line per warning. It exits 0 when everything passes, 2 for an invalid config and 12 for a failed check.
+`validate` is offline and read-only: it never writes (one exception: with a `file` publish target configured it creates and removes two temporary `.session-audit-validate-*` files in that target's directory to test hard links; a hard kill in between can leave one, which you may delete), migrates, recovers or runs a hook. It prints one `name: ok` or `name: failed (reason)` line per check (`config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, and with `--probe` also `probe_kinds` and `probe_sandbox`) and one `warning: NAME` line per warning. It exits 0 when everything passes, 2 for an invalid config and 12 for a failed check.
 
 Besides `claude-session --version` and reading the crontab, only `--probe` runs programs: it asks claude-session (`kinds --json`) whether the `audit` profile resolves and whether a sandbox is available. Under an unsafe config `--probe` runs nothing and the version check uses the default `claude-session`. Hooks never run. Output carries closed tokens only, never config values or paths.
 

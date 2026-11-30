@@ -8,7 +8,7 @@ the rest waits for the next housekeeping)::
 
     for each non-final retro whose lease is not live (oldest first):
         take_over(lease) -- rowcount 0 means another process has it: skip -- then renew it
-        csession id unset                  delete_local (and the digest) -> failed/runner_lost
+        csession id unset                  delete_local -> failed/runner_lost (the digest stays)
         a session the tool did not record  nothing is touched, failed/runner_lost + recovery_skipped
         claude-session absent or too old   release the lease, defer (the retro stays as it was)
         status (60 s)                      not exit 0 or 10, or an unusable document: release, defer
@@ -214,8 +214,8 @@ class _Run:
 
     def _load(self, retro_id: str) -> tuple[Any, ...] | None:
         return self.store.conn.execute(
-            "SELECT key, state, again_of, csession_id, digest_sha256, cost_usd, warnings, mode "
-            "FROM retros WHERE id = ?",
+            "SELECT key, state, again_of, csession_id, digest_sha256, cost_usd, warnings, mode, "
+            "attempt FROM retros WHERE id = ?",
             (retro_id,),
         ).fetchone()
 
@@ -224,8 +224,8 @@ class _Run:
         if row is None or row[1] in FINAL_STATES:
             held.release()
             return
-        key, state, again_of, csid, digest_sha256, cost_usd, _warnings, mode = row
-        retro = Retro(self.ctx, self.store, held, retro_id, key, again_of, mode)
+        key, state, again_of, csid, digest_sha256, cost_usd, _warnings, mode, attempt = row
+        retro = Retro(self.ctx, self.store, held, retro_id, key, again_of, mode, attempt)
         retro.actor = RECOVER_ACTOR
         retro.state = state
         retro.digest_sha256 = digest_sha256
@@ -278,8 +278,8 @@ class _Run:
     ) -> None:
         gw, state_dir = self.gw, self.ctx.state_path()
         retrofiles.delete_local(gw, state_dir, retro.id)
-        if retro.csession_id is None:
-            retrofiles.remove_digest(gw, state_dir, retro.id)  # never launched: no use for it
+        # the digest stays (a retro with no csession id included): the retro ends ``failed`` and
+        # can be resumed; ``retention.digests`` expires it
         columns: dict[str, Any] = {}
         if skipped:
             columns["warnings"] = json.dumps(
@@ -493,6 +493,7 @@ class _Run:
                     self.ctx.settings.retention.log,
                     self.ctx.settings.transcript_roots,
                     self.ctx.settings.zone(),
+                    (),
                 )
                 report = retention.Report()
                 retention.expire_digests(

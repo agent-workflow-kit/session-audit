@@ -1365,3 +1365,74 @@ def test_both_sources_collect_agent_spawn_first(
     assert run.doc["records"]["review_run"]["state"] == "ok"
     names = [p for p in gateway.programs if p in ("agent-spawn", "review-run")]
     assert names == ["agent-spawn", "agent-spawn", "review-run", "review-run"]
+
+
+def _prune_records(store: Store, listed: tuple[str, ...] = ("review-run",)) -> None:
+    from datetime import timedelta
+
+    from session_audit import retention
+
+    zone = __import__("zoneinfo").ZoneInfo("UTC")
+    day = timedelta(days=400)
+    config = retention.Settings(day, day, day, day, (), zone, listed)
+    retention.record_rows(store.conn, store.transaction, NOW_MS, config, retention.Report())
+
+
+def test_a_capped_table_recovers_as_prune_removes_old_rows_and_keeps_recent_ones(
+    gw: Script, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(records, "ROW_CAP", 2)
+    publish(gw, [1, 2])
+    collect(gw, store)
+    publish(gw, [1, 2, 3])
+    counts = collect(gw, store)
+    assert counts.review_run.state == "partial" and rows(store) == [rid(1), rid(2)]
+    # Run 1 ages out (finished long ago); run 2 stays recent.
+    old = NOW_MS - 401 * DAY_MS
+    store.conn.execute(
+        "UPDATE review_records SET created_at = ?, finished_at = ? WHERE run_id = ?",
+        (old, old, rid(1)),
+    )
+    store.conn.commit()
+    _prune_records(store)
+    assert rows(store) == [rid(2)]  # the valid recent row survives the prune
+    publish(gw, [2, 3])  # review-run no longer lists the aged-out run either
+    counts = collect(gw, store)
+    assert counts.review_run.state == "ok" and counts.warnings == []
+    assert rows(store) == [rid(2), rid(3)]
+
+
+def test_a_table_at_the_cap_with_only_recent_rows_loses_nothing_to_prune(
+    gw: Script, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(records, "ROW_CAP", 2)
+    publish(gw, [1, 2])
+    collect(gw, store)
+    _prune_records(store)
+    assert rows(store) == [rid(1), rid(2)]
+    publish(gw, [1, 2, 3])
+    assert collect(gw, store).review_run.state == "partial"  # still capped, nothing evicted
+
+
+def test_collect_and_prune_agree_at_the_cutoff(gw: Script, store: Store) -> None:
+    from datetime import timedelta
+
+    at = (_dt("2026-06-01T12:00:00Z") - timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    older = (_dt("2026-06-01T12:00:00Z") - timedelta(days=400, milliseconds=1)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%f"
+    )[:-3] + "Z"
+    gw.listing = list_doc(
+        [doc(1, created_at=at, finished_at=at), doc(2, created_at=older, finished_at=older)]
+    )
+    collect(gw, store)
+    assert rows(store) == [rid(1)]  # at the cutoff is stored, one ms older is not
+    from session_audit import retention
+
+    report = retention.Report()
+    day = timedelta(days=400)
+    config = retention.Settings(
+        day, day, day, day, (), __import__("zoneinfo").ZoneInfo("UTC"), ("review-run",)
+    )
+    retention.record_rows(store.conn, store.transaction, NOW_MS, config, report)
+    assert report.tables["review_records"] == 0
+    assert rows(store) == [rid(1)]

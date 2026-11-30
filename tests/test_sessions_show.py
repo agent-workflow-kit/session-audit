@@ -28,6 +28,11 @@ from .ingesthelp import S1, S2, S3, Corpus, TickGateway, ingest, state_dir_of
 from .schemas import validate
 from .storehelp import ClockedGateway
 
+NO_RECORDS_STORE = {
+    "agent_spawn": {"state": None, "checked_at": None, "last_ok_at": None},
+    "review_run": {"state": None, "checked_at": None, "last_ok_at": None},
+}
+
 
 @pytest.fixture
 def gw(monkeypatch: pytest.MonkeyPatch) -> TickGateway:
@@ -153,7 +158,11 @@ def test_no_store_gives_an_empty_listing_and_creates_nothing(
     assert result.doc == {
         "sessions": [],
         "truncated": False,
-        "store": {"last_ingest_at": None, "last_complete_ingest_at": None},
+        "store": {
+            "last_ingest_at": None,
+            "last_complete_ingest_at": None,
+            "records": NO_RECORDS_STORE,
+        },
     }
     assert_golden(result.doc, "sessions-empty")
     assert not state_dir_of(_private_environment).exists()
@@ -647,7 +656,7 @@ def test_derive_is_not_bypassed_for_values(
     finally:
         conn.close()
     for session in sessions(capsys, gw).doc["sessions"]:
-        assert {k: v for k, v in session.items() if k != "harness"} == expected[
+        assert {k: v for k, v in session.items() if k not in ("harness", "records")} == expected[
             session["session_id"]
         ]
 
@@ -767,12 +776,14 @@ def test_freshness_reads_the_meta_timestamps(
     assert store == {
         "last_ingest_at": "2023-11-14T22:15:23.456Z",
         "last_complete_ingest_at": "2023-11-14T22:13:20Z",
+        "records": NO_RECORDS_STORE,
     }
     assert run(capsys, gw, "show", "--json", S1).doc["store"] == store
     set_meta(last_ingest_at="soon", last_complete_ingest_at="1.5")
     assert sessions(capsys, gw).doc["store"] == {
         "last_ingest_at": None,
         "last_complete_ingest_at": None,
+        "records": NO_RECORDS_STORE,
     }
 
 
