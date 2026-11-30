@@ -1,0 +1,2 @@
+ra-caaaaaaa failed/runner_lost 1970-01-01T00:00:02Z findings=0 candidates=0 key=aaaaaaaaaaaa
+--- stderr ---

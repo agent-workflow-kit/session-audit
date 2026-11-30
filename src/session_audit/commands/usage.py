@@ -1,36 +1,20 @@
 """``usage``: deterministic analytics over counted events (interface, Commands, ``usage``).
 
-Flow: the Session filters (without time bounds: ``--since`` and ``--until`` narrow events here)
-select the sessions, ``aggregate.usage`` folds their counted events in chunks of session ids.
+Flow: the arguments become a ``readdocs.UsageRequest`` (the Session filters without time bounds:
+``--since`` and ``--until`` narrow events here); ``readdocs.usage_document`` runs the query.
 """
 
 from __future__ import annotations
 
 import argparse
-import dataclasses
-import sqlite3
 from typing import Any
 
-from .. import aggregate, errors
 from .. import args as a
+from .. import errors
 from ..command import Command, Context
-from ..grammar import GrammarError, parse_label_key, parse_time_zone, parse_when
-from ..sessionquery import build_filters, freshness, one_line, put, read_store
-
-DIMENSIONS = (
-    "day",
-    "week",
-    "month",
-    "project",
-    "model",
-    "kind",
-    "entrypoint",
-    "tool",
-    "session",
-    "review_repo",
-    "review_state",
-)
-MAX_DIMENSIONS = 2
+from ..grammar import GrammarError, parse_time_zone, parse_when
+from ..readdocs import DIMENSIONS, UsageRequest, parse_dimensions, usage_document
+from ..sessionquery import build_filters, one_line, put
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -44,30 +28,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tz", metavar="ZONE", help="a time zone for day, week and month")
     a.add_owner_filter(parser)
     a.add_limit(parser)
-
-
-def parse_dimensions(value: str) -> list[str]:
-    """The ``--by`` list: one or two distinct dimensions, ``label=<key>`` allowed."""
-    hint = "Use one or two of: " + ", ".join(DIMENSIONS) + ", label=<key>."
-    if len(value) > 512:
-        raise errors.usage("invalid dimensions", field="--by", hint=hint)
-    parts = value.split(",")
-    if not 1 <= len(parts) <= MAX_DIMENSIONS:
-        raise errors.usage("invalid dimensions", field="--by", hint=hint)
-    for part in parts:
-        if part in DIMENSIONS:
-            continue
-        name, sep, key = part.partition("=")
-        if name == "label" and sep:
-            try:
-                parse_label_key(key, field="--by")
-            except GrammarError as exc:
-                raise errors.from_grammar(exc) from None
-            continue
-        raise errors.usage("invalid dimensions", field="--by", hint=hint)
-    if len(set(parts)) != len(parts):
-        raise errors.usage("invalid dimensions", field="--by", hint="Name each dimension once.")
-    return parts
 
 
 def check(ctx: Context, args: argparse.Namespace) -> None:
@@ -99,34 +59,16 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
             return None
         return parse_when(value, field=f"--{name}", now=now, time_zone=ctx.settings.zone())
 
-    since_ms, until_ms = aggregate.window_bounds(when("since"), when("until"))
-    query = aggregate.UsageQuery(tuple(args.by), zone, since_ms, until_ms, args.limit)
-    session_filters = dataclasses.replace(filters, since=None, until=None)
-
-    def read(
-        conn: sqlite3.Connection | None,
-    ) -> tuple[aggregate.UsageResult, dict[str, Any]]:
-        listed = ctx.settings.harness.records
-        return aggregate.usage(conn, ctx, session_filters, query), freshness(conn, listed)
-
-    result, store = read_store(ctx, read)
-    if result.window_rounded:
+    request = UsageRequest(tuple(args.by), filters, zone, when("since"), when("until"), args.limit)
+    document, _extras = usage_document(ctx, request)
+    if document["window_rounded"]:
         ctx.note(
             "note: rolled-up totals were windowed by 15-minute slot at a --since/--until bound"
         )
     if ctx.json:
-        ctx.emit_json(
-            {
-                "by": args.by,
-                "rows": result.rows,
-                "totals": result.totals,
-                "truncated": result.truncated,
-                "window_rounded": result.window_rounded,
-                "store": store,
-            }
-        )
+        ctx.emit_json(document)
         return 0
-    print_table(ctx, args.by, result, store)
+    print_table(ctx, document)
     return 0
 
 
@@ -153,20 +95,20 @@ def _line(label: str, row: dict[str, object]) -> str:
     )
 
 
-def print_table(
-    ctx: Context, by: list[str], result: aggregate.UsageResult, store: dict[str, Any]
-) -> None:
+def print_table(ctx: Context, document: dict[str, Any]) -> None:
     """One line per row; every key part is untrusted and goes through ``one_line`` once."""
-    put(ctx, "by " + ", ".join(one_line(d) for d in by))
-    for row in result.rows:
+    put(ctx, "by " + ", ".join(one_line(d) for d in document["by"]))
+    for row in document["rows"]:
         keys = row["key"]
         assert isinstance(keys, list)
         label = " / ".join("(none)" if k is None else one_line(k) for k in keys)
         put(ctx, _line(label, row))
-    more = " (more matched; raise --limit)" if result.truncated else ""
-    put(ctx, f"{_count(len(result.rows), 'row')}{more}")
-    put(ctx, _line("total", result.totals))
-    put(ctx, f"last ingest: {store['last_ingest_at'] or 'never'}")
+    more = " (more matched; raise --limit)" if document["truncated"] else ""
+    put(ctx, f"{_count(len(document['rows']), 'row')}{more}")
+    put(ctx, _line("total", document["totals"]))
+    put(ctx, f"last ingest: {document['store']['last_ingest_at'] or 'never'}")
 
+
+__all__ = ["COMMANDS", "DIMENSIONS", "parse_dimensions", "print_table"]
 
 COMMANDS = (Command(("usage",), "usage analytics over counted events", add_arguments, check, run),)

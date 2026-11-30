@@ -1,0 +1,4 @@
+33333333-3333-4333-8333-333333333333  2021-05-06T07:03:20Z  24 tokens  $0.00  /a/b/c
+1 session (more matched; raise --limit)
+last ingest: 2026-01-01T00:00:00Z
+--- stderr ---

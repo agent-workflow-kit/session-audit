@@ -26,7 +26,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 from decimal import Decimal
@@ -40,6 +40,7 @@ from .sessionquery import (
     RecordJoin,
     Snapshot,
     _us,
+    checked,
     selected,
     session_json,
     snapshot_index,
@@ -345,9 +346,15 @@ def _order(key: tuple[str | None, ...]) -> tuple[tuple[bool, str], ...]:
 
 
 def usage(
-    conn: sqlite3.Connection | None, ctx: Context, filters: Filters, q: UsageQuery
+    conn: sqlite3.Connection | None,
+    ctx: Context,
+    filters: Filters,
+    q: UsageQuery,
+    check: Callable[[], None] | None = None,
 ) -> UsageResult:
-    """Rows, totals and ``truncated`` of one ``usage`` run (``filters`` has no time bounds)."""
+    """Rows, totals and ``truncated`` of one ``usage`` run (``filters`` has no time bounds).
+    ``check`` (None for the CLI) is called before each session is taken and before each chunk is
+    folded, and may raise to cancel the run (``readdocs``)."""
     prices = ctx.settings.prices
     bucketer = derive.Bucketer(q.zone)
     rows: dict[tuple[str | None, ...], Acc] = {}
@@ -366,6 +373,8 @@ def usage(
         def flush() -> None:
             nonlocal rounded
             if buffer:
+                if check is not None:
+                    check()
                 rounded |= _chunk(
                     conn, buffer, q, rows, totals, bucketer, sql_model, window, bounds, rolled
                 )
@@ -378,7 +387,7 @@ def usage(
             if any(d in RECORD_DIMENSIONS for d in q.dims)
             else None
         )
-        for values, snapshot in selected(conn, ctx, filters):
+        for values, snapshot in checked(selected(conn, ctx, filters), check):
             buffer.append(_meta(values, snapshot, joined))
             if len(buffer) >= CHUNK:
                 flush()
