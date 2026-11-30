@@ -372,7 +372,13 @@ class Filters:
     _label_texts: frozenset[str] = field(init=False, default=frozenset())
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "_label_texts", frozenset(f"{k}={v}" for k, v in self.labels))
+        labels = tuple(tuple(pair) for pair in self.labels)  # own copy: a frozen filter is deep
+        object.__setattr__(self, "labels", labels)
+        object.__setattr__(
+            self,
+            "_label_texts",
+            frozenset(f"{pair[0]}={pair[1]}" for pair in labels if len(pair) == 2),
+        )
 
     @property
     def needs_snapshot(self) -> bool:

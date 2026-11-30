@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from session_audit import derive, readdocs, sessionquery, store
+from session_audit import aggregate, derive, readdocs, sessionquery, store
 from session_audit.cli import main
 from session_audit.command import Context
 from session_audit.errors import CliError
@@ -85,11 +85,18 @@ def same(document: dict[str, Any]) -> dict[str, Any]:
         lambda: readdocs.UsageRequest(("day",), Filters(), UTC_ZONE, limit=True),  # type: ignore[arg-type]
         lambda: readdocs.UsageRequest(("day",), Filters(), UTC_ZONE, limit="5"),  # type: ignore[arg-type]
         lambda: readdocs.UsageRequest(("day",), Filters(), UTC_ZONE, since=datetime(2026, 1, 1)),
+        lambda: readdocs.UsageRequest(("day",), Filters(), UTC_ZONE, until=datetime(2026, 1, 1)),
+        lambda: readdocs.UsageRequest(("day",), Filters(since=datetime(2026, 1, 1)), UTC_ZONE),
+        lambda: readdocs.UsageRequest(("day",), Filters(until=datetime(2026, 1, 1)), UTC_ZONE),
+        lambda: readdocs.SessionsRequest(Filters(since=datetime(2026, 1, 1))),
+        lambda: readdocs.SessionsRequest(Filters(until=datetime(2026, 1, 1))),
         lambda: readdocs.UsageRequest(("day",), Filters(model="a\x1b[31m"), UTC_ZONE),
         lambda: readdocs.UsageRequest(("day",), Filters(project=""), UTC_ZONE),
         lambda: readdocs.UsageRequest(("day",), Filters(kind="Not Lower"), UTC_ZONE),
         lambda: readdocs.UsageRequest(("day",), Filters(entrypoint="other"), UTC_ZONE),
         lambda: readdocs.UsageRequest(("day",), Filters(labels=(("a b", "c"),)), UTC_ZONE),
+        # a key with `=` in it would be read back as another label: only a hand-built request can
+        lambda: readdocs.UsageRequest(("day",), Filters(labels=(("a=b", "c"),)), UTC_ZONE),
         lambda: readdocs.SessionsRequest(Filters(), sort="cheap"),
         lambda: readdocs.SessionsRequest(Filters(), limit=0),
         lambda: readdocs.ShowRequest("abc"),
@@ -100,6 +107,15 @@ def same(document: dict[str, Any]) -> dict[str, Any]:
         lambda: readdocs.RetroListRequest(ListFilters(states=("bogus",))),
         lambda: readdocs.RetroListRequest(ListFilters(key="xyz")),
         lambda: readdocs.RetroListRequest(ListFilters(skill="bare")),
+        lambda: readdocs.RetroListRequest(ListFilters(since_ms=2**70)),
+        lambda: readdocs.RetroListRequest(ListFilters(since_ms=2**63)),
+        lambda: readdocs.RetroListRequest(ListFilters(since_ms=-1)),
+        lambda: readdocs.RetroListRequest(ListFilters(since_ms=True)),  # type: ignore[arg-type]
+        lambda: readdocs.RetroListRequest(ListFilters(since_ms="5")),  # type: ignore[arg-type]
+        lambda: readdocs.RetroListRequest(ListFilters(session_id="bogus")),
+        lambda: readdocs.RetroListRequest(ListFilters(session_id=S1[:8])),
+        lambda: readdocs.RetroListRequest(ListFilters(session_id=S1 + "0")),
+        lambda: readdocs.RetroListRequest(ListFilters(session_id=5)),  # type: ignore[arg-type]
         lambda: readdocs.RetroListRequest(limit=5000),
         lambda: readdocs.RetroListRequest(session="1234"),
         lambda: readdocs.RetroListRequest(ListFilters(session_id=S1), session=S2),
@@ -111,6 +127,24 @@ def test_a_request_the_cli_would_refuse_is_a_usage_error(build: Any) -> None:
     assert caught.value.exit_code == 2
 
 
+@pytest.mark.parametrize(
+    ("build", "flag"),
+    [
+        (lambda m: readdocs.UsageRequest(("day",), Filters(), UTC_ZONE, since=m), "--since"),
+        (lambda m: readdocs.UsageRequest(("day",), Filters(), UTC_ZONE, until=m), "--until"),
+        (lambda m: readdocs.UsageRequest(("day",), Filters(since=m), UTC_ZONE), "--since"),
+        (lambda m: readdocs.UsageRequest(("day",), Filters(until=m), UTC_ZONE), "--until"),
+        (lambda m: readdocs.SessionsRequest(Filters(since=m)), "--since"),
+        (lambda m: readdocs.SessionsRequest(Filters(until=m)), "--until"),
+    ],
+)
+def test_a_naive_time_is_a_usage_error_naming_its_flag(build: Any, flag: str) -> None:
+    with pytest.raises(CliError) as caught:
+        build(datetime(2026, 1, 1))
+    assert caught.value.details["field"] == flag
+    build(datetime(2026, 1, 1, tzinfo=UTC))  # aware is fine
+
+
 def test_a_valid_request_is_normalized_and_immutable() -> None:
     show = readdocs.ShowRequest(S1.upper()[:12])
     assert show.session_id == S1[:12]
@@ -119,6 +153,23 @@ def test_a_valid_request_is_normalized_and_immutable() -> None:
     assert request.by == ("day", "label=team")
     with pytest.raises(AttributeError):
         request.limit = 5  # type: ignore[misc]
+
+
+def test_a_request_owns_its_filters_so_the_caller_cannot_change_it_later() -> None:
+    labels = [["team", "x"]]
+    states = ["failed"]
+    filters = Filters(labels=labels)  # type: ignore[arg-type]
+    listed = ListFilters(states=states)  # type: ignore[arg-type]
+    usage = readdocs.UsageRequest(("day",), filters, UTC_ZONE)
+    sessions = readdocs.SessionsRequest(filters)
+    retros = readdocs.RetroListRequest(listed)
+    labels.append(["other", "y"])
+    labels[0][1] = "changed"
+    states.append("done")
+    assert usage.filters.labels == (("team", "x"),)
+    assert usage.filters._label_texts == frozenset({"team=x"})
+    assert retros.filters.states == ("failed",)
+    assert len({hash(usage), hash(sessions), hash(retros)}) == 3
 
 
 def test_the_by_text_of_the_command_is_the_same_validator() -> None:
@@ -191,6 +242,7 @@ def test_sessions_document_is_the_json_of_the_command(
         assert code == 0, printed
         validate(printed, "session-audit/cli/sessions.json")
         assert same(document) == printed, argv
+        assert not extras.store_missing
         assert [v.session_id for v, _ in extras.rows] == [
             s["session_id"] for s in printed["sessions"]
         ]
@@ -243,29 +295,31 @@ def test_retro_documents_are_the_json_of_the_commands(
     gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     seeded(capsys, gw, home)
-    cases: list[tuple[readdocs.RetroListRequest, list[str]]] = [
-        (readdocs.RetroListRequest(), []),
+    # the third item: the stored retros the filters reach that do not fit (rid(3), created last)
+    cases: list[tuple[readdocs.RetroListRequest, list[str], int]] = [
+        (readdocs.RetroListRequest(), [], 1),
         (
             readdocs.RetroListRequest(ListFilters(states=("failed", "failed"))),
             ["--state", "failed"],
+            0,
         ),
-        (readdocs.RetroListRequest(limit=1), ["--limit", "1"]),
-        (readdocs.RetroListRequest(session=S2[:8]), ["--session", S2[:8]]),
-        (readdocs.RetroListRequest(session=S1), ["--session", S1]),
+        (readdocs.RetroListRequest(limit=1), ["--limit", "1"], 1),
+        (readdocs.RetroListRequest(session=S2[:8]), ["--session", S2[:8]], 0),
+        (readdocs.RetroListRequest(session=S1), ["--session", S1], 1),
         (
             readdocs.RetroListRequest(ListFilters(since_ms=1500)),
             ["--since", "1970-01-01T00:00:01.500Z"],
+            1,
         ),
     ]
-    for request, argv in cases:
+    for request, argv, unfit in cases:
         document, extras = readdocs.retro_list_document(ctx, request)
         code, printed = cli(capsys, gw, "retro", "list", *argv)
         assert code == 0, printed
         validate(printed, "session-audit/cli/retro-list.json")
         assert same(document) == printed, argv
         assert not extras.store_missing
-        # the row with a bad `warnings` is counted when the filters reach it
-        assert extras.unfit == (1 if argv in ([], ["--limit", "1"]) else extras.unfit)
+        assert extras.unfit == unfit, argv
     for retro in (rid(1), rid(2)):
         document, _ = readdocs.retro_show_document(ctx, readdocs.RetroShowRequest(retro))
         code, printed = cli(capsys, gw, "retro", "show", retro)
@@ -288,7 +342,11 @@ def test_a_missing_store_is_the_empty_document_and_a_flag(
     assert extras.store_missing and usage["rows"] == []
     assert same(usage) == cli(capsys, gw, "usage", "--by", "day")[1]
     sessions, extras = readdocs.sessions_document(ctx, readdocs.SessionsRequest(Filters()))
-    assert extras.store_missing is False  # sessions does not report it; the document is empty
+    assert extras.store_missing  # the document is the empty one
+    _, table_extras = readdocs.sessions_document(
+        ctx, readdocs.SessionsRequest(Filters()), want_document=False
+    )
+    assert table_extras.store_missing
     assert same(sessions) == cli(capsys, gw, "sessions")[1] and sessions["sessions"] == []
     retros, extras = readdocs.retro_list_document(ctx, readdocs.RetroListRequest())
     assert extras.store_missing and retros == {"retros": [], "truncated": False}
@@ -377,6 +435,142 @@ def test_a_read_a_writer_keeps_disturbing_is_the_retryable_store_error(
     assert len(attempts) == store.READ_ATTEMPTS
 
 
+# --- the shape the commands always printed -------------------------------------------------------
+
+
+def printed_text(capsys: pytest.CaptureFixture[str], gw: TickGateway, *argv: str) -> str:
+    capsys.readouterr()
+    assert main([*argv, "--json"], gateway=gw, stdin_is_tty=False) == 0
+    return capsys.readouterr().out
+
+
+def test_the_keys_of_every_document_keep_the_order_the_commands_printed(
+    gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seeded(capsys, gw, home)
+    retro_keys = list(readdocs.retro_show_document(ctx, readdocs.RetroShowRequest(rid(1)))[0])
+    cases: list[tuple[list[str], Any, list[str]]] = [
+        (
+            ["sessions"],
+            lambda: readdocs.sessions_document(ctx, readdocs.SessionsRequest(Filters())),
+            ["sessions", "truncated", "store"],
+        ),
+        (
+            ["usage", "--by", "day"],
+            lambda: readdocs.usage_document(
+                ctx, readdocs.UsageRequest(("day",), Filters(), UTC_ZONE)
+            ),
+            ["by", "rows", "totals", "truncated", "window_rounded", "store"],
+        ),
+        (
+            ["show", S1],
+            lambda: readdocs.show_document(ctx, readdocs.ShowRequest(S1)),
+            ["session", "agents", "usage", "truncated", "store"],
+        ),
+        (
+            ["retro", "list"],
+            lambda: readdocs.retro_list_document(ctx, readdocs.RetroListRequest()),
+            ["retros", "truncated"],
+        ),
+        (
+            ["retro", "show", rid(1)],
+            lambda: readdocs.retro_show_document(ctx, readdocs.RetroShowRequest(rid(1))),
+            retro_keys,
+        ),
+    ]
+    assert retro_keys[0] == "id" and retro_keys[-1] == "superseded"
+    for argv, build, order in cases:
+        text = printed_text(capsys, gw, *argv)
+        assert list(json.loads(text)) == order, argv
+        assert text.startswith('{"' + order[0] + '"'), argv
+        assert list(build()[0]) == order, argv
+
+
+# --- the documents answer what the flags ask ----------------------------------------------------
+
+
+def test_the_documents_answer_what_the_flags_ask_independently_of_the_commands(
+    gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seeded(capsys, gw, home)
+    ids = {S1, S2, S3}
+    retros = readdocs.retro_list_document
+    assert {r["id"] for r in retros(ctx, readdocs.RetroListRequest())[0]["retros"]} == {
+        rid(1),
+        rid(2),
+    }
+    only = retros(ctx, readdocs.RetroListRequest(session=S2[:8]))[0]["retros"]
+    assert [r["id"] for r in only] == [rid(2)]
+    by_session = readdocs.UsageRequest(("session",), Filters(), UTC_ZONE)
+    everything, _ = readdocs.usage_document(ctx, by_session)
+    assert {r["key"][0] for r in everything["rows"]} == ids
+    assert everything["totals"]["sessions"] == 3
+    since = datetime(2021, 5, 6, 7, 0, 30, tzinfo=UTC)
+    narrowed, _ = readdocs.usage_document(
+        ctx, readdocs.UsageRequest(("session",), Filters(), UTC_ZONE, since=since)
+    )
+    assert {r["key"][0] for r in narrowed["rows"]} == {S2, S3}
+    assert narrowed["totals"]["sessions"] == 2
+    # truncated: false at exactly `limit` rows, true at limit + 1
+    for limit, expected in ((3, False), (2, True)):
+        usage, _ = readdocs.usage_document(
+            ctx, readdocs.UsageRequest(("session",), Filters(), UTC_ZONE, limit=limit)
+        )
+        listed, _ = readdocs.sessions_document(
+            ctx, readdocs.SessionsRequest(Filters(), limit=limit)
+        )
+        assert usage["truncated"] is listed["truncated"] is expected
+        assert len(usage["rows"]) == len(listed["sessions"]) == min(limit, 3)
+    for limit, expected in ((2, False), (1, True)):
+        listed_retros, _ = retros(ctx, readdocs.RetroListRequest(limit=limit))
+        assert listed_retros["truncated"] is expected
+
+
+def test_the_unfit_count_is_the_one_of_the_attempt_that_returned(
+    gw: TickGateway,
+    ctx: Context,
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seeded(capsys, gw, home)
+    real = readdocs.list_rows
+    attempts: list[int] = []
+
+    def torn_once(conn: sqlite3.Connection, filters: Any, limit: int, unfit: list[int]) -> Any:
+        attempts.append(1)
+        if len(attempts) == 1:
+            unfit[0] += 7  # counted by an attempt that is then thrown away
+            raise store.StaleRead
+        return real(conn, filters, limit, unfit)
+
+    monkeypatch.setattr(readdocs, "list_rows", torn_once)
+    _, extras = readdocs.retro_list_document(ctx, readdocs.RetroListRequest())
+    assert len(attempts) == 2
+    assert extras.unfit == 1
+
+
+def test_a_retro_list_a_writer_keeps_disturbing_is_the_retryable_store_error(
+    gw: TickGateway,
+    ctx: Context,
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seeded(capsys, gw, home)
+    attempts: list[int] = []
+
+    def torn(conn: sqlite3.Connection, filters: Any, limit: int, unfit: list[int]) -> Any:
+        attempts.append(1)
+        raise store.StaleRead
+
+    monkeypatch.setattr(readdocs, "list_rows", torn)
+    with pytest.raises(CliError) as caught:
+        readdocs.retro_list_document(ctx, readdocs.RetroListRequest())
+    assert caught.value.exit_code == 12
+    assert len(attempts) == store.READ_ATTEMPTS
+
+
 # --- rolled-up data -------------------------------------------------------------------------------
 
 
@@ -449,14 +643,67 @@ def test_every_document_is_one_read_store_and_no_connection_outlives_it(
             opened[0].execute("SELECT 1")
 
 
+OWN_CONNECTION = frozenset(
+    {"connect", "open_read_only", "read_consistent", "open_store", "execute"}
+)
+
+
+def own_connection_uses(source: str) -> list[str]:
+    """What in ``source`` could open or use a connection outside ``read_store``: any reference to
+    one of the names (a call, an import with or without an alias, a bare attribute) and a
+    ``getattr`` on the ``sqlite3`` or ``store`` module (under any alias)."""
+    tree = ast.parse(source)
+    modules = {"sqlite3", "store"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            for alias in node.names:
+                if alias.asname and alias.name.split(".")[-1] in modules:
+                    modules.add(alias.asname)
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            found += [f"import {a.name}" for a in node.names if a.name in OWN_CONNECTION]
+        elif isinstance(node, ast.Name) and node.id in OWN_CONNECTION:
+            found.append(node.id)
+        elif isinstance(node, ast.Attribute) and node.attr in OWN_CONNECTION:
+            found.append(node.attr)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in modules
+        ):
+            found.append("getattr on a module")
+    return found
+
+
 def test_readdocs_never_opens_a_connection_of_its_own() -> None:
-    tree = ast.parse((SRC / "readdocs.py").read_text(encoding="utf-8"))
-    called = {
-        node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-    }
-    assert not called & {"connect", "open_read_only", "read_consistent", "open_store", "execute"}
+    assert own_connection_uses((SRC / "readdocs.py").read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "import sqlite3\nsqlite3.connect('x')",
+        "from sqlite3 import connect as c\nc('x')",
+        "from sqlite3 import connect",
+        "from .store import open_read_only as o",
+        "from .store import read_consistent",
+        "from . import store\nstore.open_store",
+        "import sqlite3 as s\ngetattr(s, 'conn' + 'ect')('x')",
+        "import sqlite3\ngetattr(sqlite3, name)",
+        "from . import store as st\ngetattr(st, name)",
+        "def f(conn):\n    conn.execute('SELECT 1')",
+    ],
+)
+def test_the_connection_check_flags_every_way_around_it(snippet: str) -> None:
+    assert own_connection_uses(snippet)
+
+
+def test_the_connection_check_leaves_ordinary_code_alone() -> None:
+    assert own_connection_uses("import sqlite3\nx: sqlite3.Connection\ngetattr(obj, 'a')") == []
 
 
 # --- cancellation ---------------------------------------------------------------------------------
@@ -480,15 +727,43 @@ def all_calls(ctx: Context) -> dict[str, Any]:
     }
 
 
+def record_opens(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The connections ``store.open_read_only`` hands out from now on."""
+    opened: list[Any] = []
+    real_open = store.open_read_only
+
+    def recording_open(*args: Any, **kwargs: Any) -> Any:
+        conn = real_open(*args, **kwargs)
+        if conn is not None:
+            opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(store, "open_read_only", recording_open)
+    return opened
+
+
+def assert_one_read_and_closed(opened: list[Any]) -> None:
+    assert len(opened) == 1  # one read: a cancel is not retried
+    with pytest.raises(sqlite3.ProgrammingError):  # closed
+        opened[0].execute("SELECT 1")
+
+
 @pytest.mark.parametrize("name", ["usage", "sessions", "show", "retro list", "retro show"])
 def test_a_set_cancel_raises_cancelled_not_a_store_error(
-    name: str, gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+    name: str,
+    gw: TickGateway,
+    ctx: Context,
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seeded(capsys, gw, home)
+    opened = record_opens(monkeypatch)
     cancel = threading.Event()
     cancel.set()
     with pytest.raises(readdocs.Cancelled):
         all_calls(ctx)[name](cancel)
+    assert_one_read_and_closed(opened)
     assert not issubclass(readdocs.Cancelled, (sqlite3.Error, store.StaleRead, CliError))
     cancel.clear()  # an unset event changes nothing
     assert all_calls(ctx)[name](cancel)[0] == all_calls(ctx)[name](None)[0]
@@ -516,9 +791,43 @@ def test_cancel_between_derive_batches_stops_before_the_next_batch(
         return real(*args, **kwargs)
 
     monkeypatch.setattr(derive, "_derive_batch", counting)
+    opened = record_opens(monkeypatch)
     with pytest.raises(readdocs.Cancelled):
         all_calls(ctx)[name](cancel)
     assert len(batches) == 2
+    assert_one_read_and_closed(opened)
+
+
+def test_cancel_before_a_chunk_is_folded_stops_before_that_chunk(
+    gw: TickGateway,
+    ctx: Context,
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seeded(capsys, gw, home)
+    monkeypatch.setattr(aggregate, "CHUNK", 1)  # every session is its own chunk
+    cancel = threading.Event()
+    real_meta = aggregate._meta
+    real_chunk = aggregate._chunk
+    chunks: list[int] = []
+
+    def cancelling(*args: Any, **kwargs: Any) -> Any:
+        meta = real_meta(*args, **kwargs)
+        cancel.set()  # after the session is taken, before its chunk is folded
+        return meta
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        chunks.append(1)
+        return real_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(aggregate, "_meta", cancelling)
+    monkeypatch.setattr(aggregate, "_chunk", counting)
+    opened = record_opens(monkeypatch)
+    with pytest.raises(readdocs.Cancelled):
+        all_calls(ctx)["usage"](cancel)
+    assert chunks == []
+    assert_one_read_and_closed(opened)
 
 
 def test_cancel_none_runs_the_same_statements_as_an_unset_event(

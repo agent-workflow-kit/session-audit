@@ -139,6 +139,9 @@ def check_limit(limit: object) -> int:
 
 def check_session_filters(filters: Filters) -> None:
     """Each value of ``filters`` through the validator of the flag it stands for."""
+    for flag, moment in (("--since", filters.since), ("--until", filters.until)):
+        if moment is not None and (not isinstance(moment, datetime) or moment.tzinfo is None):
+            raise errors.usage("invalid time", field=flag)
     if filters.project is not None:
         a.check_path(filters.project, "--project")
     for name in ("kind", "outcome"):
@@ -149,12 +152,15 @@ def check_session_filters(filters: Filters) -> None:
         a.check_model(filters.model, "--model")
     if filters.entrypoint is not None and filters.entrypoint not in ENTRYPOINTS:
         raise errors.usage("invalid entrypoint", field="--entrypoint")
-    for key, value in filters.labels:
+    for pair in filters.labels:
+        if len(pair) != 2 or not all(isinstance(part, str) for part in pair):
+            raise errors.usage("invalid label", field="--label")
+        key, value = pair
         try:
             parsed = parse_label(f"{key}={value}", field="--label")
         except GrammarError as exc:
             raise errors.from_grammar(exc) from None
-        if parsed != (key, value):
+        if parsed != (key, value):  # a key with an `=` in it reads back as another label
             raise errors.usage("invalid label", field="--label")
 
 
@@ -180,9 +186,9 @@ class UsageRequest:
         _set(self, "by", tuple(check_dimensions(list(self.by))))
         check_session_filters(self.filters)
         check_limit(self.limit)
-        for moment in (self.since, self.until):
+        for flag, moment in (("--since", self.since), ("--until", self.until)):
             if moment is not None and moment.tzinfo is None:
-                raise errors.usage("invalid time", field="--since")
+                raise errors.usage("invalid time", field=flag)
 
 
 @dataclass(frozen=True)
@@ -232,8 +238,21 @@ class RetroListRequest:
             a.check_retro_key(self.filters.key)
         if self.filters.skill is not None:
             a.check_skill(self.filters.skill)
-        if self.filters.session_id is not None and self.session is not None:
-            raise errors.usage("invalid session", field="--session")
+        since_ms = self.filters.since_ms
+        if since_ms is not None and (
+            isinstance(since_ms, bool) or not isinstance(since_ms, int) or not 0 <= since_ms < 2**63
+        ):
+            raise errors.usage("invalid time", field="--since")
+        if self.filters.session_id is not None:
+            if self.session is not None:
+                raise errors.usage("invalid session", field="--session")
+            try:
+                full = parse_session_prefix(self.filters.session_id, field="--session")
+            except GrammarError as exc:
+                raise errors.from_grammar(exc) from None
+            if len(full) != 36:  # a filter takes a whole id; a prefix is ``session``
+                raise errors.usage("invalid session", field="--session")
+            _set(self, "filters", dataclasses.replace(self.filters, session_id=full))
         if self.session is not None:
             try:
                 _set(self, "session", parse_session_prefix(self.session, field="--session"))
@@ -333,7 +352,7 @@ def sessions_document(
 
     def read(
         conn: sqlite3.Connection | None,
-    ) -> tuple[list[Row], dict[str, Any], list[dict[str, object]]]:
+    ) -> tuple[list[Row], dict[str, Any], list[dict[str, object]], bool]:
         if check is not None:
             check()
         found: list[Row] = []
@@ -348,21 +367,23 @@ def sessions_document(
         if want_document:  # the record index is only read for the document, never for the table
             joined = RecordJoin(conn, listed)
             docs = [session_json(v, s, joined) for v, s in found[:limit]]
-        return found, freshness(conn, listed), docs
+        return found, freshness(conn, listed), docs, conn is None
 
-    rows, store, docs = read_store(ctx, read)
-    truncated = len(rows) > limit
-    document: dict[str, Any] = {"truncated": truncated, "store": store}
-    if want_document:
+    rows, store, docs, missing = read_store(ctx, read)
+    document: dict[str, Any] = {}
+    if want_document:  # the keys in the order the command always printed them
         document["sessions"] = docs
-    return document, Extras(rows=tuple(rows[:limit]))
+    document["truncated"] = len(rows) > limit
+    document["store"] = store
+    return document, Extras(store_missing=missing, rows=tuple(rows[:limit]))
 
 
 def show_document(
     ctx: Context, request: ShowRequest, cancel: threading.Event | None = None
 ) -> tuple[dict[str, Any], Extras]:
     """The ``show --json`` document of ``request`` (one ``read_store``). An unknown or ambiguous
-    prefix is the CLI's exit 10 or 21 error."""
+    prefix is the CLI's exit 10 or 21 error. ``extras.store_missing`` is always False here: without
+    a store the read is that exit 10 error, there is no empty document."""
     check = _checker(cancel)
 
     def read(conn: sqlite3.Connection | None) -> dict[str, Any]:
