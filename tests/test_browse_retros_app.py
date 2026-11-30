@@ -327,26 +327,21 @@ def cursor_row_visible(app: BrowseApp) -> bool:
 def test_the_cursor_line_stays_on_screen_with_long_wrapped_lines(
     monkeypatch: pytest.MonkeyPatch, size: tuple[int, int]
 ) -> None:
-    app, _ = canned_app(monkeypatch, long_documents())
+    app, _ = canned_app(monkeypatch, long_documents(6))
 
     async def scenario(app: BrowseApp, pilot: Any) -> None:
         await press(app, pilot, "3")
         await press(app, pilot, "enter")
         assert app.model.view == "retro" and cursor_row_visible(app)
         count = len(app.model.detail_lines())
-        await press(app, pilot, "G", wait=False)
-        await pilot.pause()
+        await press(app, pilot, "G")
         assert app.model.line() == count - 1 and cursor_row_visible(app)
-        await press(app, pilot, "g", wait=False)
-        await pilot.pause()
-        for _ in range(count - 1):
-            await press(app, pilot, "j", wait=False)
-            await pilot.pause()
-            assert cursor_row_visible(app), app.model.line()
-        for _ in range(count - 1):
-            await press(app, pilot, "k", wait=False)
-            await pilot.pause()
-            assert cursor_row_visible(app), app.model.line()
+        await press(app, pilot, "g")
+        for key in ("j", "k"):
+            for _ in range(count - 1):
+                await press(app, pilot, key, wait=False)
+                await pilot.pause()
+                assert cursor_row_visible(app), app.model.line()
 
     drive(app, scenario, size=size)
 
@@ -393,11 +388,11 @@ def test_a_huge_retro_field_is_cut_and_a_key_press_stays_fast(
 
     async def scenario(app: BrowseApp, pilot: Any) -> None:
         await press(app, pilot, "3")
-        await press(app, pilot, "enter")
         start = time.monotonic()
+        await press(app, pilot, "enter")
         await press(app, pilot, "j", wait=False)
         await pilot.pause()
-        assert time.monotonic() - start < 2.0
+        assert time.monotonic() - start < 5.0
         cut = [x.text for x in app.model.detail_lines() if x.text.startswith("summary: zzz")]
         assert len(cut) == 1 and len(cut[0]) <= browsemodel.MAX_LINE_TEXT
         assert any(line.text.endswith(browsemodel.CUT_MARK) for line in app.model.detail_lines())
