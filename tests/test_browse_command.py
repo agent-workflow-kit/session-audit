@@ -55,16 +55,26 @@ def browse(
 
 
 def envelope_of(
-    capsys: pytest.CaptureFixture[str], gateway: Any, *argv: str, **tty: bool
+    capsys: pytest.CaptureFixture[str],
+    gateway: Any,
+    *argv: str,
+    stdout_is_tty: bool = False,
+    stderr_is_tty: bool = True,
 ) -> dict[str, Any]:
     """The envelope of ``browse --json`` (it is refused, which is how the envelope is printed)."""
     capsys.readouterr()
-    code = cli.main(["browse", *argv, "--json"], gateway=gateway, stdin_is_tty=True, **tty)
+    code = cli.main(
+        ["browse", *argv, "--json"],
+        gateway=gateway,
+        stdin_is_tty=True,
+        stdout_is_tty=stdout_is_tty,
+        stderr_is_tty=stderr_is_tty,
+    )
     out = capsys.readouterr().out
     assert code == 2
     document = json.loads(out)
     validate(document, ERROR_SCHEMA)
-    return document["error"]
+    return document["error"]  # type: ignore[no-any-return]
 
 
 def check_error(gateway: Any, *, stdin: bool = True, stderr: bool = True) -> CliError:
@@ -192,7 +202,9 @@ def test_the_checks_come_before_the_config_and_the_config_before_the_import(
     assert gateway.events == []
 
 
-def test_quiet_with_verbose_is_exit_2(capsys: pytest.CaptureFixture[str], fake: FakeGateway) -> None:
+def test_quiet_with_verbose_is_exit_2(
+    capsys: pytest.CaptureFixture[str], fake: FakeGateway
+) -> None:
     code, _, _ = browse(capsys, fake, "--quiet", "--verbose")
     assert code == 2
 
@@ -449,7 +461,9 @@ def test_every_textual_variable_is_gone_before_the_toolkit_is_imported(tmp_path:
                 return TerminalInfo("xterm-256color", "utf-8")
 
             def drop_env_prefix(self, prefix):
-                seen["loaded_at_drop"] = sorted(m for m in sys.modules if m.split(".")[0] == "textual")
+                seen["loaded_at_drop"] = sorted(
+                    m for m in sys.modules if m.split(".")[0] == "textual"
+                )
                 return super().drop_env_prefix(prefix)
 
             def run_app(self, app):

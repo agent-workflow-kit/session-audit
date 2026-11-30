@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
-import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -140,7 +139,9 @@ def all_documents(*projects: str, truncated: bool = False) -> dict[type, dict[st
 def test_the_usage_view_and_its_drills_as_frames(store: BrowseApp) -> None:
     async def scenario(app: BrowseApp, pilot: Any) -> None:
         await settle(app, pilot)
-        assert_frame(app, "usage-empty-window")  # the 30 day window holds nothing of the 2021 corpus
+        assert_frame(
+            app, "usage-empty-window"
+        )  # the 30 day window holds nothing of the 2021 corpus
         await press(app, pilot, "t", "t")  # 90 days, then all
         assert_frame(app, "usage-day")
         await press(app, pilot, "b")
@@ -181,9 +182,7 @@ def test_the_sessions_view_as_frames(store: BrowseApp) -> None:
     drive(store, scenario)
 
 
-def test_an_empty_store_has_its_own_message(
-    gw: TickGateway, ctx: Context
-) -> None:
+def test_an_empty_store_has_its_own_message(gw: TickGateway, ctx: Context) -> None:
     app = start(ctx)[1]
 
     async def scenario(app: BrowseApp, pilot: Any) -> None:
@@ -237,11 +236,13 @@ def test_a_failed_read_after_a_query_change_is_stale_never_fresh(
     app, canned = canned_app(monkeypatch, all_documents("/work/app"))
 
     async def scenario(app: BrowseApp, pilot: Any) -> None:
-        canned.fail.append(CliError(
+        canned.fail.append(
+            CliError(
                 "failed",
                 "the store could not be read",
                 details={"reason": "store_unwritable", "retryable": True},
-            ))
+            )
+        )
         await press(app, pilot, "t")
         text = assert_frame(app, "stale")
         header, status = text.splitlines()[0], text.splitlines()[-2]
@@ -411,7 +412,7 @@ def test_a_refused_dimension_shows_its_note_and_a_row_that_cannot_narrow_shows_w
     drive(app, scenario)
 
 
-# -- the view's document is the command's -----------------------------------------------------------
+# -- the view's document is the command's ------------------------------------------------------
 
 
 def test_each_view_shows_the_document_readdocs_builds_and_validates(
@@ -701,5 +702,20 @@ def test_the_boundary_walk_finds_no_raw_identifier_in_a_widget(
                         assert isinstance(cell, Text)
         row = app.model.selected()
         assert row is not None and row.key == SID
+
+    drive(app, scenario)
+
+
+def test_a_click_selects_a_row_and_enter_drills_that_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    app, _ = canned_app(monkeypatch, all_documents("/p/1", "/p/2", "/p/3"))
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await pilot.click(ListTable, offset=(4, 3))  # the header is row 0
+        await pilot.pause()
+        row = app.model.selected()
+        assert row is not None and row.cells[0] == "/p/3"
+        assert "key[0]: /p/3" in frame(app)
+        await press(app, pilot, "enter")
+        assert app.model.filters.project == "/p/3"
 
     drive(app, scenario)

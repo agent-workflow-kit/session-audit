@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from textual.pilot import Pilot
 
@@ -27,7 +27,6 @@ from session_audit.tui.app import BrowseApp
 
 from .ingesthelp import TickGateway
 
-T = TypeVar("T")
 SIZE = (100, 30)
 
 
@@ -48,7 +47,9 @@ def start(ctx: Context, **kwargs: Any) -> tuple[Model, BrowseApp]:
     document, extras = Model.run(ctx, ticket)
     model.load(ticket, document, extras)
     options = {k: v for k, v in kwargs.items() if k not in ("zone", "include_self_improve")}
-    return model, BrowseApp(model, ctx, refresh_seconds=options.pop("refresh_seconds", 3600.0), **options)
+    return model, BrowseApp(
+        model, ctx, refresh_seconds=options.pop("refresh_seconds", 3600.0), **options
+    )
 
 
 async def settle(app: BrowseApp, pilot: Pilot[None]) -> None:
@@ -63,7 +64,7 @@ async def settle(app: BrowseApp, pilot: Pilot[None]) -> None:
     raise AssertionError("the read did not finish")
 
 
-def drive(
+def drive[T](
     app: BrowseApp,
     scenario: Callable[[BrowseApp, Pilot[None]], Awaitable[T]],
     *,

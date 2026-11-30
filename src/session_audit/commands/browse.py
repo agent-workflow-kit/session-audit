@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import sys
 from importlib.util import find_spec
 
 from .. import args as a
 from .. import errors
 from ..browsemodel import Model
 from ..command import Command, Context
+from ..gateway import discard_stream
 from ..grammar import GrammarError, parse_time_zone
 
 EXTRA_HINT = (
@@ -107,6 +109,10 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     finally:
         app.finish()
     if signals is not None and signals.pending:
+        # After a hangup the terminal is gone: whatever is still buffered for it must not fail
+        # the interpreter's flush at exit (that would turn 129 into 120).
+        discard_stream(sys.stdout)
+        discard_stream(sys.stderr)
         return signals.exit_code()
     if app.crash_type is not None:
         ctx.stderr_line(f"internal error ({app.crash_type})")

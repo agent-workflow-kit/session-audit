@@ -18,7 +18,7 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -123,16 +123,16 @@ class Child:
 
 
 @pytest.fixture
-def child(tmp_path: Path, _private_environment: Path) -> Iterator[type[Child]]:
+def child(tmp_path: Path, _private_environment: Path) -> Iterator[Callable[..., Child]]:
     made: list[Child] = []
 
-    class Tracked(Child):
-        def __init__(self, extra: dict[str, str] | None = None) -> None:
-            super().__init__(tmp_path, extra)
-            made.append(self)
+    def launch(extra: dict[str, str] | None = None) -> Child:
+        session = Child(tmp_path, extra)
+        made.append(session)
+        return session
 
     try:
-        yield Tracked
+        yield launch
     finally:
         for each in made:
             each.cleanup()
@@ -144,7 +144,7 @@ def drawn(session: Child) -> None:
 
 
 def test_q_exits_zero_after_a_frame_and_restores_the_terminal(
-    child: type[Child], tmp_path: Path, _private_environment: Path
+    child: Callable[..., Child], tmp_path: Path, _private_environment: Path
 ) -> None:
     probe = tmp_path / "textual.log"
     session = child(
@@ -166,7 +166,7 @@ def test_q_exits_zero_after_a_frame_and_restores_the_terminal(
     )
 
 
-def test_sigterm_exits_143_and_restores_the_terminal(child: type[Child]) -> None:
+def test_sigterm_exits_143_and_restores_the_terminal(child: Callable[..., Child]) -> None:
     session = child()
     drawn(session)
     os.kill(session.pid, signal.SIGTERM)
@@ -174,7 +174,7 @@ def test_sigterm_exits_143_and_restores_the_terminal(child: type[Child]) -> None
     session.restored()
 
 
-def test_sighup_exits_129_and_restores_the_terminal(child: type[Child]) -> None:
+def test_sighup_exits_129_and_restores_the_terminal(child: Callable[..., Child]) -> None:
     session = child()
     drawn(session)
     os.kill(session.pid, signal.SIGHUP)
@@ -182,7 +182,7 @@ def test_sighup_exits_129_and_restores_the_terminal(child: type[Child]) -> None:
     session.restored()
 
 
-def test_a_closed_terminal_ends_the_run_with_129(child: type[Child]) -> None:
+def test_a_closed_terminal_ends_the_run_with_129(child: Callable[..., Child]) -> None:
     session = child()
     drawn(session)
     session.close_master()  # a hangup: the kernel sends SIGHUP to the session leader

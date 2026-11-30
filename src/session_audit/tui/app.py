@@ -212,7 +212,9 @@ class BrowseApp(App[None]):
         previous = self._thread
         if previous is not None:
             previous.join(JOIN_SECONDS)  # the previous read posted its answer: it is ending
-        thread = threading.Thread(target=self._read, args=(ticket,), name="browse-read", daemon=True)
+        thread = threading.Thread(
+            target=self._read, args=(ticket,), name="browse-read", daemon=True
+        )
         self._thread = thread
         thread.start()
 
@@ -231,6 +233,13 @@ class BrowseApp(App[None]):
     def on_read_failed(self, message: ReadFailed) -> None:
         self.model.fail(message.ticket, message.error)
         self._tick()
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        """A click moved the cursor (the keys already told the model): the selection is the row."""
+        if event.cursor_row != self.model.cursor() and self.model.visible():
+            self.model.move(event.cursor_row)
+            self._render_detail()
+            self._render_status()
 
     def finish(self) -> None:
         """After the app ended: stop the read that may still run and wait for it."""
@@ -410,8 +419,10 @@ class BrowseApp(App[None]):
         columns, rows = model.columns(), model.visible()
         token = (model.view, columns, rows)
         table = self.query_one("#table", ListTable)
-        if self._shown is not None and self._shown[0] == token[0] and (
-            self._shown[1] == columns and self._shown[2] is rows
+        if (
+            self._shown is not None
+            and self._shown[0] == token[0]
+            and (self._shown[1] == columns and self._shown[2] is rows)
         ):
             return
         self._shown = token

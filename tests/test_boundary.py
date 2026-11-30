@@ -401,7 +401,7 @@ def test_the_sanction_is_the_exact_chain_of_each_file(tmp_path: Path) -> None:
     ]
 
 
-# -- the toolkit (``browse``, #41) --------------------------------------------------------------------
+# -- the toolkit (``browse``, #41) -------------------------------------------------------------
 
 TOOLKIT_PACKAGES = frozenset({"textual", "rich"})
 TOOLKIT_USER = "tui/app.py"
@@ -464,7 +464,9 @@ def test_only_the_app_module_imports_the_toolkit_and_only_browse_imports_the_app
         name = path.relative_to(SOURCE_ROOT).as_posix()
         found += toolkit_violations(path.read_text(encoding="utf-8"), name)
     assert found == []
-    assert toolkit_violations("import textual.app\nfrom rich.text import Text\n", TOOLKIT_USER) == []
+    assert (
+        toolkit_violations("import textual.app\nfrom rich.text import Text\n", TOOLKIT_USER) == []
+    )
     assert (SOURCE_ROOT / "tui" / "app.py").is_file()
 
 
@@ -482,7 +484,10 @@ def test_only_the_app_module_imports_the_toolkit_and_only_browse_imports_the_app
         ("import session_audit.tui.app", "commands/browse.py"),
         ("from session_audit.tui.app import BrowseApp", "browsemodel.py"),
         ("def f():\n    from ..tui.app import BrowseApp", "commands/usage.py"),
-        ("def f():\n    import importlib\n    importlib.import_module('session_audit.tui.app')", "cli.py"),
+        (
+            "def f():\n    import importlib\n    importlib.import_module('session_audit.tui.app')",
+            "cli.py",
+        ),
     ],
 )
 def test_each_way_to_reach_the_toolkit_outside_its_module_is_caught(
