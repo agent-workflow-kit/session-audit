@@ -461,6 +461,22 @@ def selected(
             yield values, snapshot
 
 
+def checked[T](items: Iterable[T], check: Callable[[], None] | None) -> Iterator[T]:
+    """``items`` with ``check()`` called before each one is taken (a cancellation point that
+    raises to stop a long read; ``None`` leaves ``items`` as it is)."""
+    if check is None:
+        yield from items
+        return
+    iterator = iter(items)
+    while True:
+        check()
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return
+        yield item
+
+
 # --- show ----------------------------------------------------------------------------------------
 
 
