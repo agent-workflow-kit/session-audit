@@ -142,7 +142,11 @@ def _plain(value: Any) -> Any:
     """The document without the ``rolled_up`` flag, which is the one allowed difference."""
     if isinstance(value, dict):
         return {
-            k: ([f for f in v if f != "rolled_up"] if k == "flags" and isinstance(v, list) else _plain(v))
+            k: (
+                [f for f in v if f != "rolled_up"]
+                if k == "flags" and isinstance(v, list)
+                else _plain(v)
+            )
             for k, v in value.items()
         }
     if isinstance(value, list):
