@@ -9,6 +9,7 @@ import os
 import pytest
 
 from session_audit import rollup
+from session_audit.gateway import DirHandle
 from session_audit.rollup import Presence
 from tests.fake_gateway import FakeGateway
 
@@ -63,10 +64,10 @@ def test_any_error_but_a_plain_absence_is_present() -> None:
     class Failing(FakeGateway):
         code = errno.EACCES
 
-        def lstat(self, path: object) -> os.stat_result:
+        def lstat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result:
             if os.fsdecode(path).endswith("/bad.jsonl"):
                 raise OSError(self.code, "scripted")
-            return super().lstat(path)  # type: ignore[arg-type]
+            return super().lstat(path)
 
     gw = Failing()
     gw.add_dir("/", uid=0, mode=0o755)
@@ -81,7 +82,7 @@ def test_any_error_but_a_plain_absence_is_present() -> None:
 
 def test_a_root_that_cannot_be_opened_for_another_reason_is_present() -> None:
     class Denied(FakeGateway):
-        def open_root(self, path: object) -> object:
+        def open_root(self, path: str | bytes) -> DirHandle:
             raise PermissionError(errno.EACCES, "scripted")
 
     gw = Denied()
@@ -106,9 +107,9 @@ def test_a_dry_run_looks_every_path_up_once_and_then_answers_from_memory() -> No
     class Counting(FakeGateway):
         lstats = 0
 
-        def lstat(self, path: object) -> os.stat_result:
+        def lstat(self, path: str | bytes | os.PathLike[str]) -> os.stat_result:
             self.lstats += 1
-            return super().lstat(path)  # type: ignore[arg-type]
+            return super().lstat(path)
 
     gw = Counting()
     gw.add_dir("/", uid=0, mode=0o755)
