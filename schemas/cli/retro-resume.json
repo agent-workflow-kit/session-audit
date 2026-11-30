@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "session-audit/cli/retro-resume.json",
+  "title": "retro resume output",
+  "description": "Printed with --json on exit 0 (a resumed retro that ended done, or the resume plan of --dry-run). Any non-zero exit prints the error envelope (details.retro_id names a retro that exists).",
+  "oneOf": [
+    {
+      "allOf": [
+        {
+          "$ref": "../defs.json#/$defs/retro"
+        },
+        {
+          "not": {
+            "required": [
+              "superseded"
+            ]
+          }
+        }
+      ],
+      "description": "The Retro object of the resumed retro (state done), as retro show prints it, without superseded."
+    },
+    {
+      "type": "object",
+      "properties": {
+        "dry_run": {
+          "const": true
+        },
+        "retro_id": {
+          "$ref": "../defs.json#/$defs/retro_id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 20,
+          "description": "The number the new attempt would get."
+        },
+        "key": {
+          "$ref": "../defs.json#/$defs/sha256"
+        },
+        "skill": {
+          "$ref": "../defs.json#/$defs/skill"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "enum": [
+            "headless",
+            "interactive"
+          ]
+        },
+        "launcher": {
+          "enum": [
+            "claude-session",
+            "agent-spawn"
+          ]
+        },
+        "launch_flags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "maxItems": 200
+        },
+        "digest_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The size of the stored digest.md."
+        },
+        "items": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The stored counts.items."
+        },
+        "daily_remaining": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "dry_run",
+        "retro_id",
+        "attempt",
+        "key",
+        "skill",
+        "model",
+        "mode",
+        "launcher",
+        "launch_flags",
+        "digest_bytes",
+        "items",
+        "daily_remaining"
+      ],
+      "additionalProperties": false,
+      "description": "The resume plan. Never holds digest text."
+    }
+  ]
+}

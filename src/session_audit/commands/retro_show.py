@@ -100,6 +100,18 @@ def _print(ctx: Context, r: dict[str, Any]) -> None:
         f"run: cost_usd={cost} turns={u(r['num_turns'] if r['num_turns'] is not None else '-')} "
         f"outcome={u(r['outcome'] or '-')} cleanup={u(r['cleanup'] or '-')}",
     )
+    if r["attempt"] > 1:  # a resumed retro: this attempt, then the earlier ones
+        put(ctx, f"attempt: {u(r['attempt'])}")
+        for earlier in r["attempts"]:
+            cost = "-" if earlier["cost_usd"] is None else f"{earlier['cost_usd']:.4f}"
+            turns = "-" if earlier["num_turns"] is None else earlier["num_turns"]
+            put(
+                ctx,
+                f"  attempt {u(earlier['attempt'])}: {u(earlier['state'])} "
+                f"({u(earlier['reason'])}) csession={u(earlier['csession_id'] or '-')} "
+                f"outcome={u(earlier['outcome'] or '-')} cost_usd={cost} turns={u(turns)} "
+                f"finished: {u(earlier['finished_at'] or '-')}",
+            )
     if r["warnings"]:
         put(ctx, "warnings: " + " ".join(u(w) for w in r["warnings"]))
     if r["again_of"]:

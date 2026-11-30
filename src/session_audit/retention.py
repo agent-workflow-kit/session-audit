@@ -78,6 +78,10 @@ MARKER = "prune_session"
 DIGESTS_DIR = b"digests"
 _RETRO_ID = re.compile(r"ra-[a-z2-7]{8}")
 _PAGE = 500
+# A retro claim holds the write lock while its digest trees are removed (a digest that cannot be
+# removed keeps its retro, so the rows go only after the trees), so the apply form claims a small
+# page: concurrent writers wait for a few directories, never for 500.
+_CLAIM_PAGE = 20
 _MS = timedelta(milliseconds=1)
 
 
@@ -569,6 +573,87 @@ def _digest_exists(handle: DirHandle | None, retro_id: str) -> bool:
     return True
 
 
+_CLAIMABLE = "id = ? AND state IN ({marks}) AND (lease_expires_at IS NULL OR lease_expires_at <= ?)"
+
+
+def _plan_page(
+    conn: sqlite3.Connection,
+    handle: DirHandle | None,
+    gateway: Gateway,
+    ids: list[str],
+    skip: set[str],
+    report: Report,
+) -> None:
+    """The planning form: count what a prune would remove (nothing is changed)."""
+    tables = report.tables
+    page: list[str] = []
+    for retro_id in ids:
+        had = _digest_exists(handle, retro_id)
+        if handle is not None and had:
+            if not remove_tree(gateway, handle, retro_id.encode(), apply=False):
+                report.notes.append(f"digest of {retro_id} could not be removed completely")
+                skip.add(retro_id)
+                continue
+        tables["digests"] += int(had)
+        tables["retros"] += 1
+        skip.add(retro_id)
+        page.append(retro_id)
+    if page and _has_table(conn, "retro_attempts"):  # a read-only plan never applies migration 4400
+        slots = ",".join("?" * len(page))
+        tables["retro_attempts"] += conn.execute(
+            f"SELECT COUNT(*) FROM retro_attempts WHERE retro_id IN ({slots})",  # noqa: S608
+            page,
+        ).fetchone()[0]
+
+
+def _claim_page(
+    transaction: Transaction,
+    handle: DirHandle | None,
+    gateway: Gateway,
+    ids: list[str],
+    now_ms: int,
+    skip: set[str],
+    report: Report,
+) -> None:
+    """One transaction (``BEGIN IMMEDIATE``, so a resume cannot commit its R12 meanwhile) for a
+    page: each retro is claimed again (still final and with no live lease: a retro that a resume
+    or a run made non-final since the page was read is left alone), its digest directory removed
+    and its row deleted; a digest that cannot be removed completely keeps its retro."""
+    tables = report.tables
+    marks = ",".join("?" * len(FINAL_RETRO_STATES))
+    claim = _CLAIMABLE.format(marks=marks)
+    with transaction() as conn:
+        page: list[str] = []
+        for retro_id in ids:
+            if not conn.execute(
+                f"SELECT 1 FROM retros WHERE {claim}",  # noqa: S608
+                (retro_id, *FINAL_RETRO_STATES, now_ms),
+            ).fetchone():
+                continue  # no longer final, or live: neither the row nor the digest is touched
+            had = _digest_exists(handle, retro_id)
+            if handle is not None and had:
+                if not remove_tree(gateway, handle, retro_id.encode(), apply=True):
+                    report.notes.append(f"digest of {retro_id} could not be removed completely")
+                    skip.add(retro_id)
+                    continue
+            tables["digests"] += int(had)
+            skip.add(retro_id)
+            page.append(retro_id)
+        if not page:
+            return
+        slots = ",".join("?" * len(page))
+        conn.execute(f"DELETE FROM retro_artifacts WHERE retro_id IN ({slots})", page)  # noqa: S608
+        tables["retro_attempts"] += conn.execute(
+            f"DELETE FROM retro_attempts WHERE retro_id IN ({slots})",  # noqa: S608
+            page,
+        ).rowcount
+        tables["retros"] += conn.execute(
+            f"DELETE FROM retros WHERE id IN ({slots}) AND state IN ({marks}) "  # noqa: S608
+            "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
+            (*page, *FINAL_RETRO_STATES, now_ms),
+        ).rowcount
+
+
 def retros(
     store_conn: sqlite3.Connection,
     transaction: Transaction | None,
@@ -581,9 +666,9 @@ def retros(
     """Remove final retros older than ``retention.retros`` with their artifact and digest
     directory, then the digests older than ``retention.digests``. ``transaction`` is None for the
     planning form. A digest directory that cannot be removed completely keeps its retro for the
-    next prune (and is noted once). The rows of a page of retros go in one transaction, after
-    their digests, so no row is deleted on its own and left in a freed page."""
-    tables = report.tables
+    next prune (and is noted once). A page of retros is claimed in one transaction: each retro is
+    checked again (final, no live lease) before its digest is removed, and only a claimed retro
+    loses its digest and row, so a resume that committed since the page was read loses nothing."""
     retro_cutoff = now_ms - ms(settings.retros)
     digest_cutoff = now_ms - ms(settings.digests)
     marks = ",".join("?" * len(FINAL_RETRO_STATES))
@@ -595,44 +680,25 @@ def retros(
             rows = store_conn.execute(
                 f"SELECT id FROM retros WHERE id > ? AND created_at < ? AND state IN ({marks}) "
                 "ORDER BY id LIMIT ?",
-                (after, retro_cutoff, *FINAL_RETRO_STATES, _PAGE),
+                (
+                    after,
+                    retro_cutoff,
+                    *FINAL_RETRO_STATES,
+                    min(_PAGE, _CLAIM_PAGE) if apply else _PAGE,
+                ),
             ).fetchall()
             if not rows:
                 break
             after = rows[-1][0]
-            page: list[str] = []
-            for (retro_id,) in rows:
-                had = _digest_exists(handle, retro_id)
-                if handle is not None and had:
-                    if not remove_tree(gateway, handle, retro_id.encode(), apply=apply):
-                        report.notes.append(f"digest of {retro_id} could not be removed completely")
-                        skip.add(retro_id)
-                        continue
-                tables["digests"] += int(had)
-                tables["retros"] += 1
-                skip.add(retro_id)
-                page.append(retro_id)
-            if page:
-                slots = ",".join("?" * len(page))
-                if transaction is None:
-                    # a read-only plan never applies migration 4400: the table may not exist yet
-                    if _has_table(store_conn, "retro_attempts"):
-                        tables["retro_attempts"] += store_conn.execute(
-                            f"SELECT COUNT(*) FROM retro_attempts WHERE retro_id IN ({slots})",
-                            page,
-                        ).fetchone()[0]
-                else:
-                    with transaction() as conn:
-                        conn.execute(
-                            f"DELETE FROM retro_artifacts WHERE retro_id IN ({slots})", page
-                        )
-                        tables["retro_attempts"] += conn.execute(
-                            f"DELETE FROM retro_attempts WHERE retro_id IN ({slots})", page
-                        ).rowcount
-                        conn.execute(f"DELETE FROM retros WHERE id IN ({slots})", page)
+            if transaction is None:
+                _plan_page(store_conn, handle, gateway, [r[0] for r in rows], skip, report)
+            else:
+                _claim_page(
+                    transaction, handle, gateway, [r[0] for r in rows], now_ms, skip, report
+                )
         if handle is None:
             return
-        _expired_digests(store_conn, gateway, handle, digest_cutoff, apply, skip, report)
+        _expired_digests(store_conn, gateway, handle, digest_cutoff, now_ms, apply, skip, report)
 
 
 def expire_digests(
@@ -649,7 +715,7 @@ def expire_digests(
     with digest_dir(gateway, directory) as handle:
         if handle is not None:
             cutoff = now_ms - ms(settings.digests)
-            _expired_digests(conn, gateway, handle, cutoff, True, set(), report)
+            _expired_digests(conn, gateway, handle, cutoff, now_ms, True, set(), report)
 
 
 def _expired_digests(
@@ -657,6 +723,7 @@ def _expired_digests(
     gateway: Gateway,
     handle: DirHandle,
     cutoff_ms: int,
+    now_ms: int,
     apply: bool,
     skip: set[str],
     report: Report,
@@ -669,10 +736,14 @@ def _expired_digests(
             continue
         if name in skip or not _RETRO_ID.fullmatch(name):
             continue  # never touch what this tool did not write
-        row = conn.execute("SELECT state, created_at FROM retros WHERE id = ?", (name,)).fetchone()
+        row = conn.execute(
+            "SELECT state, created_at, lease_expires_at FROM retros WHERE id = ?", (name,)
+        ).fetchone()
         if row is not None:
             if row[0] not in FINAL_RETRO_STATES:
                 continue  # a live retro's digest is never expired under it
+            if row[2] is not None and row[2] > now_ms:
+                continue  # nor is that of a final retro whose lease is live (not claimable)
             created = row[1]
         else:
             try:

@@ -104,6 +104,9 @@ retro:
   # Most sessions one retro may cover. An explicit --session list over this is refused
   # (scope_too_large); a filter scope keeps the newest sessions and skips the rest.
   max_sessions: 20
+  # Attempts of one retro, the first included: `retro resume` starts a new attempt of a
+  # failed or escalated retro and is refused (resume_limit) at this many. 1 turns resume off.
+  max_attempts: 3
   # A session whose transcript changed within this time is skipped as live.
   quiet_after: 30m
   # Replaces the bundled permission profile file. Default: the bundled file.
