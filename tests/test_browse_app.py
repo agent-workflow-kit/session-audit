@@ -485,7 +485,7 @@ def test_one_read_runs_at_a_time_across_rapid_view_switches(
 def test_finish_cancels_the_read_that_runs_and_waits_for_its_thread(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app, canned = canned_app(monkeypatch, all_documents("/work/app"), delay=0.3)
+    app, canned = canned_app(monkeypatch, all_documents("/work/app"), delay=1.0)
     seen: list[Any] = []
 
     async def scenario(app: BrowseApp, pilot: Any) -> None:
@@ -808,3 +808,42 @@ def test_a_click_selects_a_row_and_enter_drills_that_row(monkeypatch: pytest.Mon
         assert app.model.filters.project == "/p/3"
 
     drive(app, scenario)
+
+
+def test_a_tick_or_an_answer_on_an_app_that_is_not_running_does_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ``is_running`` guard: once the toolkit shut down, a late timer tick or read answer
+    must neither start a read nor touch a widget (that raised ``NoMatches``, an exit 1 after
+    ``q``). The app here was never run, so every widget lookup would raise."""
+    ctx = canned_ctx()
+    canned = Canned(all_documents("/work/app"))
+    monkeypatch.setattr(Model, "run", staticmethod(canned))
+    model = Model(ctx)
+    ticket = model.poll()  # the first read is due: an unguarded tick would start it
+    assert ticket is not None
+    app = BrowseApp(model, ctx, refresh_seconds=3600.0)
+    assert not app.is_running
+    app._tick()  # noqa: SLF001
+    assert app._thread is None and canned.calls == []  # noqa: SLF001
+    document, extras = canned(ctx, ticket)
+    app.on_read_done(appmodule.ReadDone(ticket, document, extras))
+    app.on_read_failed(appmodule.ReadFailed(ticket, RuntimeError("late")))
+    assert app._thread is None  # noqa: SLF001
+
+
+def test_the_app_is_running_during_a_headless_run_and_not_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guard's premise: ``is_running`` is True while the run is active and False once it
+    has returned, so a Textual change to that flag fails here, loudly."""
+    app, _ = canned_app(monkeypatch, all_documents("/work/app"))
+    assert not app.is_running
+    seen: list[bool] = []
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        seen.append(app.is_running)
+
+    drive(app, scenario)
+    assert seen == [True]
+    assert not app.is_running

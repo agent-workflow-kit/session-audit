@@ -153,7 +153,12 @@ def drawn(session: Child) -> None:
 def wait_for(session: Child, path: Path) -> None:
     while not path.exists():
         assert session.remaining() > 0, f"{path.name} did not appear"
-        session.pump(0.05)
+        if not session.pump(0.05) and not path.exists():  # the terminal closed: the child is gone
+            assert session.proc is not None
+            raise AssertionError(
+                f"{path.name} did not appear: the child closed the terminal "
+                f"(exit code {session.proc.poll()}), output tail {session.output[-300:]!r}"
+            )
 
 
 def test_q_exits_zero_after_a_frame_and_restores_the_terminal(
@@ -213,8 +218,10 @@ def test_a_second_signal_while_the_first_is_handled_is_ignored_and_keeps_the_fir
     twice, and reports each call through a marker file. The test sends SIGHUP, waits until the
     handler has run for it, then sends SIGTERM: the second signal arrives exactly while the first
     is being handled, in this order, however loaded the machine is. (Sending both back to back
-    was racy: the kernel may give the two signals to different threads, and Python then runs the
-    handlers for the ones already flagged, so SIGTERM could be seen first and the exit was 143.)
+    was racy: the kernel hands a process signal to any thread, so SIGHUP could still be unflagged
+    while the main thread had already flagged and handled SIGTERM, and the exit was 143. Python
+    runs handlers that are already flagged in numeric order, HUP before TERM, not in arrival
+    order, so only a signal flagged late is handled late.)
     The second must neither hang the event loop nor print a traceback, and the exit stays 129."""
     marker = tmp_path / "handled"
     session = child(command=[sys.executable, "-I", str(CHILD), "hold", str(marker)])

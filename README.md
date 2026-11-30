@@ -92,7 +92,8 @@ session-audit browse --focus ra-abcd2345
 | `1`, `2`, `3`, `tab`, `shift+tab` | switch between the usage, sessions and retros views |
 | `enter` | drill into the selected usage row, open the selected session or retro, or (in a retro, on a session ref line) open that session |
 | `escape`, `backspace` | back (the text filter, then a session, then the last drill) |
-| `j`, `k`, arrows, `g`, `G` | move (in a retro they move a line cursor, marked `>`) |
+| `j`, `k`, arrows, `pageup`, `pagedown`, `g`, `home`, `G`, `end` | move (in a retro they move a line cursor, marked `>`); `g` and `home` go to the first row, `G` and `end` to the last |
+| mouse | a click selects a row; the wheel scrolls the detail pane |
 | `/` | filter the loaded rows by text (`escape` clears it) |
 | `b` | choose one or two usage dimensions, such as `project,model` or `label=team` |
 | `t` | cycle the usage window: 1d, 7d, 30d, 90d, all |
@@ -101,7 +102,7 @@ session-audit browse --focus ra-abcd2345
 | `c` | clear the drill filters |
 | `r` | read again now |
 
-It writes nothing, starts no program and holds no connection to the store between reads. Every string from the store is shown as plain text with control characters made visible. It exits 2 `tui_missing` without the extra, `no_terminal` unless standard input and standard error are terminals (standard output may be redirected), and `terminal_unsupported` when `TERM` is unset or `dumb` or standard error is not UTF-8; `--json` is refused. Below 60x16 it shows only a size message. `--focus ID` opens on one retro (`ra-` and at least 4 characters) or one session (a prefix of at least 8); unknown is exit 10, ambiguous exit 21, malformed exit 2. Every 5 seconds it looks at the store's files (without opening the store) and, when they changed, reads the current view again, at most every 30 seconds; `r` reads at once. The status line shows how old the data is; a failed read keeps the last data marked `STALE` until the store changes or you press `r`. `NO_COLOR` draws without color, ctrl+z does nothing, and the first SIGHUP, SIGINT or SIGTERM restores the terminal and exits 128 plus the signal. The CLI form of each view is in `?`.
+It writes nothing, starts no program and holds no connection to the store between reads. Every string from the store is shown as plain text with control characters made visible. It exits 2 `tui_missing` without the extra, `no_terminal` unless standard input and standard error are terminals (standard output may be redirected), and `terminal_unsupported` when `TERM` is unset or `dumb` or standard error is not UTF-8; `--json` is refused. Below 60x16 it shows only a size message. `--focus ID` opens on one retro (`ra-` and at least 4 characters) or one session (a prefix of at least 8); unknown is exit 10, ambiguous exit 21, malformed exit 2. Every 5 seconds it looks at the store's files (without opening the store) and, when they changed, reads the current view again, at most every 30 seconds (or every 3 times the last read's duration, if longer); `r` reads at once. The status line shows how old the data is; a failed read keeps the last data marked `STALE` until the store changes or you press `r`. `NO_COLOR` draws without color, ctrl+z does nothing, and the first SIGHUP, SIGINT or SIGTERM restores the terminal and exits 128 plus the signal. The CLI form of each view is in `?`.
 
 ## Retros
 
