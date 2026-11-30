@@ -27,8 +27,20 @@ def utc(*parts: int) -> datetime:
         ("UTC", "2026-W53", "week", utc(2026, 12, 28), utc(2027, 1, 4)),
         ("UTC", "2027-W01", "week", utc(2027, 1, 4), utc(2027, 1, 11)),
         ("Asia/Kolkata", "2026-11-20", "day", utc(2026, 11, 19, 18, 30), utc(2026, 11, 20, 18, 30)),
-        ("Asia/Kathmandu", "2026-11-20", "day", utc(2026, 11, 19, 18, 15), utc(2026, 11, 20, 18, 15)),
-        ("America/St_Johns", "2026-11-20", "day", utc(2026, 11, 20, 3, 30), utc(2026, 11, 21, 3, 30)),
+        (
+            "Asia/Kathmandu",
+            "2026-11-20",
+            "day",
+            utc(2026, 11, 19, 18, 15),
+            utc(2026, 11, 20, 18, 15),
+        ),
+        (
+            "America/St_Johns",
+            "2026-11-20",
+            "day",
+            utc(2026, 11, 20, 3, 30),
+            utc(2026, 11, 21, 3, 30),
+        ),
         # the US fall-back day is 25 hours, the spring-forward day 23: never start + 86,400 s
         ("America/New_York", "2026-11-01", "day", utc(2026, 11, 1, 4), utc(2026, 11, 2, 5)),
         ("America/New_York", "2026-03-08", "day", utc(2026, 3, 8, 5), utc(2026, 3, 9, 4)),
@@ -37,7 +49,13 @@ def utc(*parts: int) -> datetime:
         # starts at the first slot of the key
         ("America/Sao_Paulo", "2018-11-04", "day", utc(2018, 11, 4, 3), utc(2018, 11, 5, 2)),
         # Lord Howe: a 30-minute DST step
-        ("Australia/Lord_Howe", "2026-10-04", "day", utc(2026, 10, 3, 13, 30), utc(2026, 10, 4, 13)),
+        (
+            "Australia/Lord_Howe",
+            "2026-10-04",
+            "day",
+            utc(2026, 10, 3, 13, 30),
+            utc(2026, 10, 4, 13),
+        ),
     ],
 )
 def test_bucket_bounds(zone: str, key: str, unit: str, start: datetime, end: datetime) -> None:

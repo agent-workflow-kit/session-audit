@@ -69,7 +69,9 @@ def urow(*key: str | None, sessions: int = 1, flags: tuple[str, ...] = ()) -> di
     }
 
 
-def usage_doc(by: tuple[str, ...], *rows: dict[str, Any], truncated: bool = False) -> dict[str, Any]:
+def usage_doc(
+    by: tuple[str, ...], *rows: dict[str, Any], truncated: bool = False
+) -> dict[str, Any]:
     return {
         "by": list(by),
         "rows": list(rows),
@@ -113,7 +115,9 @@ def load(model: Model, document: dict[str, Any], **extras: Any) -> browsemodel.T
     return ticket
 
 
-def usage_model(ctx: Context, by: tuple[str, ...], *rows: dict[str, Any], zone: str = "UTC") -> Model:
+def usage_model(
+    ctx: Context, by: tuple[str, ...], *rows: dict[str, Any], zone: str = "UTC"
+) -> Model:
     model = Model(ctx, zone=ZoneInfo(zone))
     assert model.set_by(by) is None
     load(model, usage_doc(by, *rows))
@@ -123,18 +127,50 @@ def usage_model(ctx: Context, by: tuple[str, ...], *rows: dict[str, Any], zone: 
 # --- drill: time buckets --------------------------------------------------------------------------
 
 
+def at(*parts: int) -> datetime:
+    return datetime(*parts, tzinfo=UTC)
+
+
 @pytest.mark.parametrize(
     ("zone", "by", "key", "start", "end", "next_by"),
     [
-        ("UTC", "day", "2026-11-10", datetime(2026, 11, 10, tzinfo=UTC), datetime(2026, 11, 11, tzinfo=UTC), ("session",)),
-        ("UTC", "week", "2026-W46", datetime(2026, 11, 9, tzinfo=UTC), datetime(2026, 11, 16, tzinfo=UTC), ("day",)),
-        ("UTC", "month", "2026-11", datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC), ("day",)),
-        ("Asia/Kolkata", "day", "2026-11-10", datetime(2026, 11, 9, 18, 30, tzinfo=UTC), datetime(2026, 11, 10, 18, 30, tzinfo=UTC), ("session",)),
-        ("Asia/Kathmandu", "day", "2026-11-10", datetime(2026, 11, 9, 18, 15, tzinfo=UTC), datetime(2026, 11, 10, 18, 15, tzinfo=UTC), ("session",)),
-        ("America/St_Johns", "day", "2026-11-10", datetime(2026, 11, 10, 3, 30, tzinfo=UTC), datetime(2026, 11, 11, 3, 30, tzinfo=UTC), ("session",)),
-        ("America/New_York", "day", "2026-11-01", datetime(2026, 11, 1, 4, tzinfo=UTC), datetime(2026, 11, 2, 5, tzinfo=UTC), ("session",)),
+        ("UTC", "day", "2026-11-10", at(2026, 11, 10), at(2026, 11, 11), ("session",)),
+        ("UTC", "week", "2026-W46", at(2026, 11, 9), at(2026, 11, 16), ("day",)),
+        ("UTC", "month", "2026-11", at(2026, 11, 1), at(2026, 12, 1), ("day",)),
+        (
+            "Asia/Kolkata",
+            "day",
+            "2026-11-10",
+            at(2026, 11, 9, 18, 30),
+            at(2026, 11, 10, 18, 30),
+            ("session",),
+        ),
+        (
+            "Asia/Kathmandu",
+            "day",
+            "2026-11-10",
+            at(2026, 11, 9, 18, 15),
+            at(2026, 11, 10, 18, 15),
+            ("session",),
+        ),
+        (
+            "America/St_Johns",
+            "day",
+            "2026-11-10",
+            at(2026, 11, 10, 3, 30),
+            at(2026, 11, 11, 3, 30),
+            ("session",),
+        ),
+        (
+            "America/New_York",
+            "day",
+            "2026-11-01",
+            at(2026, 11, 1, 4),
+            at(2026, 11, 2, 5),
+            ("session",),
+        ),
     ],
-)  # fmt: skip
+)
 def test_a_time_row_drills_to_its_bucket_window_and_the_finer_unit(
     ctx: Context,
     zone: str,
@@ -404,7 +440,13 @@ def test_the_t_key_cycles_the_window(ctx: Context) -> None:
     for _ in range(5):
         model.cycle_window()
         seen.append(model.request().since)  # type: ignore[union-attr]
-    assert seen == [NOW - timedelta(days=90), None, NOW - timedelta(days=1), NOW - timedelta(days=7), NOW - timedelta(days=30)]
+    assert seen == [
+        NOW - timedelta(days=90),
+        None,
+        NOW - timedelta(days=1),
+        NOW - timedelta(days=7),
+        NOW - timedelta(days=30),
+    ]
 
 
 def test_the_dimension_picker_offers_record_dimensions_only_with_a_source(ctx: Context) -> None:
@@ -420,7 +462,9 @@ def test_the_dimension_picker_offers_record_dimensions_only_with_a_source(ctx: C
     assert model.by == ("review_repo", "day")
 
 
-@pytest.mark.parametrize("parts", [(), ("day", "week", "model"), ("day", "day"), ("nope",), ("label=Bad Key",)])
+@pytest.mark.parametrize(
+    "parts", [(), ("day", "week", "model"), ("day", "day"), ("nope",), ("label=Bad Key",)]
+)
 def test_the_picker_refuses_what_the_by_check_refuses(ctx: Context, parts: tuple[str, ...]) -> None:
     model = Model(ctx)
     assert (model.set_by(parts) or "").startswith("--by: ")
@@ -509,7 +553,15 @@ def test_session_and_retro_rows(ctx: Context) -> None:
     model = Model(ctx)
     model.switch("sessions")
     load(model, {"sessions": [srow()], "truncated": True, "store": STORE})
-    assert model.rows()[0].cells == (SID, "2026-11-19T10:00:00Z", "15", "$1.50", "/work/app", "interactive", "")
+    assert model.rows()[0].cells == (
+        SID,
+        "2026-11-19T10:00:00Z",
+        "15",
+        "$1.50",
+        "/work/app",
+        "interactive",
+        "",
+    )
     assert model.rows()[0].key == SID
     assert model.truncated()
     model.switch("retros")
@@ -540,7 +592,9 @@ def test_the_selection_stays_on_the_item_across_a_refresh_and_moves_to_the_neare
     model.force()
     ticket = model.poll()
     assert ticket is not None
-    model.load(ticket, usage_doc(("project",), urow("/z"), urow("/c"), urow("/b")), readdocs.Extras())
+    model.load(
+        ticket, usage_doc(("project",), urow("/z"), urow("/c"), urow("/b")), readdocs.Extras()
+    )
     assert model.cursor() == 2 and model.selected().key == ("/b",)  # type: ignore[union-attr]
     model.force()
     ticket = model.poll()
@@ -593,7 +647,9 @@ def test_a_changed_wal_triggers_a_reread_once_the_limit_has_expired(
     assert model.poll() is not None  # the dirty flag was kept until the limit expired
 
 
-@pytest.mark.parametrize("change", ["db_size", "db_mtime", "db_inode", "wal_size", "shm_appears", "wal_vanishes"])
+@pytest.mark.parametrize(
+    "change", ["db_size", "db_mtime", "db_inode", "wal_size", "shm_appears", "wal_vanishes"]
+)
 def test_every_part_of_the_stamp_counts(ctx: Context, gw: FakeGateway, change: str) -> None:
     model = Model(ctx)
     load(model, usage_doc(("day",)))
@@ -677,7 +733,9 @@ def test_a_query_for_another_view_cancels_the_open_read_and_waits_for_it(
     assert again is not None and isinstance(again.request, readdocs.UsageRequest)  # asked again
 
 
-def test_r_reads_at_once_without_a_change_and_inside_the_limit(ctx: Context, gw: FakeGateway) -> None:
+def test_r_reads_at_once_without_a_change_and_inside_the_limit(
+    ctx: Context, gw: FakeGateway
+) -> None:
     model = Model(ctx)
     load(model, usage_doc(("day",)))
     gw.clock.advance(1)
@@ -813,8 +871,9 @@ def test_a_drilled_cli_line_has_utc_instants_and_quoted_values(ctx: Context) -> 
     load(model, usage_doc(("day",), urow("2026-11-10")))
     model.activate(("2026-11-10",))
     assert model.cli_line() == (
-        "session-audit usage --by session --since 2026-11-09T18:30:00Z --until 2026-11-10T18:30:00Z "
-        "--project '/work/my app'\"'\"'s' --tz Asia/Kolkata --limit 1000"
+        "session-audit usage --by session --since 2026-11-09T18:30:00Z "
+        "--until 2026-11-10T18:30:00Z --project '/work/my app'\"'\"'s' "
+        "--tz Asia/Kolkata --limit 1000"
     )
 
 
@@ -845,7 +904,9 @@ def test_every_stored_string_of_every_view_is_one_line_of_it(ctx: Context, value
     assert "\x1b" not in safe and "\n" not in safe
     usage = usage_model(ctx, ("project",), urow(value, flags=(value,)))
     assert usage.rows()[0].cells[0] == safe and usage.rows()[0].cells[6] == safe
-    assert safe in usage.detail_lines()[0].text or any(safe in line.text for line in usage.detail_lines())
+    assert safe in usage.detail_lines()[0].text or any(
+        safe in line.text for line in usage.detail_lines()
+    )
     usage.activate((value,))
     assert usage.breadcrumb() == f"last 30d | project={safe}"
     assert safe in usage.cli_line().replace("'", "") or "<U+" in usage.cli_line() or value == "$x"
@@ -927,14 +988,18 @@ def test_a_thousand_rows_build_once_and_cursor_moves_reuse_them(
     opened = [0]
     real = readdocs.sessions_document
     monkeypatch.setattr(
-        readdocs, "sessions_document", lambda *a, **k: opened.__setitem__(0, opened[0] + 1) or real(*a, **k)
+        readdocs,
+        "sessions_document",
+        lambda *a, **k: opened.__setitem__(0, opened[0] + 1) or real(*a, **k),
     )
     for i in range(100):
         model.move(i)
         assert model.selected() is not None
         model.detail_lines()
     assert opened[0] == 0
-    assert calls[0] == built + 100 * 0 + (calls[0] - built)  # the detail pane built 100 rows once each
+    assert calls[0] == built + 100 * 0 + (
+        calls[0] - built
+    )  # the detail pane built 100 rows once each
     detail = calls[0]
     for i in range(100):
         model.move(i)
@@ -963,7 +1028,7 @@ def test_run_dispatches_each_request_to_its_builder(
         monkeypatch.setattr(
             readdocs,
             f"{name}_document",
-            lambda c, r, cancel=None, name=name: (names.append(name) or ({}, readdocs.Extras())),
+            lambda c, r, cancel=None, name=name: names.append(name) or ({}, readdocs.Extras()),
         )
     model = Model(ctx)
     seen = []
