@@ -76,6 +76,10 @@ MARKER = "prune_session"
 DIGESTS_DIR = b"digests"
 _RETRO_ID = re.compile(r"ra-[a-z2-7]{8}")
 _PAGE = 500
+# A retro claim holds the write lock while its digest trees are removed (a digest that cannot be
+# removed keeps its retro, so the rows go only after the trees), so the apply form claims a small
+# page: concurrent writers wait for a few directories, never for 500.
+_CLAIM_PAGE = 20
 _MS = timedelta(milliseconds=1)
 
 
@@ -584,7 +588,12 @@ def retros(
             rows = store_conn.execute(
                 f"SELECT id FROM retros WHERE id > ? AND created_at < ? AND state IN ({marks}) "
                 "ORDER BY id LIMIT ?",
-                (after, retro_cutoff, *FINAL_RETRO_STATES, _PAGE),
+                (
+                    after,
+                    retro_cutoff,
+                    *FINAL_RETRO_STATES,
+                    min(_PAGE, _CLAIM_PAGE) if apply else _PAGE,
+                ),
             ).fetchall()
             if not rows:
                 break
@@ -597,7 +606,7 @@ def retros(
                 )
         if handle is None:
             return
-        _expired_digests(store_conn, gateway, handle, digest_cutoff, apply, skip, report)
+        _expired_digests(store_conn, gateway, handle, digest_cutoff, now_ms, apply, skip, report)
 
 
 def expire_digests(
@@ -614,7 +623,7 @@ def expire_digests(
     with digest_dir(gateway, directory) as handle:
         if handle is not None:
             cutoff = now_ms - ms(settings.digests)
-            _expired_digests(conn, gateway, handle, cutoff, True, set(), report)
+            _expired_digests(conn, gateway, handle, cutoff, now_ms, True, set(), report)
 
 
 def _expired_digests(
@@ -622,6 +631,7 @@ def _expired_digests(
     gateway: Gateway,
     handle: DirHandle,
     cutoff_ms: int,
+    now_ms: int,
     apply: bool,
     skip: set[str],
     report: Report,
@@ -634,10 +644,14 @@ def _expired_digests(
             continue
         if name in skip or not _RETRO_ID.fullmatch(name):
             continue  # never touch what this tool did not write
-        row = conn.execute("SELECT state, created_at FROM retros WHERE id = ?", (name,)).fetchone()
+        row = conn.execute(
+            "SELECT state, created_at, lease_expires_at FROM retros WHERE id = ?", (name,)
+        ).fetchone()
         if row is not None:
             if row[0] not in FINAL_RETRO_STATES:
                 continue  # a live retro's digest is never expired under it
+            if row[2] is not None and row[2] > now_ms:
+                continue  # nor is that of a final retro whose lease is live (not claimable)
             created = row[1]
         else:
             try:

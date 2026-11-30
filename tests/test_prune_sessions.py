@@ -602,3 +602,43 @@ def test_a_final_retro_with_a_live_lease_is_not_pruned(env: Env) -> None:
     )
     assert rows(env, "SELECT id FROM retros") == [("ra-aaaaaaaa",)]
     assert report.tables["retros"] == 0
+
+
+def test_a_retro_claim_removes_at_most_the_claim_cap_of_digests_under_the_lock(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The write lock of a claim is held while its digests are removed, so a claim is small
+    (``_CLAIM_PAGE``) even when the read page (``_PAGE``) is large."""
+    with env.store.transaction() as conn:
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO retros (id, key, state, created_at) VALUES (?, ?, 'done', 0)",
+                (f"ra-aaaaaaa{'abcde'[i]}", f"{i}" * 64),
+            )
+    monkeypatch.setattr(retention, "_CLAIM_PAGE", 2)
+    opened: list[int] = []
+    removed_in_claim: list[int] = []
+    real_tx = env.store.transaction
+    real_remove = retention.remove_tree
+
+    def counting():  # noqa: ANN202
+        opened.append(1)
+        removed_in_claim.append(0)
+        return real_tx()
+
+    def counting_remove(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        removed_in_claim[-1] += 1
+        return real_remove(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "remove_tree", counting_remove)
+    report = Report()
+    digests = Path(env.store.directory) / "digests"
+    digests.mkdir(mode=0o700, exist_ok=True)
+    for i in range(5):
+        (digests / f"ra-aaaaaaa{'abcde'[i]}").mkdir(mode=0o700)
+    retention.retros(
+        env.conn, counting, env.gateway, env.store.directory, now_ms(env), settings(), report
+    )
+    assert report.tables["retros"] == 5
+    assert len(opened) == 3
+    assert max(removed_in_claim) <= 2

@@ -162,3 +162,49 @@ def test_a_runner_lost_after_a_session_was_recorded_is_not_resumable(
     set_row(corpus.home, retro_id, state="failed", reason="runner_lost", sandbox=None, outcome=None)
     assert retro_row(corpus.home, retro_id)["csession_id"] == CSID1
     error_of(resume(capsys, gw, retro_id), 20, "not_resumable")
+
+
+def test_a_start_failure_without_a_session_id_stays_resumable(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``claude_session_error`` is also what a failed ``start`` reports; with no id recorded the
+    model never ran (``exec`` needs the id), so the retro stays resumable."""
+    freeze_resume(monkeypatch, tmp_path)
+    retro_id = first_attempt(capsys, gw, corpus, cs, tmp_path, "failed")
+    set_row(
+        corpus.home,
+        retro_id,
+        state="failed",
+        reason="claude_session_error",
+        sandbox=None,
+        outcome=None,
+        csession_id=None,
+    )
+    assert resume(capsys, gw, retro_id, "--dry-run").code == 0
+
+
+def test_claude_session_error_with_a_recorded_session_id_is_not_resumable(
+    corpus: Corpus,
+    gw: RetroGateway,
+    cs: FakeClaudeSession,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    freeze_resume(monkeypatch, tmp_path)
+    retro_id = first_attempt(capsys, gw, corpus, cs, tmp_path, "failed")
+    set_row(
+        corpus.home,
+        retro_id,
+        state="failed",
+        reason="claude_session_error",
+        sandbox=None,
+        outcome=None,
+    )
+    assert retro_row(corpus.home, retro_id)["csession_id"] == CSID1
+    error_of(resume(capsys, gw, retro_id), 20, "not_resumable")

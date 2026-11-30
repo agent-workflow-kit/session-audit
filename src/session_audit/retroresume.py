@@ -175,11 +175,12 @@ def _facts(conn: sqlite3.Connection, found: Mapping[str, Any]) -> tuple[RowFacts
 LAUNCH_OUTCOMES = ("not-started", "vetoed", "escalated")
 
 # A failed attempt that left neither ``sandbox`` nor ``outcome`` is proven to have stopped before
-# the model only by its reason: ``session_not_started`` (a launch-phase end, or the R16 staged-input
-# mismatch, both before ``exec``). ``claude_session_error`` is any result outside the outcome table,
-# so ``exec`` may have run and its state been lost (a timeout, an output that does not parse, a
-# ``status`` that failed), and ``runner_lost`` with a recorded session is a crash that may have been
-# mid-run: both fail closed.
+# the model only by its reason or by the lack of a recorded session id: ``session_not_started`` (a
+# launch-phase end, or the R16 staged-input mismatch, both before ``exec``), or any reason with no
+# session id (``exec`` needs it; a ``start`` that failed is ``claude_session_error``). With a
+# recorded session id, ``claude_session_error`` is any result outside the outcome table, so ``exec``
+# may have run and its state been lost (a timeout, an output that does not parse, a ``status`` that
+# failed), and ``runner_lost`` is a crash that may have been mid-run: both fail closed.
 
 
 def _ran_unsandboxed(
@@ -187,8 +188,8 @@ def _ran_unsandboxed(
 ) -> bool:
     """The sandbox rule (Retro resume, Eligibility): ``sandbox`` false, or null while the session
     ran (``outcome`` set to a session-phase outcome), or null with no outcome on a failed attempt
-    whose run state was lost (``claude_session_error``, or ``runner_lost`` with a recorded
-    session), is not resumable. A launch-phase end (null ``sandbox`` and no outcome with another
+    whose run state was lost (``claude_session_error`` or ``runner_lost``, with a recorded
+    session id), is not resumable. A launch-phase end (null ``sandbox`` and no outcome with another
     reason, or one of ``LAUNCH_OUTCOMES``) is."""
     if sandbox_active is False:
         return True
@@ -198,9 +199,9 @@ def _ran_unsandboxed(
         return outcome not in LAUNCH_OUTCOMES
     if state != "failed":
         return False
-    if reason == "claude_session_error":
-        return True
-    return reason == "runner_lost" and csession_id is not None
+    # ``exec`` needs a recorded session id, so a failed attempt with none never ran the model
+    # (a ``start`` that failed reports ``claude_session_error`` too): it stays resumable.
+    return reason in ("claude_session_error", "runner_lost") and csession_id is not None
 
 
 def read_snapshot(ctx: Context, conn: sqlite3.Connection, retro_id: str) -> Snapshot:
