@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import os
 import signal
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from session_audit import retrolaunch
 
 from .fake_agent_spawn import CSID, result_doc
 from .fake_agent_spawn import step as as_step
@@ -23,7 +26,10 @@ def rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _private_environment: P
 
 
 def fire_before(rig: Rig, needle: str, sig: signal.Signals = signal.SIGTERM) -> list[str]:
-    """Send ``sig`` to this process just before the first call whose argv holds ``needle``."""
+    """Send ``sig`` to this process at the call whose argv holds ``needle``: just before a ``run``
+    call, and for a spawned child (``place``) right after the child has logged its start. The tool
+    forwards a signal to that child on its first poll; a child still starting up (a loaded
+    machine) would die before it wrote its log line, and the test would see no ``place`` call."""
     seen: list[str] = []
     real_run, real_spawn = rig.gw.run, rig.gw.spawn
 
@@ -32,13 +38,21 @@ def fire_before(rig: Rig, needle: str, sig: signal.Signals = signal.SIGTERM) -> 
             seen.append(needle)
             os.kill(os.getpid(), sig)
 
+    def logged(needle: str) -> None:
+        deadline = time.monotonic() + 15
+        while needle not in rig.keys() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
     def run(argv: Any, **kwargs: Any) -> Any:
         fire(argv)
         return real_run(argv, **kwargs)
 
     def spawn(argv: Any, **kwargs: Any) -> Any:
-        fire(argv)
-        return real_spawn(argv, **kwargs)
+        handle = real_spawn(argv, **kwargs)
+        if needle in argv and not seen:
+            logged(needle)  # the child is running (it logged its start) before the signal lands
+            fire(argv)
+        return handle
 
     rig.monkeypatch.setattr(rig.gw, "run", run)
     rig.monkeypatch.setattr(rig.gw, "spawn", spawn)
@@ -100,6 +114,20 @@ def test_a_signal_at_16b_stops_the_pending_run_by_id(
     assert touching_calls(rig) == ["stop", "forget", "teardown"]
 
 
+def test_a_signal_at_16c_is_deterministic_even_when_the_first_poll_comes_at_once(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The interleaving of the flake (#117), forced: the tool polls the ``place`` child at once
+    after the signal lands, so only the child's own start-up decides whether it is logged."""
+    rig.monkeypatch.setattr(retrolaunch, "EXEC_POLL", 0.0001)
+    rig.corpus_ready(capsys)
+    rig.script_run("blocked")
+    fire_before(rig, "place")
+    result = rig.run(capsys)
+    assert (result.code, result.out) == (128 + int(signal.SIGTERM), "")
+    assert "place" in rig.keys()
+
+
 def test_a_signal_during_place_reaches_the_child_and_the_run_is_canceled(
     rig: Rig, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -120,8 +148,6 @@ def test_a_signal_during_place_reaches_the_child_and_the_run_is_canceled(
     def spawn(argv: Any, **kwargs: Any) -> Any:
         handle = real_spawn(argv, **kwargs)
         if "place" in argv:
-            import time
-
             deadline = time.monotonic() + 15
             while not (tmp_path / "place.pid").exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
