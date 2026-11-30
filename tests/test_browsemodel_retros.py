@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from session_audit import readdocs
+from session_audit import browsemodel, readdocs
 from session_audit.browsemodel import Model
 from session_audit.command import Context
 from session_audit.errors import CliError
@@ -122,3 +122,55 @@ def test_a_retro_view_shows_no_breadcrumb_not_the_usage_window_below_it(
     seeded(capsys, gw, home)
     model = Model.focused(ctx, rid(1))
     assert model.breadcrumb() == ""
+
+
+def test_a_long_detail_line_is_cut_for_display_but_the_session_id_stays_whole() -> None:
+    big = "x" * 2_000_000
+    sid = "s" * 5000
+    out: list[browsemodel.DetailLine] = []
+    document = {"summary": big, "sessions": [{"ref": "a", "session_id": sid}]}
+    browsemodel.flatten(document, "", out, session_refs=True)
+    assert all(len(line.text) <= browsemodel.MAX_LINE_TEXT for line in out)
+    assert out[0].text.endswith(browsemodel.CUT_MARK) and out[0].text.startswith("summary: xxx")
+    assert out[1].session_id == sid
+
+
+def test_moving_the_line_cursor_clears_the_no_session_ref_note(
+    gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seeded(capsys, gw, home)
+    model = Model.focused(ctx, rid(1))
+    model.activate()
+    assert model.note == "no session ref on this line"
+    model.move_line(1)
+    assert model.note is None
+
+
+def test_a_view_switch_cancels_the_read_in_flight_and_a_cancelled_read_is_asked_again(
+    gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seeded(capsys, gw, home)
+    model = Model(ctx)
+    model.switch("retros")
+    ticket = model.poll()
+    assert ticket is not None and not ticket.cancel.is_set()
+    model.switch("sessions")
+    assert model.poll() is None
+    assert ticket.cancel.is_set()
+    model.fail(ticket, readdocs.Cancelled())
+    assert ticket.slot.attempted is None and ticket.slot.stale is None
+
+
+def test_a_failed_read_keeps_the_retro_document_and_marks_it_stale(
+    gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seeded(capsys, gw, home)
+    model = Model.focused(ctx, rid(1))
+    lines = model.detail_lines()
+    model.force()
+    ticket = model.poll()
+    assert ticket is not None
+    model.fail(ticket, CliError("not_found", "session not found", details={"id": "x"}))
+    stale = model.stale_text()
+    assert stale is not None and stale.startswith("STALE: read failed (")
+    assert model.has_data() and model.detail_lines() == lines

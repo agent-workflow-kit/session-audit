@@ -8,15 +8,17 @@ candidate) and canned documents (``Canned`` stands in for ``Model.run``) for hos
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from session_audit import readdocs
+from session_audit import browsemodel, readdocs
 from session_audit.args import RETRO_STATES
 from session_audit.browsemodel import Model
 from session_audit.command import Context
+from session_audit.errors import CliError
 from session_audit.tui.app import BrowseApp, ListTable
 
 from .browsehelp import assert_frame, drive, frame, start
@@ -143,7 +145,10 @@ def test_g_and_G_move_the_line_cursor_in_a_retro_view(seeded_ctx: Context) -> No
         await press(app, pilot, "g", wait=False)
         assert app.model.line() == 0
         await press(app, pilot, "pagedown", wait=False)
-        assert app.model.line() > 0
+        page = app.query_one("#pane").size.height - 1
+        assert page > 1 and app.model.line() == min(page, count - 1)
+        await press(app, pilot, "pageup", wait=False)
+        assert app.model.line() == 0
 
     drive(focused_app(seeded_ctx, FULL), scenario)
 
@@ -299,5 +304,156 @@ def test_a_click_on_a_hostile_retro_cell_changes_nothing(monkeypatch: pytest.Mon
         await pilot.pause()
         assert app.return_code is None and app.is_running
         assert app.model.view == "retros" and len(canned.calls) == reads
+
+    drive(app, scenario)
+
+
+# -- review round 1 --------------------------------------------------------------------------------
+
+
+def long_documents(count: int = 15, **fields: Any) -> dict[type, dict[str, Any]]:
+    documents = hostile_documents()
+    findings = [{"title": "x" * 300, "detail": "界" * 120 + " y" * 40} for _ in range(count)]
+    documents[readdocs.RetroShowRequest] = {"id": RID, "state": "ok", "findings": findings} | fields
+    return documents
+
+
+def cursor_row_visible(app: BrowseApp) -> bool:
+    text = app.model.detail_lines()[app.model.line()].text
+    return any(row.startswith("> " + text[:15]) for row in frame(app).splitlines())
+
+
+@pytest.mark.parametrize("size", [(60, 16), (100, 30)])
+def test_the_cursor_line_stays_on_screen_with_long_wrapped_lines(
+    monkeypatch: pytest.MonkeyPatch, size: tuple[int, int]
+) -> None:
+    app, _ = canned_app(monkeypatch, long_documents())
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await press(app, pilot, "3")
+        await press(app, pilot, "enter")
+        assert app.model.view == "retro" and cursor_row_visible(app)
+        count = len(app.model.detail_lines())
+        await press(app, pilot, "G", wait=False)
+        await pilot.pause()
+        assert app.model.line() == count - 1 and cursor_row_visible(app)
+        await press(app, pilot, "g", wait=False)
+        await pilot.pause()
+        for _ in range(count - 1):
+            await press(app, pilot, "j", wait=False)
+            await pilot.pause()
+            assert cursor_row_visible(app), app.model.line()
+        for _ in range(count - 1):
+            await press(app, pilot, "k", wait=False)
+            await pilot.pause()
+            assert cursor_row_visible(app), app.model.line()
+
+    drive(app, scenario, size=size)
+
+
+def test_a_resize_keeps_the_cursor_line_on_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    app, _ = canned_app(monkeypatch, long_documents())
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await press(app, pilot, "3")
+        await press(app, pilot, "enter")
+        await press(app, pilot, "G", wait=False)
+        await pilot.pause()
+        for size in ((60, 16), (100, 30), (70, 20), (60, 16)):
+            await pilot.resize_terminal(*size)
+            await pilot.pause()
+            await pilot.pause()
+            assert cursor_row_visible(app), size
+
+    drive(app, scenario)
+
+
+def test_the_footer_fits_the_smallest_terminal(seeded_ctx: Context) -> None:
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        last = frame(app).splitlines()[-1]
+        assert last.endswith("1-3 views") and "esc back" in last
+
+    drive(usage_app(seeded_ctx), scenario, size=(60, 16))
+
+
+def test_the_help_fits_the_smallest_terminal_with_the_command_line(seeded_ctx: Context) -> None:
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await press(app, pilot, "question_mark", wait=False)
+        text = frame(app)
+        assert "the command line of this view:" in text and "session-audit usage" in text
+        assert "dimensions:" in text
+
+    drive(usage_app(seeded_ctx), scenario, size=(60, 16))
+
+
+def test_a_huge_retro_field_is_cut_and_a_key_press_stays_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _ = canned_app(monkeypatch, long_documents(3, summary="z" * 2_000_000))
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await press(app, pilot, "3")
+        await press(app, pilot, "enter")
+        start = time.monotonic()
+        await press(app, pilot, "j", wait=False)
+        await pilot.pause()
+        assert time.monotonic() - start < 2.0
+        cut = [x.text for x in app.model.detail_lines() if x.text.startswith("summary: zzz")]
+        assert len(cut) == 1 and len(cut[0]) <= browsemodel.MAX_LINE_TEXT
+        assert any(line.text.endswith(browsemodel.CUT_MARK) for line in app.model.detail_lines())
+
+    drive(app, scenario)
+
+
+def test_the_note_does_not_outlive_the_line_it_was_about(seeded_ctx: Context) -> None:
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await press(app, pilot, "enter")
+        assert "no session ref on this line" in frame(app)
+        await press(app, pilot, "j", wait=False)
+        assert "no session ref on this line" not in frame(app)
+
+    drive(focused_app(seeded_ctx, FULL), scenario)
+
+
+def test_a_failed_retro_read_keeps_the_document_and_shows_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, canned = canned_app(monkeypatch, hostile_documents())
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        await press(app, pilot, "3")
+        await press(app, pilot, "enter")
+        lines = app.model.detail_lines()
+        canned.fail.append(CliError("not_found", "retro not found", details={"id": "x"}))
+        await press(app, pilot, "r")
+        stale = app.model.stale_text()
+        assert stale is not None and stale.startswith("STALE:")
+        text = frame(app)
+        assert "STALE: read failed (retro not found)" in text and "STALE" in text.splitlines()[0]
+        assert app.model.detail_lines() == lines
+        assert str_contents(app) == []
+
+    drive(app, scenario)
+
+
+def test_every_retro_view_widget_update_gets_text_in_every_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, canned = canned_app(monkeypatch, hostile_documents())
+
+    async def scenario(app: BrowseApp, pilot: Any) -> None:
+        canned.fail.append(RuntimeError("[bold]boom"))
+        await press(app, pilot, "3")  # the first read fails: the "no data" message
+        assert "no data" in frame(app) and str_contents(app) == []
+        await press(app, pilot, "r")  # loading, then the list
+        assert str_contents(app) == []
+        await press(app, pilot, "enter")
+        await press(app, pilot, "enter", wait=False)  # the note
+        assert "no session ref" in frame(app) and str_contents(app) == []
+        canned.fail.append(RuntimeError("[bold]boom"))
+        await press(app, pilot, "r")  # the stale status line
+        assert "STALE" in frame(app) and str_contents(app) == []
+        await press(app, pilot, "question_mark", wait=False)
+        assert str_contents(app) == []
 
     drive(app, scenario)

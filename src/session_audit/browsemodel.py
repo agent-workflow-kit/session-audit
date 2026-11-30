@@ -52,6 +52,8 @@ FINER: dict[str, str] = {"month": "day", "week": "day", "day": "session"}
 MIN_REFRESH_SECONDS = 30.0
 REFRESH_FACTOR = 3.0
 MAX_LIST_LINES = 500  # items of one list shown in a detail view
+MAX_LINE_TEXT = 2000  # characters of one detail line shown; `retro show` / `show` have it whole
+CUT_MARK = "…"  # the end of a detail line that was cut
 
 _DAY = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _WEEK = re.compile(r"(\d{4})-W(\d{2})")
@@ -152,6 +154,12 @@ class DetailLine:
 
     text: str
     session_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """The display text is cut at ``MAX_LINE_TEXT`` with a visible mark; ``session_id`` is the
+        raw identifier and is never cut."""
+        if len(self.text) > MAX_LINE_TEXT:
+            object.__setattr__(self, "text", self.text[: MAX_LINE_TEXT - len(CUT_MARK)] + CUT_MARK)
 
 
 def _text(value: object) -> str:
@@ -865,6 +873,7 @@ class Model:
         slot = self.current
         count = len(self.detail_lines()) if slot.kind == "retro" else 0
         slot.line = min(max(index, 0), max(count - 1, 0))
+        self.note = None
 
     def selected(self) -> Row | None:
         at = self.cursor()

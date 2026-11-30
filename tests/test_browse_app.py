@@ -278,7 +278,7 @@ def test_the_help_shows_the_keys_and_the_command_line_and_marks_an_approximate_o
         assert "--project=" in text and "<U+000A>" in text
         assert "(approximate: a value was changed for display)" in text
         await press(app, pilot, "escape", wait=False)
-        assert "keys" not in frame(app) and "1 usage" in frame(app)
+        assert "keys" not in frame(app) and "1-3 views" in frame(app)
 
     drive(app, scenario)
 

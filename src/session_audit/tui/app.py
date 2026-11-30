@@ -19,7 +19,6 @@ import threading
 from typing import Any
 
 import textual.app
-from rich.cells import cell_len
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
@@ -48,16 +47,17 @@ THEME = "ansi-dark"
 # lock, so an installed Textual can lack them: ``compatible`` is checked before anything is read.
 PRIVATE_HOOKS = ("_print_error_renderables", "_handle_exception", "_close_messages_no_wait")
 
+# Every line is at most 60 columns (the smallest supported terminal) so none wraps.
 KEYS = (
-    "q quit   ctrl+c quit   ? close help",
-    "1 usage   2 sessions   3 retros   tab and shift+tab switch view",
-    "enter open or drill (on a session ref of a retro: open that session)",
-    "escape or backspace back   c clear the drill filters",
-    "j k and the arrows move   g G first and last   / filter the rows   r refresh now",
-    "b choose the --by dimensions   t cycle the window",
-    "s cycle the sessions sort or the retros state   R in a session: its retros",
+    "q quit  ctrl+c quit  ? close help",
+    "1 usage  2 sessions  3 retros  tab shift+tab switch view",
+    "enter open or drill (a retro's session ref: open it)",
+    "escape backspace back  c clear the drill filters",
+    "j k arrows move  g G first last  / filter  r refresh now",
+    "b choose the --by dimensions  t cycle the window",
+    "s sessions sort or retros state  R a session's retros",
 )
-HINTS = "q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions  3 retros"
+HINTS = "q quit  ? help  / filter  enter open  esc back  1-3 views"  # at most 60 columns
 CURSOR = "> "  # the marker of the selected line of a retro view (plain text, so a frame shows it)
 BLANK = "  "
 
@@ -102,6 +102,12 @@ class ListTable(DataTable[Text], can_focus=False):
 class Pane(VerticalScroll, can_focus=False):
     """The detail pane: scrolled by the app's keys and by the mouse wheel."""
 
+    def on_resize(self, event: events.Resize) -> None:
+        """The pane has its new size (the lines inside wrap after it): tell the app."""
+        app = self.app
+        if isinstance(app, BrowseApp):
+            app.pane_resized()
+
 
 class BrowseApp(App[None]):
     """The ``browse`` app: header, one table, a detail pane, a status line and key hints."""
@@ -120,6 +126,8 @@ class BrowseApp(App[None]):
     #pane.whole { height: 1fr; border-top: none; }
     #help { height: 1fr; }
     #notice { height: 1fr; }
+    #lines { height: auto; }
+    #lines Static { height: auto; }
     #status { height: auto; max-height: 3; }
     #footer { height: 1; }
     """
@@ -145,6 +153,9 @@ class BrowseApp(App[None]):
         self._help = False
         self._shown: tuple[Any, ...] | None = None  # what the table was last built from
         self._interrupted = False
+        self._built: tuple[Any, ...] | None = None  # the lines the retro Statics were made from
+        self._line_widgets: list[Static] = []
+        self._marked = 0  # the line that shows the cursor marker
 
     # -- the toolkit's own features that must not run ---------------------------------------------
 
@@ -176,7 +187,11 @@ class BrowseApp(App[None]):
         yield Static(Text(""), id="help", markup=False)
         with Vertical(id="body"):
             yield ListTable(id="table", cursor_type="row", zebra_stripes=False)
-            yield Pane(Static(Text(""), id="detail", markup=False), id="pane")
+            yield Pane(
+                Static(Text(""), id="detail", markup=False),
+                Vertical(id="lines"),  # a retro view: one Static per line, laid out by Textual
+                id="pane",
+            )
         yield Static(plain(""), id="status", markup=False)
         yield Static(plain(HINTS), id="footer", markup=False)
 
@@ -188,6 +203,12 @@ class BrowseApp(App[None]):
 
     def on_resize(self, event: events.Resize) -> None:
         self._layout(event.size)  # this runs before the toolkit updates ``self.size``
+
+    def pane_resized(self) -> None:
+        """The pane changed size: the retro lines wrap anew, so look at the cursor line again once
+        they have laid themselves out."""
+        if self.model.view == "retro":
+            self.call_after_refresh(self._scroll_to_line)
 
     def _too_small(self, size: Size | None = None) -> bool:
         size = self.size if size is None else size
@@ -336,6 +357,8 @@ class BrowseApp(App[None]):
             self._go(None, detail, first=False)
 
     def _page(self) -> int:
+        if self.model.view == "retro":  # the table is hidden: page by the pane
+            return max(1, self.query_one("#pane").size.height - 1)
         return max(1, self.query_one("#table").size.height - 2)
 
     def _go(self, delta: int | None, detail: bool, *, first: bool = True) -> None:
@@ -345,7 +368,8 @@ class BrowseApp(App[None]):
             target = (0 if first else last) if delta is None else at + delta
             self.model.move_line(target)
             self._render_detail()
-            self._scroll_to_line()
+            self._render_status()  # the note about the old line goes
+            self.call_after_refresh(self._scroll_to_line)
             return
         if detail:
             pane = self.query_one("#pane", Pane)
@@ -469,32 +493,57 @@ class BrowseApp(App[None]):
     def _render_detail(self) -> None:
         model = self.model
         message = self._empty_message()
+        detail = self.query_one("#detail", Static)
+        box = self.query_one("#lines", Vertical)
+        retro = model.view == "retro" and message is None
+        detail.display = not retro
+        box.display = retro
+        if retro:
+            self._render_retro_lines(box)
+            return
         if message is not None:
             body = Text(message)
         else:
-            lines = model.detail_lines()
-            if model.view == "retro":
-                at = model.line()
-                body = Text("\n").join(
-                    [Text((CURSOR if i == at else BLANK) + x.text) for i, x in enumerate(lines)]
-                )
-            else:
-                body = Text("\n").join([Text(line.text) for line in lines])
-        self.query_one("#detail", Static).update(body)
+            body = Text("\n").join([Text(line.text) for line in model.detail_lines()])
+        detail.update(body)
+
+    def _render_retro_lines(self, box: Vertical) -> None:
+        """One ``Static`` per line (``Text`` only): Textual wraps and measures each, so the cursor
+        line can be scrolled into view exactly. A move only rewrites the two lines it touches."""
+        model = self.model
+        lines = model.detail_lines()
+        at = model.line()
+        if self._built is None or self._built is not lines:
+            self._built = lines  # keep it: the identity says which document the Statics show
+            box.remove_children()
+            self._line_widgets = [
+                Static(Text((CURSOR if i == at else BLANK) + x.text), markup=False)
+                for i, x in enumerate(lines)
+            ]
+            box.mount(*self._line_widgets)
+            self.query_one("#pane", Pane).scroll_home(animate=False)
+            self._marked = at
+            self.call_after_refresh(self._scroll_to_line)
+            return
+        if at != self._marked:
+            for i in (self._marked, at):
+                prefix = CURSOR if i == at else BLANK
+                self._line_widgets[i].update(Text(prefix + lines[i].text))
+            self._marked = at
 
     def _scroll_to_line(self) -> None:
-        """Keep the retro view's line cursor on screen (rows counted as the pane wraps them)."""
+        """Keep the retro view's line cursor on screen: the real layout of its Static decides."""
+        if self.model.view != "retro" or not self._line_widgets:
+            return
         pane = self.query_one("#pane", Pane)
-        width = max(1, pane.size.width - 2)
-        lines = self.model.detail_lines()
-        at = self.model.line()
-        top = sum(max(1, -(-cell_len(CURSOR + x.text) // width)) for x in lines[:at])
-        bottom = top + max(1, -(-cell_len(CURSOR + lines[at].text) // width)) if lines else top
+        widget = self._line_widgets[min(self.model.line(), len(self._line_widgets) - 1)]
+        top = widget.virtual_region.y + self.query_one("#lines").virtual_region.y
+        bottom = top + widget.virtual_region.height
         height = pane.size.height
         if top < pane.scroll_y:
             pane.scroll_to(y=top, animate=False)
         elif bottom > pane.scroll_y + height:
-            pane.scroll_to(y=bottom - height, animate=False)
+            pane.scroll_to(y=min(top, bottom - height), animate=False)
 
     def _render_status(self) -> None:
         model = self.model
