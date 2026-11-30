@@ -31,6 +31,8 @@ from session_audit.gateway import (
     DirHandle,
     FileContent,
     ProcessHandle,
+    RunnableApp,
+    TerminalInfo,
 )
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
@@ -129,6 +131,16 @@ class FakeGateway:
         self.calls: list[dict[str, object]] = []
         self.prompts: list[str] = []
         self.stderr_raw: list[str] = []  # what write_stderr was given, in order
+        # ``browse``: the terminal it reports, the prefixes ``drop_env_prefix`` was given (each
+        # call returns ``dropped_names``), and the apps ``run_app`` was given in order. ``run_app``
+        # runs nothing: ``app_hook`` (if set) is called with the app, and the result is
+        # ``app_code`` (None: a plain exit).
+        self.terminal_info = TerminalInfo("xterm-256color", "utf-8")
+        self.dropped_prefixes: list[str] = []
+        self.dropped_names: list[str] = []
+        self.apps: list[RunnableApp] = []
+        self.app_hook: Callable[[RunnableApp], None] | None = None
+        self.app_code: int | None = None
         self.answers: list[str] = []
         self.crontab = ""
         self.pid_value = 4242
@@ -234,6 +246,19 @@ class FakeGateway:
 
     def write_stderr(self, text: str) -> None:
         self.stderr_raw.append(text)
+
+    def terminal(self) -> TerminalInfo:
+        return self.terminal_info
+
+    def drop_env_prefix(self, prefix: str) -> list[str]:
+        self.dropped_prefixes.append(prefix)
+        return list(self.dropped_names)
+
+    def run_app(self, app: RunnableApp) -> int | None:
+        self.apps.append(app)
+        if self.app_hook is not None:
+            self.app_hook(app)
+        return self.app_code
 
     def token_hex(self, nbytes: int) -> str:
         if self.nonces:
