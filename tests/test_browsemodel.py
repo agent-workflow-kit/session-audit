@@ -4,6 +4,7 @@ read a real store are in ``test_browsemodel_store.py``."""
 
 from __future__ import annotations
 
+import shlex
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -904,12 +905,10 @@ def test_every_stored_string_of_every_view_is_one_line_of_it(ctx: Context, value
     assert "\x1b" not in safe and "\n" not in safe
     usage = usage_model(ctx, ("project",), urow(value, flags=(value,)))
     assert usage.rows()[0].cells[0] == safe and usage.rows()[0].cells[6] == safe
-    assert safe in usage.detail_lines()[0].text or any(
-        safe in line.text for line in usage.detail_lines()
-    )
+    assert f"key[0]: {safe}" in [line.text for line in usage.detail_lines()]
     usage.activate((value,))
     assert usage.breadcrumb() == f"last 30d | project={safe}"
-    assert safe in usage.cli_line().replace("'", "") or "<U+" in usage.cli_line() or value == "$x"
+    assert f"--project {shlex.quote(safe)}" in usage.cli_line()
     assert "\x1b" not in usage.cli_line() and "\n" not in usage.cli_line()
     sessions = Model(ctx)
     sessions.switch("sessions")
