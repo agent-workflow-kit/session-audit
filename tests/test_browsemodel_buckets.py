@@ -104,3 +104,11 @@ def test_a_spring_forward_day_is_not_86400_seconds() -> None:
 def test_a_key_that_is_not_a_bucket_is_refused(key: str, unit: str) -> None:
     with pytest.raises(ValueError, match="bucket"):
         browsemodel.bucket_window(key, unit, UTC_ZONE)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("key", ["2010-11-06", "2010-11-07"])
+def test_a_bucket_split_by_a_clock_change_is_refused(key: str) -> None:
+    # St. John's 2010-11-07: 00:01 daylight time became 23:01 of the 6th, so a slot of the 7th
+    # sits between two slots of the 6th and neither day is one run of slots
+    with pytest.raises(ValueError, match="bucket"):
+        browsemodel.bucket_window(key, "day", ZoneInfo("America/St_Johns"))

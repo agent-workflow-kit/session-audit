@@ -23,6 +23,7 @@ from .digesthelp import make_ctx
 from .ingesthelp import S1, S2, TickGateway
 from .retrohelp import KEY_A, add_retro, rid
 from .schemas import validate
+from .test_browsemodel import load, urow, usage_doc
 from .test_readdocs import assert_one_read_and_closed, own_connection_uses, record_opens
 from .test_readdocs_human import seeded
 from .test_sessions_show import Corpus
@@ -218,6 +219,29 @@ def test_a_malformed_focus_is_exit_2_with_the_flag_named(ctx: Context, value: st
     assert caught.value.details["field"] == "--focus"
 
 
+def test_the_retro_prefix_is_recognized_in_any_case(
+    gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seeded(capsys, gw, home)
+    seen = []
+    for value in ("ra-zzzz", "RA-ZZZZ", "Ra-zzzz"):
+        with pytest.raises(CliError) as caught:
+            Model.focused(ctx, value)
+        seen.append((caught.value.exit_code, caught.value.details))
+    assert seen[0][0] == 10 and seen == [seen[0]] * 3
+    assert Model.focused(ctx, rid(1)[:7].upper()).view == "retro"
+
+
+def test_a_focused_model_with_an_unchanged_store_never_reads_again(
+    gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seeded(capsys, gw, home)
+    model = Model.focused(ctx, S2[:8])
+    for _ in range(3):
+        gw.clock.advance(60)
+        assert model.poll() is None
+
+
 def test_focus_with_no_store_is_the_not_found_of_the_command(ctx: Context) -> None:
     with pytest.raises(CliError) as caught:
         Model.focused(ctx, S1[:8])
@@ -255,6 +279,46 @@ def untimed(request: Any) -> Any:
         stripped = dataclasses.replace(request.filters, since=None, until=None)
         return dataclasses.replace(request, filters=stripped)
     return request
+
+
+HOSTILE_FILTERS = [
+    ("-x", "--help"),
+    ("--", "--project"),
+    ("$(touch x)", "`id`"),
+    (";", "a'b\"c"),
+    ("a b", "--model=x"),
+]
+
+
+@pytest.mark.parametrize(("project", "model_name"), HOSTILE_FILTERS)
+def test_filter_values_that_look_like_flags_or_shell_syntax_parse_back(
+    gw: TickGateway,
+    ctx: Context,
+    monkeypatch: pytest.MonkeyPatch,
+    project: str,
+    model_name: str,
+) -> None:
+    model = Model(ctx)
+    assert model.set_by(("project", "model")) is None
+    load(model, usage_doc(("project", "model"), urow(project, model_name)))
+    assert model.activate((project, model_name)).kind == "drilled"
+    line = model.cli_line()
+    assert model.cli_exact()
+    words = shlex.split(line)
+    assert f"--project={project}" in words and f"--model={model_name}" in words
+    assert untimed(parsed_request(monkeypatch, gw, line, "usage_document")) == untimed(
+        model.request()
+    )
+    model.switch("sessions")
+    request = parsed_request(monkeypatch, gw, model.cli_line(), "sessions_document")
+    assert request == model.request()
+
+
+def test_a_retro_session_is_attached_to_its_flag(ctx: Context) -> None:
+    model = Model(ctx)
+    model.switch("retros")
+    model.retro_session = "-x"
+    assert shlex.split(model.cli_line())[3:5] == ["--session=-x", "--limit"]
 
 
 def drilled_model(ctx: Context) -> Model:

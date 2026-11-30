@@ -510,7 +510,7 @@ def test_a_session_view_lists_its_retros(ctx: Context) -> None:
     request = model.request()
     assert isinstance(request, readdocs.RetroListRequest)
     assert request.session == SID and request.filters.session_id is None
-    assert model.cli_line() == f"session-audit retro list --session {SID} --limit 1000"
+    assert model.cli_line() == f"session-audit retro list --session={SID} --limit 1000"
 
 
 def test_enter_on_a_retro_session_ref_opens_the_session(ctx: Context) -> None:
@@ -873,8 +873,8 @@ def test_a_drilled_cli_line_has_utc_instants_and_quoted_values(ctx: Context) -> 
     model.activate(("2026-11-10",))
     assert model.cli_line() == (
         "session-audit usage --by session --since 2026-11-09T18:30:00Z "
-        "--until 2026-11-10T18:30:00Z --project '/work/my app'\"'\"'s' "
-        "--tz Asia/Kolkata --limit 1000"
+        "--until 2026-11-10T18:30:00Z --project='/work/my app'\"'\"'s' "
+        "--tz=Asia/Kolkata --limit 1000"
     )
 
 
@@ -908,7 +908,7 @@ def test_every_stored_string_of_every_view_is_one_line_of_it(ctx: Context, value
     assert f"key[0]: {safe}" in [line.text for line in usage.detail_lines()]
     usage.activate((value,))
     assert usage.breadcrumb() == f"last 30d | project={safe}"
-    assert f"--project {shlex.quote(safe)}" in usage.cli_line()
+    assert f"--project={shlex.quote(safe)}" in usage.cli_line()
     assert "\x1b" not in usage.cli_line() and "\n" not in usage.cli_line()
     sessions = Model(ctx)
     sessions.switch("sessions")
@@ -1012,10 +1012,10 @@ def test_a_long_list_in_a_detail_view_is_cut_with_a_line_saying_so(ctx: Context)
     load(model, {"retros": [rrow()], "truncated": False})
     model.activate()
     document = retro_doc()
-    document["findings"] = [{"title": f"t{i}"} for i in range(browsemodel.MAX_LIST_LINES + 3)]
+    document["findings"] = [{"title": f"t{i}"} for i in range(503)]
     load(model, document)
     lines = [line.text for line in model.detail_lines()]
-    assert sum(1 for t in lines if t.startswith("findings[")) == browsemodel.MAX_LIST_LINES
+    assert sum(1 for t in lines if t.startswith("findings[")) == 500
     assert "findings: ... 3 more (use the --json form)" in lines
 
 

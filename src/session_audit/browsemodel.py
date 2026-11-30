@@ -6,8 +6,12 @@ a ``usage`` row into a narrower request, the refresh policy, the display text an
 command line. The only outside inputs are the injected gateway (the clock and ``lstat``) and the
 documents ``readdocs`` returns; the model reads nothing itself.
 
-Every string that came from the store reaches a caller only through ``one_line`` (once) and only
-as plain text, never markup: the front end wraps it in a text object.
+Every string that came from the store and is meant to be shown (``Row.cells``, ``DetailLine.text``,
+``breadcrumb()``, ``cli_line()``, ``stale_text()`` and the ``*_text()`` methods) went through
+``one_line`` once and is plain text, never markup: the front end wraps it in a text object. The
+raw fields (``Row.key``, ``Row.raw``, ``DetailLine.session_id``, ``Model.store``, ``Model.filters``,
+``Model.retro_session`` and ``Model.current``) are identifiers and documents for the model's own
+use and for requests: they must never be displayed, nor passed to a widget as ``str`` content.
 """
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ MAX_LIST_LINES = 500  # items of one list shown in a detail view
 _DAY = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _WEEK = re.compile(r"(\d{4})-W(\d{2})")
 _MONTH = re.compile(r"(\d{4})-(\d{2})")
+_NEIGHBOURS = 24 * 4  # slots checked on each side of a bucket for slots of its key
 _SEARCH = 4 * 24 * 4  # slots looked at around a wall-clock boundary: far more than any zone shifts
 
 
@@ -84,7 +89,8 @@ def bucket_window(key: str, unit: derive.Unit, zone: tzinfo) -> tuple[datetime, 
     ``start`` is the first slot whose ``derive.bucket_key`` is ``key`` and ``end`` the first slot
     after it whose key differs. That holds across a DST change, a midnight that does not exist and
     a 30- or 45-minute zone, where ``start + 86,400 s`` would not. ``ValueError`` for a key that is
-    not a bucket of that unit."""
+    not a bucket of that unit, and for one whose slots are not one run (a clock change put a slot
+    of another key inside it: ``America/St_Johns``, 2010-11-06)."""
     first, following = _local_span(key, unit)
 
     def candidate(day: date) -> int:
@@ -118,6 +124,9 @@ def bucket_window(key: str, unit: derive.Unit, zone: tzinfo) -> tuple[datetime, 
         end += 1
     if inside(end) or not inside(end - 1):
         raise ValueError(f"not a {unit} bucket")
+    around = (*range(start - _NEIGHBOURS, start), *range(end, end + _NEIGHBOURS))
+    if not all(inside(slot) for slot in range(start, end)) or any(inside(s) for s in around):
+        raise ValueError(f"not a {unit} bucket")  # a clock change split the bucket
     return derive.slot_start(start), derive.slot_start(end)
 
 
@@ -181,9 +190,11 @@ def _scalar(value: object) -> str:
 
 
 def flatten(value: object, path: str, out: list[DetailLine], *, session_refs: bool = False) -> None:
-    """A JSON value as ``path: value`` lines (every string through ``one_line`` once, a list cut
-    at ``MAX_LIST_LINES`` items with a line saying so). With ``session_refs`` the items of a
-    top-level ``sessions`` list become one line each that opens that session."""
+    """A JSON value as ``path: value`` lines (every string through ``one_line`` once). A list longer
+    than ``MAX_LIST_LINES`` shows its first and its last half of that many items with one line
+    between them saying how many were left out, so the newest rows stay reachable. With
+    ``session_refs`` the items of a top-level ``sessions`` list become one line each that opens
+    that session."""
     if isinstance(value, dict):
         if not value:
             out.append(DetailLine(f"{path}: {{}}" if path else "{}"))
@@ -193,7 +204,14 @@ def flatten(value: object, path: str, out: list[DetailLine], *, session_refs: bo
     elif isinstance(value, list):
         if not value:
             out.append(DetailLine(f"{path}: []"))
-        for number, item in enumerate(value[:MAX_LIST_LINES]):
+        half = MAX_LIST_LINES // 2
+        cut = len(value) > MAX_LIST_LINES
+        for number, item in enumerate(value):
+            if cut and number == half:
+                more = len(value) - 2 * half
+                out.append(DetailLine(f"{path}: ... {more} more (use the --json form)"))
+            if cut and half <= number < len(value) - half:
+                continue
             where = f"{path}[{number}]"
             if session_refs and path == "sessions" and isinstance(item, dict):
                 ref, sid = item.get("ref"), item.get("session_id")
@@ -201,9 +219,6 @@ def flatten(value: object, path: str, out: list[DetailLine], *, session_refs: bo
                     out.append(DetailLine(f"{where}: {_scalar(ref)} {one_line(sid)}", sid))
                     continue
             flatten(item, where, out)
-        if len(value) > MAX_LIST_LINES:
-            more = len(value) - MAX_LIST_LINES
-            out.append(DetailLine(f"{path}: ... {more} more (use the --json form)"))
     else:
         out.append(DetailLine(f"{path}: {_scalar(value)}"))
 
@@ -361,12 +376,13 @@ class Model:
         zone: tzinfo | None = None,
         include_self_improve: bool = False,
     ) -> Model:
-        """A model that opens on one retro (``ra-`` and 4 or more characters) or one session (a
-        prefix of 8 or more), resolved and read in ONE ``read_store`` (the detail document's own).
+        """A model that opens on one retro (``ra-`` in any case and 4 or more characters) or one
+        session (a prefix of 8 or more), resolved and read in ONE ``read_store`` (the detail
+        document's own).
         A malformed value is exit 2 with ``details.field: --focus``; unknown is exit 10 and
         ambiguous exit 21, as for ``show`` and ``retro show``."""
         model = cls(ctx, zone=zone, include_self_improve=include_self_improve)
-        is_retro = isinstance(value, str) and value.startswith("ra-")
+        is_retro = isinstance(value, str) and value.lower().startswith("ra-")  # as `retro show`
         try:
             if is_retro:
                 request: Any = readdocs.RetroShowRequest(parse_retro_prefix(value, field="--focus"))
@@ -568,7 +584,9 @@ class Model:
         self._forced = True
 
     def loading(self) -> bool:
-        """True while the document shown is not the answer to the current query."""
+        """True while the document shown is not the answer to the current query (a read is due or
+        running, or it failed: the old document then stays, with ``stale_text()`` set, under the
+        new query's columns, and must not be presented as fresh)."""
         slot = self.current
         return slot.key != self._key_of(slot)
 
@@ -672,12 +690,26 @@ class Model:
         document = self.current.document
         return bool(document and document.get("truncated"))
 
+    def window_rounded(self) -> bool:
+        """``usage``'s ``window_rounded`` note: a window bound fell inside a rolled-up slot."""
+        document = self.current.document
+        return bool(document and document.get("window_rounded"))
+
     def breadcrumb(self) -> str:
-        """The drill filters and the window as one line of display text."""
+        """The filters the current base view really asks for, as one line of display text: usage
+        the window (frozen, else the ``t`` preset) and the drill filters, sessions the frozen
+        window and the drill filters, retros the state and the session filter."""
+        kind = self.base_view
         parts: list[str] = []
+        if kind == "retros":
+            if self.retro_state is not None:
+                parts.append(f"state={one_line(self.retro_state)}")
+            if self.retro_session is not None:
+                parts.append(f"session={one_line(self.retro_session)}")
+            return " | ".join(parts)
         if self.window is not None:
             parts.append(f"{format_timestamp(self.window[0])}..{format_timestamp(self.window[1])}")
-        elif self.base_view == "usage" and self.days is not None:
+        elif kind == "usage" and self.days is not None:
             parts.append(f"last {self.days}d")
         f = self.filters
         for name in ("project", "kind", "entrypoint", "model"):
@@ -685,8 +717,6 @@ class Model:
             if value is not None:
                 parts.append(f"{name}={one_line(value)}")
         parts += [f"label {one_line(k)}={one_line(v)}" for k, v in f.labels]
-        if self.retro_session is not None and self.base_view == "retros":
-            parts.append(f"session={one_line(self.retro_session)}")
         return " | ".join(parts)
 
     def filter_text(self) -> str:
@@ -696,6 +726,10 @@ class Model:
     # -- rows -------------------------------------------------------------------------------------
 
     def columns(self) -> tuple[str, ...]:
+        """The column headers of the base view. They follow the query at once (``by``), while the
+        rows stay those of the last document until the read answers: after a query change
+        followed by a failed read, the old document remains under the new columns, flagged by
+        ``loading()`` and ``stale_text()``; the front end must not present it as fresh."""
         kind = self.base_view
         if kind == "usage":
             by = " / ".join(one_line(d) for d in self.by)
@@ -917,55 +951,84 @@ class Model:
 
     # -- the command line of the view -------------------------------------------------------------
 
-    def _filter_words(self) -> list[str]:
+    def _filter_words(self, line: _Line) -> list[str]:
         f = self.filters
         words: list[str] = []
         for flag, value in (("--project", f.project), ("--kind", f.kind)):
             if value is not None:
-                words += [flag, shlex.quote(one_line(value))]
+                words.append(line.attached(flag, value))
         for key, value in f.labels:
-            words += ["--label", shlex.quote(f"{one_line(key)}={one_line(value)}")]
+            words += ["--label", shlex.quote(f"{line.safe(key)}={line.safe(value)}")]
         for flag, value in (("--entrypoint", f.entrypoint), ("--model", f.model)):
             if value is not None:
-                words += [flag, shlex.quote(one_line(value))]
+                words.append(line.attached(flag, value))
         if f.include_self_improve:
             words.append("--include-self-improve")
         return words
 
+    def cli_exact(self) -> bool:
+        """True when ``cli_line()`` holds every value as it is in the request. False when
+        ``one_line`` had to change one (a line break, a control or bidi character, a lone
+        surrogate, a Unicode space): the line is then an approximation, and the widget shows it
+        as such."""
+        return self._compose()[1]
+
     def cli_line(self) -> str:
         """The command that gives the current view's document: display text, never run. Times are
-        UTC instants; every value is sanitized and shell-quoted, so the line can differ from a
-        stored value (a Unicode space separator becomes a plain space)."""
+        UTC instants; every value is sanitized and shell-quoted, and a filter value is attached
+        to its flag (``--project=<value>``) so that a value that starts with ``-`` is still a
+        value. The line can differ from a stored value (a Unicode space separator becomes a plain
+        space): see ``cli_exact``."""
+        return self._compose()[0]
+
+    def _compose(self) -> tuple[str, bool]:
         slot = self.current
+        line = _Line()
         words = ["session-audit"]
         if slot.kind == "usage":
-            by = shlex.quote(",".join(one_line(d) for d in self.by))
-            words += ["usage", "--by", by]
+            words += ["usage", "--by", shlex.quote(",".join(line.safe(d) for d in self.by))]
             if self.window is not None:
                 words += ["--since", format_timestamp(self.window[0])]
                 words += ["--until", format_timestamp(self.window[1])]
             elif self.days is not None:
                 words += ["--since", f"{self.days}d"]
-            words += self._filter_words()
+            words += self._filter_words(line)
             name = getattr(self.zone, "key", None)
             if name is not None and name != self.ctx.settings.time_zone:
-                words += ["--tz", shlex.quote(one_line(name))]
+                words.append(line.attached("--tz", name))
         elif slot.kind == "sessions":
             words += ["sessions", "--sort", self.sort]
             if self.window is not None:
                 words += ["--since", format_timestamp(self.window[0])]
                 words += ["--until", format_timestamp(self.window[1])]
-            words += self._filter_words()
+            words += self._filter_words(line)
         elif slot.kind == "retros":
             words += ["retro", "list"]
             if self.retro_state is not None:
                 words += ["--state", self.retro_state]
             if self.retro_session is not None:
-                words += ["--session", shlex.quote(one_line(self.retro_session))]
+                words.append(line.attached("--session", self.retro_session))
         else:
             assert slot.ident is not None
             words += ["show"] if slot.kind == "session" else ["retro", "show"]
-            words.append(shlex.quote(one_line(slot.ident)))
-            return " ".join(words)
+            words.append(shlex.quote(line.safe(slot.ident)))
+            return " ".join(words), line.exact
         words += ["--limit", str(LIMIT)]
-        return " ".join(words)
+        return " ".join(words), line.exact
+
+
+class _Line:
+    """The values of one command line: each is sanitized, and ``exact`` drops to False when
+    ``one_line`` changed one."""
+
+    def __init__(self) -> None:
+        self.exact = True
+
+    def safe(self, value: str) -> str:
+        text = one_line(value)
+        if text != value:
+            self.exact = False
+        return text
+
+    def attached(self, flag: str, value: str) -> str:
+        return f"{flag}={shlex.quote(self.safe(value))}"
