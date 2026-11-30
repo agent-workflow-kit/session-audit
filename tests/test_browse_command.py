@@ -216,10 +216,10 @@ def test_a_bad_time_zone_is_exit_2_with_its_field_and_is_checked_with_the_flags(
     assert code == 2 and "--tz" in err and "needs a terminal" not in err
 
 
-def test_the_flags_are_tz_and_include_self_improve_only(
+def test_the_flags_are_focus_tz_and_include_self_improve_only(
     capsys: pytest.CaptureFixture[str], fake: FakeGateway
 ) -> None:
-    for flag in ("--focus", "--dry-run", "--yes", "--actor", "--limit"):
+    for flag in ("--dry-run", "--yes", "--actor", "--limit"):
         code, _, _ = browse(capsys, fake, flag, "x")
         assert code == 2, flag
 
@@ -567,3 +567,85 @@ def test_the_three_new_reasons_have_valid_envelopes(
         document = error.envelope()
         document["error"].pop("hint", None)
         assert_golden(document, f"error-usage-{name}")
+
+
+# -- --focus (PR 4) --------------------------------------------------------------------------------
+
+
+def test_a_malformed_focus_is_exit_2_with_its_field_and_is_checked_with_the_flags(
+    capsys: pytest.CaptureFixture[str], fake: FakeGateway
+) -> None:
+    for value in ("ra-abc", "1234567", "ra-", ""):
+        code, _, err = browse(capsys, fake, "--focus", value, stdin_tty=False)
+        assert code == 2 and "--focus" in err and "needs a terminal" not in err, value
+
+
+def test_focus_on_a_retro_and_a_session_opens_that_detail_view_after_one_read(
+    capsys: pytest.CaptureFixture[str], gw: BrowseGateway, home: Path
+) -> None:
+    from .ingesthelp import S2
+    from .retrohelp import rid
+
+    seeded(capsys, gw, home)
+    code, out, err = browse(capsys, gw, "--focus", rid(1)[:7].upper())
+    assert (code, out, err) == (0, "", "")
+    model = gw.apps[0].model
+    assert model.view == "retro" and model.current.ident == rid(1)
+    code, _, err = browse(capsys, gw, "--focus", S2[:8])
+    assert code == 0, err
+    assert gw.apps[1].model.view == "session"
+
+
+def test_focus_reads_once_not_the_usage_view_too(
+    capsys: pytest.CaptureFixture[str],
+    gw: BrowseGateway,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from .retrohelp import rid
+
+    seeded(capsys, gw, home)
+    reads: list[str] = []
+    for name in ("usage_document", "retro_show_document", "show_document"):
+        original = getattr(readdocs, name)
+
+        def spy(*args: Any, _o: Any = original, _n: str = name, **kwargs: Any) -> Any:
+            reads.append(_n)
+            return _o(*args, **kwargs)
+
+        monkeypatch.setattr(readdocs, name, spy)
+    code, _, _ = browse(capsys, gw, "--focus", rid(1))
+    assert code == 0 and reads == ["retro_show_document"]
+    assert gw.events == ["drop TEXTUAL", "run_app"]
+
+
+@pytest.mark.parametrize("value", ["ra-zzzz", "RA-ZZZZ", "99999999"])
+def test_focus_on_nothing_is_exit_10_before_the_screen_opens(
+    capsys: pytest.CaptureFixture[str], gw: BrowseGateway, home: Path, value: str
+) -> None:
+    seeded(capsys, gw, home)
+    code, _, err = browse(capsys, gw, "--focus", value)
+    assert code == 10, err
+    assert gw.apps == []
+
+
+def test_focus_on_an_ambiguous_prefix_is_exit_21(
+    capsys: pytest.CaptureFixture[str], gw: BrowseGateway, home: Path
+) -> None:
+    from .ingesthelp import S1
+    from .retrohelp import add_retro
+
+    seeded(capsys, gw, home)
+    add_retro(home, "c" * 64, retro_id="ra-aaaaaaab", session=S1)
+    add_retro(home, "d" * 64, retro_id="ra-aaaaaaac", session=S1)
+    code, _, err = browse(capsys, gw, "--focus", "ra-aaaa")
+    assert code == 21, err
+    assert gw.apps == []
+
+
+def test_focus_with_no_store_is_exit_10_and_creates_nothing(
+    capsys: pytest.CaptureFixture[str], gw: BrowseGateway, home: Path
+) -> None:
+    code, _, _ = browse(capsys, gw, "--focus", "ra-abcd")
+    assert code == 10
+    assert not state_dir_of(home).exists()

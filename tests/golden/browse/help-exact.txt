@@ -1,9 +1,11 @@
 session-audit browse | usage | last 30d
-q quit   ctrl+c quit   ? close help
-1 usage   2 sessions   tab and shift+tab switch view
-enter open or drill   escape or backspace back   c clear the drill filters
-j k and the arrows move   g G first and last   / filter the rows   r refresh now
-b choose the --by dimensions   t cycle the window   s cycle the sessions sort
+q quit  ctrl+c quit  ? close help
+1 usage  2 sessions  3 retros  tab shift+tab switch view
+enter open or drill (a retro's session ref: open it)
+escape backspace back  c clear the drill filters
+j k arrows move  g G first last  / filter  r refresh now
+b choose the --by dimensions  t cycle the window
+s sessions sort or retros state  R a session's retros
 
 dimensions: day, week, month, project, model, kind, entrypoint, tool, session, label=<key>
 
@@ -24,7 +26,5 @@ session-audit usage --by project --since 30d --limit 1000
 
 
 
-
-
 data 0 s old | last ingest: 2026-11-20T11:00:00Z
-q quit  ? help  / filter  enter open  esc back  r refresh  1 usage  2 sessions
+q quit  ? help  / filter  enter open  esc back  1-3 views
