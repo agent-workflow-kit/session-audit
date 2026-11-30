@@ -294,6 +294,32 @@ def test_a_dead_sending_row_warns_and_a_live_one_does_not(
     assert "publish_unknown" in warnings(capsys, gw)
 
 
+def test_a_dead_row_that_a_run_resolved_is_a_final_row_for_the_rule(
+    capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
+) -> None:
+    """``retro publish`` resolves a dead ``sending`` row to a final state (the lease columns are
+    cleared): ``canceled`` and a newer ``published`` row do not warn, an ``unknown`` one does until
+    a newer ``published`` row of its pair exists."""
+    make_store(home)
+    sending(home, gw, live=False)
+    assert "publish_unknown" in warnings(capsys, gw)
+    clear = (
+        "UPDATE retro_publications SET state = ?, reason = ?, finished_at = 2000, "
+        "lease_pid = NULL, lease_start = NULL, lease_expires_at = NULL"
+    )
+    for state, reason, warns in (
+        ("canceled", "runner_lost", False),
+        ("unknown", "runner_lost", True),
+    ):
+        conn = connect(home)
+        conn.execute(clear, (state, reason))
+        conn.commit()
+        conn.close()
+        assert ("publish_unknown" in warnings(capsys, gw)) is warns
+    publication(home, id="pb-bbbbbbbb", state="published", reason=None, created_at=5_000)
+    assert "publish_unknown" not in warnings(capsys, gw)
+
+
 def test_a_store_without_the_publication_table_has_no_warning(
     capsys: pytest.CaptureFixture[str], gw: ValidateGateway, home: Path
 ) -> None:

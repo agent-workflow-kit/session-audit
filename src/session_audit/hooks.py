@@ -7,16 +7,18 @@ the payload on stdin, ``SESSION_AUDIT_HOOK``, ``SESSION_AUDIT_ID`` and ``SESSION
 added to the inherited environment, the entry's timeout (SIGTERM to the group, 5 s, SIGKILL), and
 the whole group ended after the leader exits (no grandchild is left running).
 
-- ``pre-retro``: the first entry that does not exit 0 decides and later entries do not run: exit 13
-  escalates, any other exit code, a timeout, a death by signal or a shell that cannot start vetoes.
+- ``pre-retro`` and ``pre-publish``: the first entry that does not exit 0 decides and later
+  entries do not run: exit 13 escalates, any other exit code, a timeout, a death by signal or a
+  shell that cannot start vetoes.
   An entry that exits 0 or 13 may print a decision (``decision_id``); output that does not parse
   is ignored with a ``hook_output_ignored`` warning, never a veto.
-- ``post-retro`` and ``post-attention`` cannot undo anything: every entry runs, a failure is a
-  ``hook_failed`` warning and never changes the caller's outcome. An entry with ``async: true`` is
-  started on its own thread beside the rest and is waited for before ``run_hooks`` returns, so the
-  process never exits with a hook still running; its lifetime is bounded by the same timeout and
-  group kill. (A hook may start a daemon with ``setsid`` that leaves the group: that cannot be
-  ended and is a residual risk of running a user's command at all.)
+- ``post-retro``, ``post-attention`` and ``post-publish`` cannot undo anything: every entry runs,
+  a failure is a ``hook_failed`` warning and never changes the caller's outcome. An entry with
+  ``async: true`` is started on its own thread beside the rest and is waited for before
+  ``run_hooks`` returns, so the process never exits with a hook still running; its lifetime is
+  bounded by the same timeout and group kill. (A hook may start a daemon with ``setsid`` that
+  leaves the group: that cannot be ended and is a residual risk of running a user's command at
+  all.)
 
 Nothing here holds a SQLite write lock; the callers run hooks with none held. Payloads are built by
 the ``*_payload`` functions below from ids, counts and enums only (``labels`` is always ``[]``, no
@@ -41,7 +43,10 @@ from .textsafe import dumps_json
 PRE_RETRO: Final = "pre-retro"
 POST_RETRO: Final = "post-retro"
 POST_ATTENTION: Final = "post-attention"
-HOOK_NAMES: Final = (PRE_RETRO, POST_RETRO, POST_ATTENTION)
+PRE_PUBLISH: Final = "pre-publish"
+POST_PUBLISH: Final = "post-publish"
+HOOK_NAMES: Final = (PRE_RETRO, POST_RETRO, POST_ATTENTION, PRE_PUBLISH, POST_PUBLISH)
+PRE_HOOKS: Final = (PRE_RETRO, PRE_PUBLISH)  # the two that can veto (exit 13 escalates)
 
 ESCALATE_EXIT: Final = 13
 MAX_DECISION_IDS: Final = 32
@@ -198,6 +203,64 @@ def post_retro_payload(
     )
 
 
+def _publish_fields(
+    *,
+    retro_id: str,
+    key: str,
+    target: str,
+    target_type: str,
+    include: Sequence[str],
+    payload_sha256: str,
+    payload_bytes: int,
+    findings: int,
+    candidates: int,
+    again_of: str | None,
+    actor: str,
+    confirmed: str,
+    pipeline: Mapping[str, int],
+) -> dict[str, Any]:
+    """The fields the two publish hooks share: ids, counts, enums and hashes, never payload text,
+    a path, an argument or a ``ref`` (interface, Retro publish, Publish hooks)."""
+    return {
+        "retro_id": retro_id,
+        "key": key,
+        "target": target,
+        "target_type": target_type,
+        "include": list(include),
+        "payload_sha256": payload_sha256,
+        "payload_bytes": payload_bytes,
+        "findings": findings,
+        "candidates": candidates,
+        "again_of": again_of,
+        "actor": actor,
+        "confirmed": confirmed,
+        "pipeline": dict(pipeline),
+    }
+
+
+def pre_publish_payload(gateway: Gateway, *, publication_id: str, **fields: Any) -> HookPayload:
+    """``pre-publish`` (P15): the claimed row, before the ``attempted`` record and the send."""
+    return _base(gateway, PRE_PUBLISH, "publication", publication_id, _publish_fields(**fields))
+
+
+def post_publish_payload(
+    gateway: Gateway,
+    *,
+    publication_id: str,
+    state: str,
+    reason: str | None,
+    **fields: Any,
+) -> HookPayload:
+    """``post-publish`` (P19): the row's final state and its reason token."""
+    return _base(
+        gateway,
+        POST_PUBLISH,
+        "publication",
+        publication_id,
+        {**_publish_fields(**fields), "state": state, "reason": reason},
+    )
+
+
 def retro_failed_payload(
     gateway: Gateway,
     *,
@@ -282,7 +345,7 @@ def _classify(hook: str, index: int, result: CallResult, run_async: bool) -> Ent
         code = result.returncode
         if code == 0:
             status = "ok"
-        elif code == ESCALATE_EXIT and hook == PRE_RETRO:
+        elif code == ESCALATE_EXIT and hook in PRE_HOOKS:
             status = "escalate"
         else:
             status = "exit"
@@ -301,6 +364,10 @@ def entries_for(settings: HookSettings, hook: str) -> tuple[PreHook | PostHook, 
         return settings.post_retro
     if hook == POST_ATTENTION:
         return settings.post_attention
+    if hook == PRE_PUBLISH:
+        return settings.pre_publish
+    if hook == POST_PUBLISH:
+        return settings.post_publish
     raise ValueError("unknown hook")
 
 
@@ -339,7 +406,7 @@ def run_hooks(
     caller discards because the retro is canceled."""
     hook = payload.hook
     entries = entries_for(settings, hook)
-    if hook == PRE_RETRO:
+    if hook in PRE_HOOKS:
         return _run_pre(gateway, entries, payload, flag_decision_ids, cancel)
     return _run_post(gateway, entries, payload, cancel)
 
@@ -357,7 +424,7 @@ def _run_pre(
     decision = Decision.ALLOW
     for index, entry in enumerate(entries):
         call = _call(gateway, entry, payload, cancel)
-        result = _classify(PRE_RETRO, index, call, False)
+        result = _classify(payload.hook, index, call, False)
         results.append(result)
         if result.status not in ("ok", "escalate"):
             decision = Decision.VETO
@@ -427,7 +494,7 @@ def warning_text(outcome: HookOutcome, hook: str) -> list[str]:
     """Fixed stderr lines for an outcome (names, indexes and enums only; never hook output)."""
     lines: list[str] = []
     for entry in outcome.entries:
-        if hook != PRE_RETRO and entry.status != "ok":
+        if hook not in PRE_HOOKS and entry.status != "ok":
             lines.append(f"warning: {hook} hook entry {entry.index + 1} failed ({entry.status})")
     if outcome.output_ignored:
         lines.append(

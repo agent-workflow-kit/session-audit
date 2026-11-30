@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "session-audit/hooks/pre-publish.json",
+  "title": "pre-publish hook payload",
+  "description": "Stdin JSON of the pre-publish hook (P15): after the publication row is claimed and the human confirmed, before the attempted audit record and the send. Ids, counts, enums and hashes only, never payload text. Exit 0 continue, 13 escalate, other non-zero veto.",
+  "type": "object",
+  "properties": {
+    "hook": {
+      "const": "pre-publish"
+    },
+    "tool": {
+      "const": "session-audit"
+    },
+    "object_type": {
+      "const": "publication"
+    },
+    "object_id": {
+      "$ref": "../defs.json#/$defs/publication_id"
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^ev-[a-z2-7]{26}(?![\\s\\S])"
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 0,
+      "description": "Always []: a publication has no labels."
+    },
+    "retro_id": {
+      "$ref": "../defs.json#/$defs/retro_id"
+    },
+    "key": {
+      "$ref": "../defs.json#/$defs/sha256"
+    },
+    "target": {
+      "$ref": "../defs.json#/$defs/publish_target_name"
+    },
+    "target_type": {
+      "enum": [
+        "command",
+        "file"
+      ]
+    },
+    "include": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "summary",
+          "findings",
+          "candidates"
+        ]
+      }
+    },
+    "payload_sha256": {
+      "$ref": "../defs.json#/$defs/sha256"
+    },
+    "payload_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1048576
+    },
+    "findings": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 50,
+      "description": "Findings in the payload (0 when not included)."
+    },
+    "candidates": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20,
+      "description": "Candidates in the payload (0 when not included)."
+    },
+    "again_of": {
+      "anyOf": [
+        {
+          "$ref": "../defs.json#/$defs/publication_id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "actor": {
+      "$ref": "../defs.json#/$defs/actor"
+    },
+    "confirmed": {
+      "enum": [
+        "prompt",
+        "yes"
+      ]
+    },
+    "pipeline": {
+      "$ref": "../defs.json#/$defs/publish_pipeline"
+    }
+  },
+  "required": [
+    "tool",
+    "hook",
+    "object_type",
+    "object_id",
+    "event_id",
+    "labels",
+    "retro_id",
+    "key",
+    "target",
+    "target_type",
+    "include",
+    "payload_sha256",
+    "payload_bytes",
+    "findings",
+    "candidates",
+    "again_of",
+    "actor",
+    "confirmed",
+    "pipeline"
+  ],
+  "additionalProperties": false
+}

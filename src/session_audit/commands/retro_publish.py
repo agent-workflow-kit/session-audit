@@ -11,8 +11,9 @@ retro, its state, the payload, ``--expect-payload``, the pair and the daily limi
 a real run, P13 (the confirmation of the exact bytes), P14 (the claim: the payload is rebuilt
 inside ``BEGIN IMMEDIATE`` and sent only when its hash equals the confirmed one), P16 (the
 ``attempted`` audit record, synced), P17 (the target checks again, ``send_started_at``, the send)
-and P18 (the final write and the outcome record). The hooks (P15, P19) and the deferred signal
-handling are the next step.
+and P18 (the final write and the outcome record), with the ``pre-publish`` hook (P15) and the
+``post-publish`` hook (P19). From P14 on the signals are deferred (``interrupt.Signals.defer``): the
+first one is acted on at the next safe point, so a send is never cut off and left unrecorded.
 """
 
 from __future__ import annotations
@@ -27,11 +28,12 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .. import args as a
-from .. import derive, errors, lease, publish, publishtarget, publishtext, redact
+from .. import derive, errors, hooks, lease, publish, publishtarget, publishtext, redact
 from .. import retro as retro_module
 from ..audit import AuditFailed, AuditWriter
 from ..command import Command, Context, StdoutFailed
 from ..config import CommandTarget, FileTarget, Target, config_paths, home_dir
+from ..gateway import discard_stream
 from ..grammar import (
     GrammarError,
     parse_decision_id,
@@ -39,7 +41,7 @@ from ..grammar import (
     parse_retro_prefix,
     parse_target_name,
 )
-from ..interrupt import Interrupted
+from ..interrupt import Interrupted, Signals
 from ..readdocs import not_fit
 from ..retroquery import resolve_retro, superseded_by
 from ..retroview import load_retro
@@ -589,6 +591,8 @@ LEASE_MARGIN_SECONDS = 60.0  # a lease outlives the send timeout by this much
 RENEW_BOUND_SECONDS = 600.0  # the renewal thread stops this long after the send timeout
 SEND_MARGIN_SECONDS = 30.0  # P16: at least timeout + this much of the lease must be left
 ANSWER = "yes"
+POST_HOOK_BOUND_SECONDS = 30.0  # P19 after a signal: the post hook is ended this long after it
+PRE_HOOK_MAX_SECONDS = 600.0  # the longest timeout config allows a hook entry
 
 
 def cannot_show() -> errors.CliError:
@@ -791,38 +795,97 @@ def send(
         target.timeout.total_seconds() if isinstance(target, CommandTarget) else FILE_SEND_SECONDS
     )
     store = ctx.store()
-    try:
-        claimed = publish.claim(
-            store,
-            rebuild=rebuild,
-            refuse=refusing,
-            name=name,
-            target_type=target.type,
-            target_hash=publish.target_sha256(target),
-            actor=ctx.actor or "auto:unknown",
-            confirmed=confirmed,
-            again=args.again,
-            per_day=limit,
-            day=retro_module.local_day(ctx),
-            resolutions=resolutions,
-            ttl=max(lease.LEASE_SECONDS, timeout + LEASE_MARGIN_SECONDS),
-            renew_every=lease.RENEW_SECONDS,
-            renew_until=ctx.gateway.monotonic() + timeout + RENEW_BOUND_SECONDS,
-        )
-    except publish.AlreadyPublished as done:
-        record_recoveries(ctx, store, done.resolved, warnings)
-        meanwhile = replace(
-            plan,
-            decision=publish.Decision("already", done.row, None, plan.decision.remaining),
-        )
-        return print_already(ctx, meanwhile, name, target, sha, warnings)
-    except publish.ClaimRefused as refused_claim:
-        record_recoveries(ctx, store, refused_claim.resolved, warnings)
-        raise refused_claim.error from None
-    record_recoveries(ctx, store, claimed.resolved, warnings)
-    writer = AuditWriter(ctx.gateway, store.directory)
-    with claimed.lease:
-        return send_claimed(ctx, args, name, target, plan, sha, warnings, claimed, writer, timeout)
+    # The renewal outlives the send by its bound and by every pre-publish hook's timeout.
+    hook_seconds = sum(
+        min(entry.timeout.total_seconds(), PRE_HOOK_MAX_SECONDS)
+        for entry in ctx.settings.hooks.pre_publish
+    )
+    signals = ctx.interrupts or Signals()
+    # From P14 on a signal is only recorded; the run acts on it at its next safe point (Signals).
+    with signals.defer(), signals.ignoring_stop():
+        try:
+            claimed = publish.claim(
+                store,
+                rebuild=rebuild,
+                refuse=refusing,
+                name=name,
+                target_type=target.type,
+                target_hash=publish.target_sha256(target),
+                actor=ctx.actor or "auto:unknown",
+                confirmed=confirmed,
+                again=args.again,
+                per_day=limit,
+                day=retro_module.local_day(ctx),
+                resolutions=resolutions,
+                ttl=max(lease.LEASE_SECONDS, timeout + LEASE_MARGIN_SECONDS),
+                renew_every=lease.RENEW_SECONDS,
+                renew_until=ctx.gateway.monotonic() + timeout + RENEW_BOUND_SECONDS + hook_seconds,
+            )
+        except publish.AlreadyPublished as done:
+            record_recoveries(ctx, store, done.resolved, warnings)
+            meanwhile = replace(
+                plan,
+                decision=publish.Decision("already", done.row, None, plan.decision.remaining),
+            )
+            signals.raise_if_pending()
+            return print_already(ctx, meanwhile, name, target, sha, warnings)
+        except publish.ClaimRefused as refused_claim:
+            record_recoveries(ctx, store, refused_claim.resolved, warnings)
+            signals.raise_if_pending()
+            raise refused_claim.error from None
+        record_recoveries(ctx, store, claimed.resolved, warnings)
+        writer = AuditWriter(ctx.gateway, store.directory)
+        with claimed.lease:
+            return send_claimed(
+                ctx, args, name, target, plan, sha, warnings, claimed, writer, timeout, signals
+            )
+
+
+def hook_fields(
+    ctx: Context,
+    args: argparse.Namespace,
+    plan: Plan,
+    sha: str,
+    claimed: publish.Claimed,
+    name: str,
+    target: Target,
+) -> dict[str, Any]:
+    """The fields both publish hooks share (ids, counts, enums and hashes; no payload text)."""
+    return {
+        "publication_id": claimed.id,
+        "retro_id": plan.retro_id,
+        "key": plan.key,
+        "target": name,
+        "target_type": target.type,
+        "include": list(plan.built.include),
+        "payload_sha256": sha,
+        "payload_bytes": len(claimed.basis.payload),
+        "findings": plan.built.findings,
+        "candidates": plan.built.candidates,
+        "again_of": claimed.again_of,
+        "actor": ctx.actor or "auto:unknown",
+        "confirmed": "yes" if ctx.yes else "prompt",
+        "pipeline": dict(plan.built.counts),
+    }
+
+
+def vetoed_error(publication_id: str) -> errors.CliError:
+    return errors.CliError(
+        "vetoed",
+        "a pre-publish hook vetoed the publication",
+        details={"reason": "hook_vetoed", "hook": hooks.PRE_PUBLISH,
+                 "publication_id": publication_id},
+    )  # fmt: skip
+
+
+def escalated_error(publication_id: str) -> errors.CliError:
+    return errors.CliError(
+        "needs_human",
+        "a pre-publish hook asked for a human decision",
+        details={"reason": "hook_escalated", "hook": hooks.PRE_PUBLISH,
+                 "publication_id": publication_id},
+        hint="Nothing was sent. Decide, then run the command again.",
+    )  # fmt: skip
 
 
 def send_claimed(
@@ -836,8 +899,17 @@ def send_claimed(
     claimed: publish.Claimed,
     writer: AuditWriter,
     timeout: float,
+    signals: Signals,
 ) -> int:
+    """P15 to P19 of a claimed row. Signals are deferred here (``send`` entered the mode): each one
+    is acted on at a safe point (see the interface, Signals): before the send starts the row ends
+    ``canceled/interrupted`` and nothing is sent; a command send is ended by the event of
+    ``Signals.watch`` and ends ``unknown/interrupted``; a file send completes; after the send the
+    final write, the outcome record and the post hook run as usual and the exit is by the signal.
+    A second signal raises ``Interrupted`` and leaves the row ``sending`` (the next run of the
+    pair resolves it)."""
     held, pid = claimed.lease, claimed.id
+    shared = hook_fields(ctx, args, plan, sha, claimed, name, target)
     fields: dict[str, Any] = {
         "attempt_id": pid,
         "actor": ctx.actor or "auto:unknown",
@@ -862,14 +934,62 @@ def send_claimed(
         },
     }
     attempted = False
+    posted = False
 
-    def cancel(reason: str) -> errors.CliError:
-        publish.finish(held, "canceled", reason, None)
-        if attempted:
-            writer.outcome(fields, "failed", reason)  # a failure here changes nothing more
+    def post(state: str, reason: str | None) -> None:
+        """P19: once per row that reached a final state, after its final write; best effort."""
+        nonlocal posted
+        if posted:
+            return
+        posted = True
+        payload = hooks.post_publish_payload(ctx.gateway, state=state, reason=reason, **shared)
+        # a signal ends a running hook 30 s after it, never earlier than it began
+        outcome = hooks.run_hooks(
+            ctx.gateway,
+            ctx.settings.hooks,
+            payload,
+            cancel=signals.bound(POST_HOOK_BOUND_SECONDS),
+        )
+        for line in hooks.warning_text(outcome, hooks.POST_PUBLISH):
+            ctx.note(f"session-audit: {line}")
+
+    def cancel(reason: str) -> BaseException:
+        """End the row ``canceled`` (nothing was sent) and return what the run raises: the exit by
+        the signal for ``interrupted``, else the reason's error."""
+        if publish.finish(held, "canceled", reason, None):
+            if attempted:
+                writer.outcome(fields, "failed", reason)  # a failure here changes nothing more
+            post("canceled", reason)
+        if reason == "interrupted":
+            return Interrupted(signals.first or 0)
+        if reason == "hook_vetoed":
+            return vetoed_error(pid)
+        if reason == "hook_escalated":
+            return escalated_error(pid)
         return canceled_error(reason, name, pid)
 
-    # todo(#42): P15 the pre-publish hook (hooks and signals are the next step of the split).
+    # a signal during the claim: the row exists, nothing else does
+    if signals.pending:
+        raise cancel("interrupted")
+    # P15: the pre-publish hook; a signal ends its group and one already pending starts none
+    pre = hooks.pre_publish_payload(ctx.gateway, **shared)
+    with signals.watch(preset=True) as stop_hook:
+        decided = hooks.run_hooks(
+            ctx.gateway,
+            ctx.settings.hooks,
+            pre,
+            flag_decision_ids=tuple(args.decision_id or ()),
+            cancel=stop_hook,
+        )
+    for line in hooks.warning_text(decided, hooks.PRE_PUBLISH):
+        ctx.note(f"session-audit: {line}")
+    if signals.pending:  # a signal wins over what the ended hook looks like
+        raise cancel("interrupted")
+    fields["decision_id"] = list(decided.decision_ids)
+    if decided.decision is hooks.Decision.VETO:
+        raise cancel("hook_vetoed")
+    if decided.decision is hooks.Decision.ESCALATE:
+        raise cancel("hook_escalated")
     # P16: the attempted record, synced before anything is sent; then the lease for the send.
     try:
         writer.attempted(fields)
@@ -881,6 +1001,8 @@ def send_claimed(
     attempted = True
     if not publish.renew_for_send(held, timeout + SEND_MARGIN_SECONDS):
         raise cancel("lease_lost")
+    if signals.pending:
+        raise cancel("interrupted")
     # P17: the checks again, then the send starts (one compare-and-set, nothing in between).
     handle = None
     if isinstance(target, FileTarget):
@@ -892,33 +1014,35 @@ def send_claimed(
     elif target_reason(ctx, target) is not None:
         raise cancel("target_unsafe")
     try:
-        if not publish.start_send(held):
-            raise cancel("lease_lost")
-        try:
-            if isinstance(target, CommandTarget):
-                sent = publishtarget.send_command(
-                    ctx.gateway,
-                    target.argv,
-                    timeout=timeout,
-                    payload=claimed.basis.payload,
-                    env=send_environment(target, pid, plan.retro_id, name, sha),
-                )
-            else:
-                assert handle is not None
-                sent = publishtarget.send_file(
-                    ctx.gateway, handle, plan.retro_id, pid, claimed.basis.payload
-                )
-        except Interrupted:
-            # todo(#42): the deferred, orderly signal handling of the next step of the split; until
-            # then a signal ends the send (the gateway ends the group) and the row is unknown.
+        # A signal after this check is acted on after the send starts: the event ends a command
+        # (``unknown/interrupted``, or not spawned at all when it is set before the spawn), a file
+        # write completes. ``send_started_at`` is set only when nothing is pending.
+        with signals.watch() as stop_send:
+            if signals.pending:
+                raise cancel("interrupted")
+            if not publish.start_send(held):
+                raise cancel("lease_lost")
             try:
-                publish.finish(held, "unknown", "interrupted", None)
-                writer.outcome(fields, "unknown", "interrupted")
+                if isinstance(target, CommandTarget):
+                    sent = publishtarget.send_command(
+                        ctx.gateway,
+                        target.argv,
+                        timeout=timeout,
+                        payload=claimed.basis.payload,
+                        env=send_environment(target, pid, plan.retro_id, name, sha),
+                        cancel=stop_send,
+                    )
+                else:
+                    assert handle is not None
+                    sent = publishtarget.send_file(
+                        ctx.gateway, handle, plan.retro_id, pid, claimed.basis.payload
+                    )
+            except Interrupted:
+                # A second signal: the group was ended and a half-written note removed on the way
+                # out; the row stays ``sending`` and its lease expires (the next run resolves it).
                 if isinstance(target, FileTarget):
                     ctx.stderr_line(note_unsure(target, plan.retro_id, pid))
-            except Exception:  # noqa: BLE001 - best effort while a signal unwinds
-                pass
-            raise
+                raise
     finally:
         if handle is not None:
             handle.close()
@@ -936,23 +1060,63 @@ def send_claimed(
             ctx.stderr_line(note_unsure(target, plan.retro_id, pid))
         if written is None and writer.outcome(fields, "unknown", "runner_lost") is not None:
             audit_incomplete(ctx, warnings)
-        raise failure_error("unknown", "runner_lost", pid)
+        signals.raise_if_pending()
+        return report_final(ctx, failure_error("unknown", "runner_lost", pid))
+    # The row is final: the outcome record and the post hook run to completion even when a second
+    # signal arrives meanwhile (it is re-raised afterwards, so the exit is by the signal).
+    second: Interrupted | None = None
     result = {"published": "ok", "failed": "failed", "unknown": "unknown"}[sent.state]
-    if writer.outcome(fields, result, sent.reason) is not None:
-        audit_incomplete(ctx, warnings)
+
+    def record_outcome() -> None:
+        if writer.outcome(fields, result, sent.reason, once=True) is not None:
+            audit_incomplete(ctx, warnings)
+
+    def finish() -> None:
+        record_outcome()
+        for token in sent.warnings:
+            if token == "publish_ref_ignored" and not ctx.json:
+                ctx.note("warning: the command's output named no usable ref (publish_ref_ignored)")
+
+    try:
+        finish()
+    except Interrupted as exc:
+        second = exc
+        # ``outcome`` is idempotent per writer: a retry never appends a second record
+        try:
+            record_outcome()
+        except Interrupted:
+            pass
     warnings.extend(sent.warnings)
-    for token in sent.warnings:
-        if token == "publish_ref_ignored" and not ctx.json:
-            ctx.note("warning: the command's output named no usable ref (publish_ref_ignored)")
-    # todo(#42): P19 the post-publish hook (next step of the split).
+    # P19, whatever the outcome; then the exit: by the signal when one came (no envelope), else the
+    # result. After P18 the outcome stands: a failed write to stdout changes neither state nor exit.
+    try:
+        post(sent.state, sent.reason)
+    except Interrupted as exc:  # the hook ran (or was ended) once: it is never run again
+        second = second or exc
+    if second is not None:
+        raise second
+    signals.raise_if_pending()
     if sent.state != "published":
-        raise failure_error(sent.state, sent.reason, pid)
-    # After P18 the outcome stands: a failed write to stdout changes neither state nor exit code.
+        return report_final(ctx, failure_error(sent.state, sent.reason, pid))
     try:
         print_result(ctx, name, target, plan, sha, warnings, claimed, sent)
     except StdoutFailed:
-        pass
+        discard_stream(ctx.out.stream())  # else the exit flush of the interpreter fails (120)
     return 0
+
+
+def report_final(ctx: Context, error: errors.CliError) -> int:
+    """The error of a run whose row is already final, printed like ``cli`` prints one, except that
+    a standard output that cannot be written is discarded and the error's own exit code stays
+    (the outcome stands; ``cli`` would turn it into 1)."""
+    for line in errors.stderr_lines(error, prog="session-audit"):
+        ctx.stderr_line(line)
+    if ctx.json:
+        try:
+            ctx.emit_json(error.envelope())
+        except StdoutFailed:
+            discard_stream(ctx.out.stream())
+    return error.exit_code
 
 
 def print_result(
