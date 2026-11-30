@@ -1,7 +1,7 @@
-"""``prune`` and the ``retro_publications`` rows (issue #42, PR 4; interface, Retention): a final row
-older than 400 days goes unless it is the newest ``published`` or ``unknown`` row of a pair whose
-retro still exists; a ``sending`` row is never touched; ``--dry-run`` counts and writes nothing; a
-store from before migration 4200 does not break either run."""
+"""``prune`` and the ``retro_publications`` rows (issue #42, PR 4; interface, Retention): a
+final row older than 400 days goes unless it is the newest ``published`` or ``unknown`` row of a
+pair whose retro still exists; a ``sending`` row is never touched; ``--dry-run`` counts and writes
+nothing; a store from before migration 4200 does not break either run."""
 
 from __future__ import annotations
 
@@ -15,19 +15,24 @@ from session_audit import retention
 
 from .ingesthelp import TickGateway, state_dir_of
 from .schemas import validate
-from .test_prune import (  # noqa: F401 - fixtures
-    NOW_MS,
-    add_retro,
-    gw,
-    home,
-    open_db,
-    prune,
-)
+from .test_prune import NOW_MS, add_retro, open_db, prune
 
 DAY_MS = 86_400_000
 OLD = NOW_MS - 401 * DAY_MS
 EDGE = NOW_MS - 400 * DAY_MS  # exactly 400 days: not older
 RETRO = "ra-aaaaaaaa"
+
+
+@pytest.fixture
+def gw(monkeypatch: pytest.MonkeyPatch) -> TickGateway:
+    gateway = TickGateway()
+    monkeypatch.setattr(gateway, "machine_time_zone", lambda env: "UTC")
+    return gateway
+
+
+@pytest.fixture
+def home(_private_environment: Path) -> Path:
+    return _private_environment
 
 
 def add(conn: sqlite3.Connection, pid: str, **given: Any) -> None:
