@@ -280,20 +280,26 @@ def row_reason(rows: Sequence[FileRow], wanted: int, clean: int) -> str | None:
     return None
 
 
-def candidate_paths(conn: sqlite3.Connection, cutoff_ms: int) -> list[bytes]:
+def candidate_paths(
+    conn: sqlite3.Connection, cutoff_ms: int, not_before_ms: int | None = None
+) -> list[bytes]:
     """Every stored path of every candidate session (the dry run looks them up first)."""
     modern = has_rollups(conn)
     paths: set[bytes] = set()
-    for session_id in _candidates(conn, cutoff_ms):
+    for session_id in _candidates(conn, cutoff_ms, not_before_ms):
         ids = sorted(session_file_ids(conn, session_id, modern))
         paths.update(r.path for r in file_rows(conn, ids, modern))
     return sorted(paths)
 
 
-def _candidates(conn: sqlite3.Connection, cutoff_ms: int) -> Iterator[str]:
+def _candidates(
+    conn: sqlite3.Connection, cutoff_ms: int, not_before_ms: int | None = None
+) -> Iterator[str]:
     marker = conn.execute("SELECT value FROM meta WHERE key = ?", (MARKER,)).fetchone()
     pruning = parse_marker(marker[0])[0] if marker is not None else None
-    for session_id in expired_sessions(conn, cutoff_ms, unrolled_only=True):
+    for session_id in expired_sessions(
+        conn, cutoff_ms, unrolled_only=True, not_before_ms=not_before_ms
+    ):
         if session_id != pruning:
             yield session_id
 
@@ -568,7 +574,9 @@ class Pass:
         lease: WriteGuard | None = None,
         batch: int = BATCH,
         counts: Counts | None = None,
+        not_before_ms: int | None = None,
     ) -> None:
+        self.not_before_ms = not_before_ms
         self.conn = conn
         self.gateway = gateway
         self.presence = presence
@@ -592,7 +600,7 @@ class Pass:
         return self._stopped or self.gateway.monotonic() >= self.deadline
 
     def run(self) -> Counts:
-        for session_id in _candidates(self.conn, self.cutoff_ms):
+        for session_id in _candidates(self.conn, self.cutoff_ms, self.not_before_ms):
             if self._late():
                 self._stopped = True
                 self.counts.remaining += 1
@@ -806,6 +814,29 @@ def _update(conn: sqlite3.Connection, written: Written) -> None:
 
 # --- entry points --------------------------------------------------------------------------------
 
+RENEW_SLACK_SECONDS = 600.0  # the lease is renewed this long after the budget, then left to expire
+
+
+def bound_lease(lease: Any, gateway: Gateway, budget: timedelta) -> None:
+    """Renew the lease only until the budget plus ``RENEW_SLACK_SECONDS`` from now: a pass wedged
+    in a file-system call loses the lease and fails closed at its next write. Both callers (the
+    ``rollup`` command and ``prune``) set it just before the pass."""
+    lease.renew_until = gateway.monotonic() + budget.total_seconds() + RENEW_SLACK_SECONDS
+
+
+def log_pass(store: Store, actor: str, counts: Counts, *, complete: bool) -> None:
+    """Append the ``rollup`` log entry of a pass that rolled anything (never ``vacuumed`` here)."""
+    if counts.events_rolled or counts.rolled:
+        store.log.append(
+            actor,
+            "rollup",
+            complete=complete,
+            sessions=counts.rolled,
+            events=counts.events_rolled,
+            rows=counts.rows,
+            vacuumed=False,
+        )
+
 
 def run_pass(
     store: Store,
@@ -818,10 +849,12 @@ def run_pass(
     batch: int = BATCH,
     now: datetime | None = None,
     counts: Counts | None = None,
+    not_before_ms: int | None = None,
 ) -> Counts:
     """The real pass, holding the ingest ``lease`` the caller took. Returns its counts; the caller
     logs and checkpoints. A caller that passes ``counts`` finds in it what the pass did even when
-    it raised (batches already committed stay rolled, so they must still be logged)."""
+    it raised (batches already committed stay rolled, so they must still be logged).
+    ``not_before_ms`` (``prune``: its retention cutoff) leaves out the sessions retention deletes."""
     now = gateway.now() if now is None else now
     presence = Presence(gateway, roots)
     work = Pass(
@@ -834,6 +867,7 @@ def run_pass(
         lease=lease,
         batch=batch,
         counts=counts,
+        not_before_ms=not_before_ms,
     )
     return work.run()
 
@@ -847,13 +881,16 @@ def plan_pass(
     budget: timedelta,
     batch: int = BATCH,
     now: datetime | None = None,
+    not_before_ms: int | None = None,
 ) -> Counts:
     """The dry run: what a pass would do now. Nothing is written (not even a gone mark), no lease
     is taken, and every ``lstat`` and root listing happens before the read transaction that
     classifies (a first read finds the paths to look at)."""
     cutoff_ms = epoch_ms(gateway.now() if now is None else now) - ms(after)
     paths = read_consistent(
-        gateway, directory, lambda conn: [] if conn is None else candidate_paths(conn, cutoff_ms)
+        gateway,
+        directory,
+        lambda conn: [] if conn is None else candidate_paths(conn, cutoff_ms, not_before_ms),
     )
     presence = Presence(gateway, roots)
     presence.freeze(paths)
@@ -863,7 +900,13 @@ def plan_pass(
         if conn is None:
             return Counts()
         return Pass(
-            conn, gateway, presence, cutoff_ms=cutoff_ms, deadline=deadline, batch=batch
+            conn,
+            gateway,
+            presence,
+            cutoff_ms=cutoff_ms,
+            deadline=deadline,
+            batch=batch,
+            not_before_ms=not_before_ms,
         ).run()
 
     return read_consistent(gateway, directory, classify)
@@ -871,8 +914,11 @@ def plan_pass(
 
 __all__ = [
     "BATCH",
+    "RENEW_SLACK_SECONDS",
     "Counts",
     "Presence",
+    "bound_lease",
+    "log_pass",
     "plan_pass",
     "run_pass",
 ]
