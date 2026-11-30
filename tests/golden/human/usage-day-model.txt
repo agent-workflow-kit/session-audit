@@ -1,0 +1,8 @@
+by day, model
+2021-05-06 / model-a  2 sessions  181 tokens  est $0.00 reported - +181 unpriced  calls 1 errors 1 denials 0
+2021-05-06 / model-b  2 sessions  35 tokens  est $0.00 reported - +35 unpriced  calls 0 errors 0 denials 0
+2021-05-06 / (none)  1 session  0 tokens  est $0.00 reported -  calls 0 errors 0 denials 0
+3 rows
+total  3 sessions  216 tokens  est $0.00 reported - +216 unpriced  calls 1 errors 1 denials 0
+last ingest: 2026-01-01T00:00:00Z
+--- stderr ---

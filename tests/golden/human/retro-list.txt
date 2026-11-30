@@ -1,0 +1,4 @@
+ra-caaaaaaa failed/runner_lost 1970-01-01T00:00:02Z findings=0 candidates=0 key=aaaaaaaaaaaa
+ra-baaaaaaa done 1970-01-01T00:00:01Z findings=0 candidates=0 key=aaaaaaaaaaaa
+--- stderr ---
+session-audit: 1 stored retro(s) did not fit and were not listed

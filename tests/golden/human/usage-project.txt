@@ -1,0 +1,8 @@
+by project
+/a/bc  1 session  162 tokens  est $0.00 reported - +162 unpriced  calls 0 errors 0 denials 0
+/a/b  1 session  30 tokens  est $0.00 reported - +30 unpriced  calls 1 errors 1 denials 0
+/a/b/c  1 session  24 tokens  est $0.00 reported - +24 unpriced  calls 0 errors 0 denials 0
+3 rows
+total  3 sessions  216 tokens  est $0.00 reported - +216 unpriced  calls 1 errors 1 denials 0
+last ingest: 2026-01-01T00:00:00Z
+--- stderr ---
