@@ -4,7 +4,9 @@ The flow of a real run (``retention`` holds the rules):
 
 1. The ingest lease is taken as ingest takes it. When it is held, session retention (sessions and
    the old ``pruned_sessions`` rows) is skipped with the warning ``ingest_busy`` and the rest runs.
-   The lease is released as soon as session retention is done.
+   When ``rollup.enabled`` is true the rollup pass runs right after session retention under the same
+   lease (``_rollup_pass``; skipped with it when the lease is busy, ``rollup`` null then).
+   The lease is released as soon as session retention (and the pass) is done.
 2. ``harness_runs``, the record rows (``agent_records`` and ``review_records`` by their own age,
    every row of a source not in ``harness.records``), final retros with their artifacts and
    digests, expired digests, ``retro_starts``, ``retro_resume_starts`` and ``retro_sessions``,

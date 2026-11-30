@@ -854,7 +854,7 @@ def run_pass(
     """The real pass, holding the ingest ``lease`` the caller took. Returns its counts; the caller
     logs and checkpoints. A caller that passes ``counts`` finds in it what the pass did even when
     it raised (batches already committed stay rolled, so they must still be logged).
-    ``not_before_ms`` (``prune``: its retention cutoff) leaves out the sessions retention deletes."""
+    ``not_before_ms`` (``prune``: its retention cutoff) leaves out sessions retention deletes."""
     now = gateway.now() if now is None else now
     presence = Presence(gateway, roots)
     work = Pass(

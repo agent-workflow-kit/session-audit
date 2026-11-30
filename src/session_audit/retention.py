@@ -127,7 +127,7 @@ class Report:
     # the retros a planning run would delete (the apply form deletes them before the publication
     # rule runs, so the plan must count their publication rows as gone too)
     planned_retros: set[str] = field(default_factory=set)
-    # the rollup pass counts (``rollup_counts``) when ``rollup.enabled`` ran or planned one, else None
+    # the rollup pass counts (``rollup_counts``) when ``rollup.enabled`` ran or planned one
     rollup: dict[str, Any] | None = None
 
 
