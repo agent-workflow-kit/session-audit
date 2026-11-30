@@ -62,6 +62,7 @@ from ..incremental import (
     Reason,
     Stop,
     current_rules_version,
+    file_has_rollups,
     load_progress,
     run_deadline,
     signed_id,
@@ -78,10 +79,11 @@ from ..reader import (
     Skip,
     discover,
     open_discovery,
+    store_closed,
     store_excluded,
     store_pruned_at,
 )
-from ..store import ReadConnection, Store, read_consistent, state_dir
+from ..store import ReadConnection, Store, has_rollups, read_consistent, state_dir
 from ..textsafe import fix_surrogates, sanitize
 
 # The ``meta.rules_version`` a fresh store is seeded with (migration 800); a dry run with no
@@ -295,6 +297,7 @@ class _Live(_Reader):
         self.store, self.lease, self.rules = store, lease, rules
         self.file_budget, self.deadline = file_budget, deadline
         self.force = False
+        self.rollups_table = has_rollups(store.conn)
 
     def read(
         self,
@@ -313,6 +316,7 @@ class _Live(_Reader):
             run_deadline=self.deadline,
             force=self.force,
             meta=meta,
+            rollups_table=self.rollups_table,
         )
         return _Read(
             result.lines,
@@ -362,12 +366,16 @@ def plan(
     rules: int,
     since_ns: int | None,
     only: frozenset[str] | None = None,
+    listed_out: list[Candidate] | None = None,
 ) -> tuple[list[Candidate], int]:
     """The candidates to visit, in order, and how many listed files ``--since`` left out. A
     session is kept when any file of it (main or agent) was modified at or after the time.
+    ``listed_out`` receives every listed file, before any filter (the files a run saw present).
     ``only`` (``--session``) keeps just the files of those Claude Code session ids; the files it
     leaves out are not "left out" in the count (they were never asked for)."""
     listed = list(discovery.candidates())
+    if listed_out is not None:
+        listed_out.extend(listed)
     wanted = listed if only is None else [c for c in listed if c.session_id in only]
     if since_ns is not None:
         recent = {c.session_id for c in wanted if c.mtime_ns >= since_ns}
@@ -432,6 +440,7 @@ def scan(
     gateway = ctx.gateway
     known: dict[str, bool] = {}
     touched: set[str] = set()
+    rollups_table = conn is not None and has_rollups(conn)
     for index, candidate in enumerate(ordered):
         if gateway.monotonic() >= deadline:
             for rest in ordered[index:]:
@@ -446,6 +455,12 @@ def scan(
             continue
         try:
             previous = load_progress(conn, candidate.path) if conn is not None else None
+            rolled = (
+                rollups_table
+                and previous is not None
+                and conn is not None
+                and file_has_rollups(conn, candidate.session_id, candidate.path)
+            )
             probe = IncrementalRead(
                 opened,
                 previous,
@@ -454,6 +469,7 @@ def scan(
                 file_budget=file_budget,
                 run_deadline=deadline,
                 force=args.rebuild,
+                rolled=rolled,
             )
             reason = probe.reason
             if (
@@ -487,7 +503,9 @@ def scan(
     stats = discovery.stats
     tally.seen = stats.seen - left_out
     tally.unsafe, tally.excluded, tally.vanished = stats.unsafe, stats.excluded, stats.vanished
-    tally.unchanged += stats.pruned  # a pruned session's unchanged file: unchanged by definition
+    # A pruned session's unchanged file, and a new file of a closed session (#45) that is skipped:
+    # neither adds anything of its own.
+    tally.unchanged += stats.pruned + stats.closed
     tally.sessions_new = sum(1 for s in touched if not known[s])
     tally.sessions_updated = sum(1 for s in touched if known[s])
     tally.warnings.extend(_discovery_warnings(discovery))
@@ -518,24 +536,76 @@ def _set_meta(conn: sqlite3.Connection, key: str, value: object) -> None:
     )
 
 
+META_INT_MAX = 2**62
+
+
 def _meta_int(conn: sqlite3.Connection, key: str) -> int | None:
-    """An untyped ``meta`` value as an int (None when missing or not a whole number)."""
+    """An untyped ``meta`` value as an int (None when missing, not a whole number, or outside
+    ``0..META_INT_MAX``: a tampered value near SQLite's int64 limit would overflow the ``+ 1``
+    that follows it)."""
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
     if row is None or row[0] is None:
         return None
     try:
-        return int(row[0])
+        value = int(row[0])
     except (TypeError, ValueError, OverflowError):
         return None
+    return value if 0 <= value <= META_INT_MAX else None
+
+
+def is_clean_full(args: argparse.Namespace, tally: Tally, discovery: Discovery) -> bool:
+    """Interface, ingest meta: a run over every file under the roots (no ``--path``, ``--since``
+    or ``--session``; a ``--rebuild`` and a stopped-by-nothing run qualify) that ended ``complete``
+    with no unsafe file and none of the warnings ``scan_capped``, ``root_unusable`` and
+    ``dirs_unreadable``. The rollup gate counts only such runs (#45)."""
+    return (
+        not (args.path or args.since or args.session)
+        and tally.complete
+        and discovery.stats.unsafe == 0
+        and not discovery.warnings
+    )
+
+
+def clear_gone_marks(
+    store: Store, lease: WriteGuard, listed: list[Candidate], chunk: int = 500
+) -> None:
+    """Every file this run listed is present: clear its ``files.gone_seq`` even when it is
+    unchanged, so a file that came back and is deleted again is marked again with a newer counter
+    (design, Rollup, the gate). Only marked rows are written, in short transactions."""
+    if not listed:
+        return
+    present = {c.path for c in listed}
+    marked = [
+        bytes(r[0])
+        for r in store.conn.execute("SELECT path FROM files WHERE gone_seq IS NOT NULL")
+        if bytes(r[0]) in present
+    ]
+    for start in range(0, len(marked), chunk):
+        part = marked[start : start + chunk]
+        with store.transaction() as conn:
+            lease.check_still_holder(conn)
+            conn.executemany(
+                "UPDATE files SET gone_seq = NULL WHERE path = ?", [(p,) for p in part]
+            )
 
 
 def record_success(
-    conn: sqlite3.Connection, now_ms: int, *, complete_scope: bool, complete: bool, full: bool
+    conn: sqlite3.Connection,
+    now_ms: int,
+    *,
+    complete_scope: bool,
+    complete: bool,
+    full: bool,
+    clean: bool = False,
 ) -> None:
     """``last_ingest_at`` for every finished run; ``last_complete_ingest_at`` for a complete run
     over every file under the roots (no ``--path``, no ``--since``); a full ingest that exits 0,
-    complete or not, resets the failure counters (Hooks, ``ingest_failing``)."""
+    complete or not, resets the failure counters (Hooks, ``ingest_failing``). A ``clean`` run (see
+    ``is_clean_full``) also adds 1 to ``meta.clean_ingest_seq`` in this transaction (absent or
+    unreadable counts as 0)."""
     _set_meta(conn, "last_ingest_at", now_ms)
+    if clean:
+        _set_meta(conn, "clean_ingest_seq", max(_meta_int(conn, "clean_ingest_seq") or 0, 0) + 1)
     if complete and complete_scope:
         _set_meta(conn, "last_complete_ingest_at", now_ms)
     if full:
@@ -662,6 +732,7 @@ def run_dry(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
             ctx.settings.transcript_roots,
             excluded=store_excluded(view) if conn is not None else (lambda _name: False),
             pruned_at=store_pruned_at(view) if conn is not None else (lambda _id: None),
+            closed=store_closed(view) if conn is not None else None,
             paths=args.path or (),
         )
         with discovery:
@@ -713,10 +784,33 @@ def _snapshot(source: ReadConnection | None) -> sqlite3.Connection | None:
             cursor = source.execute(f"SELECT * FROM {table}")
             marks = ",".join("?" * len(cursor.description))
             mem.executemany(f"INSERT INTO {table} VALUES ({marks})", cursor)
-        mem.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY)")
-        mem.executemany(
-            "INSERT INTO sessions VALUES (?)", source.execute("SELECT session_id FROM sessions")
+        # The rolled-up facts the reader rules read (#45), with the columns a store before
+        # migration 4500 lacks read as null / empty.
+        has_rolled_at = any(
+            r[1] == "rolled_at" for r in source.execute("PRAGMA table_info(sessions)")
         )
+        has_rollups_table = (
+            source.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rollups'"
+            ).fetchone()
+            is not None
+        )
+        mem.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, rolled_at INTEGER)")
+        mem.executemany(
+            "INSERT INTO sessions VALUES (?, ?)",
+            source.execute(
+                "SELECT session_id, rolled_at FROM sessions"
+                if has_rolled_at
+                else "SELECT session_id, NULL FROM sessions"
+            ),
+        )
+        mem.execute("CREATE TABLE rollups (session_id TEXT, file_id INTEGER)")
+        mem.execute("CREATE INDEX rollups_session_file ON rollups (session_id, file_id)")
+        if has_rollups_table:
+            mem.executemany(
+                "INSERT INTO rollups VALUES (?, ?)",
+                source.execute("SELECT DISTINCT session_id, file_id FROM rollups"),
+            )
         source.check()
     except BaseException:
         mem.close()
@@ -876,7 +970,9 @@ def _locked(
 ) -> dict[str, Any]:
     conn = store.conn
     rules = current_rules_version(conn)
-    ordered, left_out = plan(discovery, conn, rules, since, only)
+    listed: list[Candidate] = []
+    ordered, left_out = plan(discovery, conn, rules, since, only, listed)
+    clear_gone_marks(store, lease, listed)
     if args.rebuild:
         mark_for_rebuild(store, lease, ordered)
         ordered, left_out = stale_first(ordered, stale_rules_paths(conn, rules)), left_out
@@ -932,6 +1028,7 @@ def _locked(
             complete_scope=not (args.path or args.since or args.session),
             complete=tally.complete,
             full=is_full(args),
+            clean=is_clean_full(args, tally, discovery),
         )
     return report
 

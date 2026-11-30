@@ -47,6 +47,9 @@ __all__ = [
     "list_row",
     "load_retro",
     "scope_text",
+    "valid_coverage",
+    "valid_metrics",
+    "valid_skipped",
 ]
 
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024  # a stored artifact envelope over this is never loaded
@@ -655,6 +658,32 @@ def list_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
         }
     except (_Bad, ValueError):
         return None
+
+
+def valid_skipped(value: object) -> list[dict[str, str]]:
+    """The ``skipped`` rows of a stored envelope, checked by the rules of the reader (``ValueError``
+    when they do not fit): ``retro resume`` checks the run context with the same rules."""
+    try:
+        return _skipped(value)
+    except _Bad:
+        raise ValueError("skipped rows do not fit") from None
+
+
+def valid_metrics(value: object) -> dict[str, int | float]:
+    """The ``metrics`` map of a stored envelope (``ValueError`` when it does not fit)."""
+    try:
+        return _metrics(value)
+    except _Bad:
+        raise ValueError("metrics do not fit") from None
+
+
+def valid_coverage(value: object) -> dict[str, Any]:
+    """The ``coverage`` object of a stored envelope or a manifest (``ValueError`` when it does not
+    fit)."""
+    try:
+        return _coverage(value)
+    except _Bad:
+        raise ValueError("coverage does not fit") from None
 
 
 def _maybe_stamp_text(value: object) -> str | None:
