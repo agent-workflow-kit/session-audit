@@ -40,7 +40,6 @@ from ..command import Command, Context
 from ..grammar import INGEST_BUDGET_MAX, RETENTION_MAX, GrammarError, parse_duration
 from ..lease import IngestTarget, acquire
 from ..log import timestamp_ms
-from ..vacuum import VacuumResult, skipped, vacuum
 from ..rollup import (  # noqa: F401  (RENEW_SLACK_SECONDS is re-exported)
     RENEW_SLACK_SECONDS,
     Counts,
@@ -49,6 +48,7 @@ from ..rollup import (  # noqa: F401  (RENEW_SLACK_SECONDS is re-exported)
     plan_pass,
     run_pass,
 )
+from ..vacuum import VacuumResult, skipped, vacuum
 
 AFTER_MIN = timedelta(days=1)
 HINT_NO_CLEAN_INGEST = (
@@ -153,7 +153,7 @@ def summary(document: dict[str, Any]) -> list[str]:
         lines.append("rollup: not run, an ingest, prune or rollup holds the lease")
     elif not document["complete"]:
         lines.append(f"rollup: incomplete, {sessions['remaining']} sessions remaining")
-    result = document["vacuum"]
+    result = document.get("vacuum")  # prune passes no such key (it never vacuums)
     if result is not None and result["ran"]:
         lines.append(
             f"rollup: vacuum shrank state.db from {result['bytes_before']} to "
@@ -230,7 +230,9 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
                     pass_done = True
                     if args.vacuum:
                         result = (
-                            vacuum(store, lease) if counts.complete else skipped(store, "incomplete")
+                            vacuum(store, lease)
+                            if counts.complete
+                            else skipped(store, "incomplete")
                         )
             finally:
                 with contextlib.suppress(errors.CliError):

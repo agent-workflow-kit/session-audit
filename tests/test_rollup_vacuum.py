@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 
 from session_audit import vacuum as vacuum_module
-from session_audit.cli import main
 from session_audit.errors import CliError
 from session_audit.gateway import SystemGateway
 from session_audit.lease import IngestTarget, acquire
@@ -78,7 +77,9 @@ def pages(home: Path) -> tuple[int, int]:
 def vacuum_run(
     gw: VGateway, capsys: pytest.CaptureFixture[str], *argv: str
 ) -> tuple[int, dict[str, Any]]:
-    code, out, err = cli(gw, capsys, "rollup", "--vacuum", "--json", "--yes", "--after", "1d", *argv)
+    code, out, err = cli(
+        gw, capsys, "rollup", "--vacuum", "--json", "--yes", "--after", "1d", *argv
+    )
     assert code == 0, err
     return code, json.loads(out)
 
@@ -243,9 +244,7 @@ def test_without_the_flag_vacuum_is_null_and_prune_has_no_such_flag(
     assert cli(gw, capsys, "prune", "--vacuum")[0] == 2
 
 
-def _retro(
-    home: Path, gw: VGateway, state: str, *, live: bool, rid: str = "ra-abcdefgh"
-) -> None:
+def _retro(home: Path, gw: VGateway, state: str, *, live: bool, rid: str = "ra-abcdefgh") -> None:
     pid = os.getpid()
     start = gw.process_start(pid)
     assert start is not None

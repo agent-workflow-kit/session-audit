@@ -74,7 +74,10 @@ FORBIDDEN_NAMES = frozenset(
         "asyncio.create_subprocess_exec",
         "asyncio.create_subprocess_shell",
         "concurrent.futures.ProcessPoolExecutor",
-        *(f"os.{name}" for name in ("fstat", "pread", "link", "unlink", "rename", "kill", "umask", "statvfs")),
+        *(
+            f"os.{name}"
+            for name in ("fstat", "pread", "link", "unlink", "rename", "kill", "umask", "statvfs")
+        ),
         "datetime.datetime.now",
         "datetime.datetime.utcnow",
         "datetime.datetime.today",

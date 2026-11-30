@@ -138,7 +138,9 @@ def run(
             runs += 1
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
-                code = main(["ingest", "--json", "--budget", budget], gateway=gateway, stdin_is_tty=False)
+                code = main(
+                    ["ingest", "--json", "--budget", budget], gateway=gateway, stdin_is_tty=False
+                )
             if code != 0:
                 raise SystemExit(f"ingest exited {code}: {buffer.getvalue()[:300]}")
             doc = json.loads(buffer.getvalue())
