@@ -1,9 +1,8 @@
 """``sessions``: list stored sessions (interface, Commands, ``sessions``).
 
-Flow: a read-only view of the store (none yet: an empty list), the filters as one predicate
-(``sessionquery.Filters``), the sessions derived in batches and kept in a bounded heap of the
-``limit + 1`` best by the sort key (so memory never grows with the corpus), the Session objects
-with their harness snapshot, and the store freshness.
+Flow: the arguments become a ``readdocs.SessionsRequest``; ``readdocs.sessions_document`` reads
+the store (none yet: an empty list), keeping a bounded heap of the ``limit + 1`` best sessions by
+the sort key, and builds the document (only for ``--json``).
 
 Snapshots are read from ``harness_runs`` (written by ``ingest``, see ``harness``).
 """
@@ -11,29 +10,13 @@ Snapshots are read from ``harness_runs`` (written by ``ingest``, see ``harness``
 from __future__ import annotations
 
 import argparse
-import heapq
-import sqlite3
-from collections.abc import Callable
 from typing import Any
 
 from .. import args as a
 from .. import derive
 from ..command import Command, Context
-from ..derive import SessionValues
-from ..sessionquery import (
-    RecordJoin,
-    Snapshot,
-    build_filters,
-    freshness,
-    one_line,
-    put,
-    read_store,
-    selected,
-    session_json,
-)
-
-ENTRYPOINTS = ("interactive", "headless")
-SORTS = ("start", "tokens", "cost", "active")
+from ..readdocs import ENTRYPOINTS, SORTS, Row, SessionsRequest, sessions_document
+from ..sessionquery import build_filters, one_line, put
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -53,53 +36,13 @@ def check(ctx: Context, args: argparse.Namespace) -> None:
     a.check_limit(args)
 
 
-Row = tuple[SessionValues, Snapshot | None]
-
-
-def sort_key(sort: str) -> Callable[[Row], tuple[Any, ...]]:
-    """Ascending keys that give the documented order: descending by the value, nulls last,
-    ties by session id ascending."""
-    if sort == "tokens":
-        return lambda r: (-(r[0].tokens.total + r[0].subagent_tokens), r[0].session_id)
-    if sort == "cost":
-        return lambda r: (-derive.usd(r[0].cost.estimated), r[0].session_id)
-    if sort == "active":
-        return lambda r: (r[0].active_ms is None, -(r[0].active_ms or 0), r[0].session_id)
-    return lambda r: (r[0].started_ms is None, -(r[0].started_ms or 0), r[0].session_id)
-
-
 def run(ctx: Context, args: argparse.Namespace) -> int:
-    filters = build_filters(ctx, args)
-
-    listed = ctx.settings.harness.records
-
-    def read(
-        conn: sqlite3.Connection | None,
-    ) -> tuple[list[Row], dict[str, Any], list[dict[str, object]]]:
-        found: list[Row] = []
-        if conn is not None:
-            found = heapq.nsmallest(
-                args.limit + 1, selected(conn, ctx, filters), key=sort_key(args.sort)
-            )
-        docs: list[dict[str, object]] = []
-        if ctx.json:  # the record index is only read for the document, never for the table
-            joined = RecordJoin(conn, listed)
-            docs = [session_json(v, s, joined) for v, s in found[: args.limit]]
-        return found, freshness(conn, listed), docs
-
-    rows, store, docs = read_store(ctx, read)
-    truncated = len(rows) > args.limit
-    rows = rows[: args.limit]
+    request = SessionsRequest(build_filters(ctx, args), args.sort, args.limit)
+    document, extras = sessions_document(ctx, request, want_document=ctx.json)
     if ctx.json:
-        ctx.emit_json(
-            {
-                "sessions": docs,
-                "truncated": truncated,
-                "store": store,
-            }
-        )
+        ctx.emit_json(document)
         return 0
-    print_table(ctx, rows, truncated, store)
+    print_table(ctx, list(extras.rows), document["truncated"], document["store"])
     return 0
 
 

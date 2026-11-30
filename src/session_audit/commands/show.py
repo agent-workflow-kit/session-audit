@@ -11,23 +11,13 @@ Snapshots are read from ``harness_runs`` (written by ``ingest``, see ``harness``
 from __future__ import annotations
 
 import argparse
-import sqlite3
 from typing import Any
 
-from .. import derive, errors
+from .. import errors
 from ..command import Command, Context
 from ..grammar import GrammarError, parse_session_prefix
-from ..sessionquery import (
-    RecordJoin,
-    freshness,
-    one_line,
-    put,
-    read_store,
-    resolve_session,
-    session_json,
-    snapshot_for,
-    usage_rows,
-)
+from ..readdocs import ShowRequest, show_document
+from ..sessionquery import one_line, put
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -44,38 +34,7 @@ def check(ctx: Context, args: argparse.Namespace) -> None:
 
 
 def run(ctx: Context, args: argparse.Namespace) -> int:
-    def read(conn: sqlite3.Connection | None) -> dict[str, Any]:
-        try:
-            session_id = resolve_session(conn, args.session_id)
-        except GrammarError as exc:
-            raise errors.from_grammar(exc) from None
-        assert conn is not None  # resolve_session raises not_found without a store
-        values = derive.session_values(conn, ctx.settings, session_id)
-        if values is None:  # removed between the lookup and the read: cannot happen in one read
-            raise errors.from_grammar(
-                GrammarError("not found", "SESSION_ID", details={"id": session_id})
-            )
-        snapshot = snapshot_for(conn, session_id)
-        listed = ctx.settings.harness.records
-        agents, agents_cut = derive.agent_values(conn, session_id)
-        usage, usage_cut = usage_rows(conn, session_id, ctx.settings.zone())
-        return {
-            "session": session_json(
-                values,
-                snapshot,
-                RecordJoin(
-                    conn,
-                    listed,
-                    only=(session_id, None if snapshot is None else snapshot.csession_id),
-                ),
-            ),
-            "agents": [x.to_json() for x in agents],
-            "usage": usage,
-            "truncated": agents_cut or usage_cut,
-            "store": freshness(conn, listed),
-        }
-
-    document = read_store(ctx, read)
+    document, _extras = show_document(ctx, ShowRequest(args.session_id))
     if ctx.json:
         ctx.emit_json(document)
         return 0

@@ -132,6 +132,9 @@ class ListFilters:
     skill: str | None = None
     session_id: str | None = None  # a full session id
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "states", tuple(self.states))  # own copy: a frozen filter is deep
+
 
 _LIST_COLUMNS = (
     "SELECT r.id, r.key, r.state, r.reason, r.created_at, r.started_at, r.finished_at, "

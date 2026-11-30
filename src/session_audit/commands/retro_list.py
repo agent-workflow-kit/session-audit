@@ -7,16 +7,15 @@ and prints no model text: a row is built from columns (``retroview.list_row``).
 from __future__ import annotations
 
 import argparse
-import sqlite3
-from typing import Any
 
 from .. import args as a
 from .. import errors
 from ..command import Command, Context
 from ..grammar import GrammarError, parse_session_prefix, parse_when
+from ..readdocs import RetroListRequest, retro_list_document
 from ..retention import epoch_ms
-from ..retroquery import ListFilters, list_rows
-from ..sessionquery import one_line, put, read_store, resolve_session
+from ..retroquery import ListFilters
+from ..sessionquery import one_line, put
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -45,17 +44,6 @@ def check(ctx: Context, args: argparse.Namespace) -> None:
     a.check_limit(args)
 
 
-def _session_id(conn: sqlite3.Connection | None, prefix: str) -> str:
-    """The full id a ``--session`` value names: a full id is taken as it is (the retro keeps the
-    ids of sessions that were pruned since), a prefix is resolved against the stored sessions."""
-    if len(prefix) == 36:
-        return prefix
-    try:
-        return resolve_session(conn, prefix)
-    except GrammarError as exc:
-        raise errors.from_grammar(exc) from None
-
-
 def run(ctx: Context, args: argparse.Namespace) -> int:
     since_ms = None
     if args.since is not None:
@@ -64,27 +52,20 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         )
         since_ms = epoch_ms(since)
 
-    unfit = [0]
-
-    def read(conn: sqlite3.Connection | None) -> tuple[list[dict[str, Any]], bool]:
-        unfit[0] = 0  # a retried read starts over
-        session = None if args.session is None else _session_id(conn, args.session)
-        if conn is None:
-            return [], False
-        filters = ListFilters(
-            states=tuple(dict.fromkeys(args.state or ())),
-            since_ms=since_ms,
-            key=args.key,
-            skill=args.skill,
-            session_id=session,
-        )
-        return list_rows(conn, filters, args.limit, unfit)
-
-    rows, truncated = read_store(ctx, read)
-    if unfit[0]:
-        ctx.note(f"session-audit: {unfit[0]} stored retro(s) did not fit and were not listed")
+    filters = ListFilters(
+        states=tuple(dict.fromkeys(args.state or ())),
+        since_ms=since_ms,
+        key=args.key,
+        skill=args.skill,
+    )
+    document, extras = retro_list_document(
+        ctx, RetroListRequest(filters, args.limit, session=args.session)
+    )
+    rows, truncated = document["retros"], document["truncated"]
+    if extras.unfit:
+        ctx.note(f"session-audit: {extras.unfit} stored retro(s) did not fit and were not listed")
     if ctx.json:
-        ctx.emit_json({"retros": rows, "truncated": truncated})
+        ctx.emit_json(document)
         return 0
     if ctx.quiet:
         return 0

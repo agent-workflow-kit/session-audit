@@ -1,0 +1,10 @@
+retro ra-caaaaaaa: failed (runner_lost)
+key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+skill: session-audit:audit model: -
+created: 1970-01-01T00:00:02Z updated: 1970-01-01T00:00:02Z finished: -
+scope: session=22222222-2222-4222-8222-222222222222
+counts: sessions=1 skipped=0 over_cap=0 items=2 findings=0 candidates=0
+run: cost_usd=- turns=- outcome=- cleanup=-
+sessions:
+  s1 = 22222222-2222-4222-8222-222222222222 csession=-
+--- stderr ---

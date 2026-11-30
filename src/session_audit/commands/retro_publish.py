@@ -40,10 +40,10 @@ from ..grammar import (
     parse_target_name,
 )
 from ..interrupt import Interrupted
+from ..readdocs import not_fit
 from ..retroquery import resolve_retro, superseded_by
 from ..retroview import load_retro
 from ..sessionquery import read_store
-from .retro_show import not_fit
 
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 

@@ -967,7 +967,7 @@ def test_a_read_that_keeps_failing_is_the_store_error(
         raise sqlite3.DatabaseError("database disk image is malformed")
 
     monkeypatch.setattr(sessionquery, "snapshot_for", torn)
-    monkeypatch.setattr("session_audit.commands.show.snapshot_for", torn)
+    monkeypatch.setattr("session_audit.readdocs.snapshot_for", torn)
     result = run(capsys, gw, "show", "--json", S1)
     assert result.code == 12
     assert len(calls) == 3  # READ_ATTEMPTS
