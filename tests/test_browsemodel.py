@@ -1043,8 +1043,9 @@ def test_run_dispatches_each_request_to_its_builder(
         monkeypatch.setattr(
             readdocs,
             f"{name}_document",
-            lambda c, r, cancel=None, name=name, **kw: names.append(name)
-            or ({}, readdocs.Extras()),
+            lambda c, r, cancel=None, name=name, **kw: (
+                names.append(name) or ({}, readdocs.Extras())
+            ),
         )
     model = Model(ctx)
     seen = []

@@ -24,7 +24,7 @@ from .digesthelp import make_ctx
 from .ingesthelp import S1, S2, TickGateway
 from .retrohelp import KEY_A, add_retro, rid
 from .test_browse_app import HOSTILE, canned_app, press, show_doc, str_contents
-from .test_browsemodel import RID, SID, STORE, load, rrow, usage_doc
+from .test_browsemodel import RID, SID, rrow, usage_doc
 from .test_readdocs_human import seeded
 from .test_retro_cmds import artifact
 from .test_sessions_show import Corpus
@@ -55,7 +55,8 @@ def seeded_ctx(
     gw: TickGateway, ctx: Context, home: Path, capsys: pytest.CaptureFixture[str]
 ) -> Context:
     seeded(capsys, gw, home)
-    counts = {"sessions": 1, "skipped": 0, "over_cap": 0, "items": 2, "findings": 1, "candidates": 1}
+    counts = {"sessions": 1, "skipped": 0, "over_cap": 0, "items": 2}
+    counts |= {"findings": 1, "candidates": 1}
     add_retro(
         home,
         KEY_A,

@@ -65,9 +65,7 @@ def test_want_store_returns_the_freshness_the_usage_document_has(
     expected = usage_store(ctx)
     assert expected["last_ingest_at"] is not None  # the probe is not the null object
     _, listed = readdocs.retro_list_document(ctx, readdocs.RetroListRequest(), want_store=True)
-    _, shown = readdocs.retro_show_document(
-        ctx, readdocs.RetroShowRequest(rid(1)), want_store=True
-    )
+    _, shown = readdocs.retro_show_document(ctx, readdocs.RetroShowRequest(rid(1)), want_store=True)
     assert listed.store == expected and shown.store == expected
 
 
@@ -81,8 +79,9 @@ def test_want_store_never_changes_the_documents(
     assert wanted == plain and "store" not in wanted
     assert wanted_extras.unfit == plain_extras.unfit == 1
     show = readdocs.RetroShowRequest(rid(2))
-    assert readdocs.retro_show_document(ctx, show, want_store=True)[0] == (
-        readdocs.retro_show_document(ctx, show)[0]
+    assert (
+        readdocs.retro_show_document(ctx, show, want_store=True)[0]
+        == (readdocs.retro_show_document(ctx, show)[0])
     )
 
 

@@ -11,8 +11,9 @@ The checks run in a fixed order, and nothing of the store is read before them:
    imported (it is the one module that imports the toolkit; a failing import is ``tui_missing``),
    the installed toolkit is checked for the three private attributes the app relies on (exit 1,
    ``internal error (incompatible textual)``), the first view is read once (exit 12 and 20 as for
-   the read commands; ``--focus`` resolves and reads in that one read: exit 10 and 21), the app is built and run with the signals in deferred mode
-   (a second signal is ignored, never raised into the toolkit's event loop).
+   the read commands; ``--focus`` resolves and reads in that one read: exit 10 and 21), the app is
+   built and run with the signals in deferred mode (a second signal is ignored, never raised into
+   the toolkit's event loop). A malformed ``--focus`` is checked with the flags in ``check``.
 """
 
 from __future__ import annotations
