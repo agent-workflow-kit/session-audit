@@ -1059,3 +1059,17 @@ def test_a_skipped_session_row_stays_while_a_pending_agent_row_names_it(
     conn.execute("UPDATE retro_agents SET teardown_state = 'skipped'")
     prune(capsys, gw)
     assert left_sessions(conn) == set() and left_agents(conn) == set()
+
+
+def test_a_final_retro_with_a_live_lease_keeps_its_row_and_its_digest(
+    gw: TickGateway, capsys: pytest.CaptureFixture[str], home: Path
+) -> None:
+    conn = open_db(home)
+    add_retro(conn, "ra-aaaaaaaa", "failed", 0, lease=live_lease(gw))
+    add_digest(home, "ra-aaaaaaaa", mtime=1)
+    run = prune(capsys, gw)
+    assert run.code == 0, run.err
+    assert run.doc["tables"]["digests"] == 0
+    assert run.doc["tables"]["retros"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM retros").fetchone()[0] == 1
+    assert (state_dir_of(home) / "digests" / "ra-aaaaaaaa" / "digest.md").exists()

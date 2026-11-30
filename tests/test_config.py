@@ -75,6 +75,7 @@ def test_no_config_gives_the_documented_defaults() -> None:
         seconds=60
     )
     assert s.retro.timeout == timedelta(minutes=20) and s.retro.max_turns == 12
+    assert s.retro.max_attempts == 3
     assert s.retention.sessions == timedelta(days=400) and s.limits.retros_per_day == 5
     assert s.digest.max_bytes == 200 * 1024 and s.digest.session_max_bytes == 20 * 1024
     assert s.retro.env_allowlist == ("PATH", "HOME", "USER", "LANG", "TERM")
@@ -377,6 +378,10 @@ BAD = [
     ("retro: {quiet_after: 8d}", "retro.quiet_after"),
     ("retro: {max_turns: 1001}", "retro.max_turns"),
     ("retro: {max_sessions: 501}", "retro.max_sessions"),
+    ("retro: {max_attempts: 0}", "retro.max_attempts"),
+    ("retro: {max_attempts: 21}", "retro.max_attempts"),
+    ("retro: {max_attempts: true}", "retro.max_attempts"),
+    ("retro: {max_attempts: '3'}", "retro.max_attempts"),
     ("retro: {skill: bare}", "retro.skill"),
     ("retro: {sandbox: none}", "retro.sandbox"),
     ("retro: {sandbox: false}", "retro.sandbox"),
@@ -568,6 +573,13 @@ def test_a_valid_value_at_each_documented_boundary_is_accepted() -> None:
     assert s.ingest.budget == timedelta(hours=1) and s.retro.timeout == timedelta(hours=2)
     assert s.digest.max_bytes == 1 << 30
     assert s.retention.sessions == timedelta(days=3650)
+
+
+def test_retro_max_attempts_accepts_its_bounds() -> None:
+    for value in (1, 20):
+        gw = tree()
+        write(gw, f"retro: {{max_attempts: {value}}}\n")
+        assert ok(gw).retro.max_attempts == value
 
 
 def test_a_scope_with_no_until_and_a_since_in_every_unit() -> None:

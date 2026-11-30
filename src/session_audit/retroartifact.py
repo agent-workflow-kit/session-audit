@@ -46,6 +46,7 @@ __all__ = [
     "VALIDATION_REASONS",
     "ArtifactContext",
     "bundled_marker",
+    "expected_marker",
     "digest_metrics",
     "digest_skipped",
     "validate_and_store_artifact",
@@ -117,6 +118,20 @@ class ArtifactContext:
     skipped: Sequence[Mapping[str, str]]
     expected_marker: Callable[[], str | None]
     redactor: Callable[[], redact.Redactor]
+
+
+def expected_marker(
+    gateway: Gateway,
+    plugin_dirs: Sequence[str],
+    bundled: str | None,
+    skill_marker: str | None,
+) -> str | None:
+    """The marker the artifact check expects (Retro validation, check 6): the bundled skill's line
+    when the skill is the bundled one (its plugin directory is the only one), else the configured
+    ``retro.skill_marker`` (None: no marker is expected)."""
+    if bundled is not None and tuple(plugin_dirs) == (bundled,):
+        return bundled_marker(gateway, bundled)
+    return skill_marker
 
 
 def bundled_marker(gateway: Gateway, plugin_dir: str) -> str:

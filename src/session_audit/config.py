@@ -642,6 +642,8 @@ class RetroSettings(_Model):
     ] = timedelta(minutes=20)
     max_turns: Annotated[int, _int(1, 1000)] = 12
     max_sessions: Annotated[int, _int(1, 500)] = 20
+    # Attempts of one retro, the first included (``retro resume``, #44); 1 turns resume off.
+    max_attempts: Annotated[int, _int(1, 20)] = 3
     # ``d`` is not accepted here: the interface names only retention.* and the scope of
     # schedule.retro as day-valued keys.
     quiet_after: Annotated[timedelta, _duration("retro.quiet_after", QUIET_AFTER_MAX)] = timedelta(

@@ -1,0 +1,151 @@
+{
+  "again_of": null,
+  "agent_id": null,
+  "attempt": 2,
+  "attempts": [
+    {
+      "attempt": 1,
+      "cost_usd": 0.5,
+      "csession_id": "cs-aaaaaaab",
+      "finished_at": "<time>",
+      "num_turns": 3,
+      "outcome": "failed",
+      "reason": "session_failed",
+      "sandbox_active": true,
+      "state": "failed"
+    }
+  ],
+  "candidates": [],
+  "cleanup": "done",
+  "cost_usd": 0.5,
+  "counts": {
+    "candidates": 0,
+    "findings": 1,
+    "items": 6,
+    "over_cap": 0,
+    "sessions": 2,
+    "skipped": 0
+  },
+  "coverage": {
+    "digest_bytes": 1902,
+    "items_kept": 6,
+    "items_total": 6,
+    "sessions": [
+      {
+        "dropped": {
+          "session_cap": 0,
+          "total_cap": 0
+        },
+        "items_kept": 3,
+        "items_total": 3,
+        "ref": "s1"
+      },
+      {
+        "dropped": {
+          "session_cap": 0,
+          "total_cap": 0
+        },
+        "items_kept": 3,
+        "items_total": 3,
+        "ref": "s2"
+      }
+    ]
+  },
+  "created_at": "<time>",
+  "csession_id": "cs-aaaaaaac",
+  "dropped": {
+    "candidates": 0,
+    "findings": 0
+  },
+  "findings": [
+    {
+      "category": "friction",
+      "detail": "It took a while",
+      "evidence": [
+        {
+          "kind": "item",
+          "ref": "s1.i001"
+        }
+      ],
+      "id": "f1",
+      "severity": "low",
+      "title": "Slow start"
+    }
+  ],
+  "finished_at": "<time>",
+  "id": "ra-XXXXXXXX",
+  "key": "<sha256>",
+  "metrics": {
+    "s1.agents": 0,
+    "s1.cache_read_tokens": 0,
+    "s1.cache_write_tokens": 0,
+    "s1.compactions": 0,
+    "s1.denials": 0,
+    "s1.estimated_usd": 0.0,
+    "s1.input_tokens": 1,
+    "s1.interruptions": 0,
+    "s1.output_tokens": 10,
+    "s1.tool_calls": 0,
+    "s1.tool_errors": 0,
+    "s2.agents": 0,
+    "s2.cache_read_tokens": 0,
+    "s2.cache_write_tokens": 0,
+    "s2.compactions": 0,
+    "s2.denials": 0,
+    "s2.estimated_usd": 0.0,
+    "s2.input_tokens": 1,
+    "s2.interruptions": 0,
+    "s2.output_tokens": 10,
+    "s2.tool_calls": 0,
+    "s2.tool_errors": 0,
+    "total.agents": 0,
+    "total.cache_read_tokens": 0,
+    "total.cache_write_tokens": 0,
+    "total.compactions": 0,
+    "total.denials": 0,
+    "total.estimated_usd": 0.0,
+    "total.input_tokens": 2,
+    "total.interruptions": 0,
+    "total.output_tokens": 20,
+    "total.tool_calls": 0,
+    "total.tool_errors": 0
+  },
+  "mode": "headless",
+  "model": null,
+  "num_turns": 3,
+  "outcome": "done",
+  "reason": null,
+  "redacted": 0,
+  "sandbox_active": true,
+  "scope": {
+    "kind": null,
+    "labels": [],
+    "outcome": null,
+    "project": "/work",
+    "sessions": [],
+    "since": null,
+    "until": null
+  },
+  "scope_resolved": {
+    "since": null,
+    "until": null
+  },
+  "sessions": [
+    {
+      "csession_id": null,
+      "ref": "s1",
+      "session_id": "11111111-1111-4111-8111-111111111111"
+    },
+    {
+      "csession_id": null,
+      "ref": "s2",
+      "session_id": "22222222-2222-4222-8222-222222222222"
+    }
+  ],
+  "skill": "session-audit:audit",
+  "skipped": [],
+  "state": "done",
+  "summary": "The retry went fine",
+  "updated_at": "<time>",
+  "warnings": []
+}

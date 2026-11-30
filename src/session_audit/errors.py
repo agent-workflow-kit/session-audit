@@ -82,6 +82,15 @@ REASONS: dict[str, set[str]] = {
         "payload_changed",
         "previous_unknown",
         "publish_limit",
+        # retro resume (issue #44)
+        "not_resumable",
+        "resume_limit",
+        "cleanup_pending",
+        "key_answered",
+        "digest_missing",
+        "digest_mismatch",
+        "format_changed",
+        "skill_changed",
     },
     "failed": {
         "claude_session_missing",

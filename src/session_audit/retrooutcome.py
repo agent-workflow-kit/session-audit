@@ -355,6 +355,12 @@ class StoredArtifact:
     redacted: int
 
 
+# The refusals of the run files check of ``retro resume`` (interface, Retro resume, Run files): a
+# resume whose stored files fail it at R13 ends ``failed/session_not_started`` with exit 20 and
+# this reason, not the exit 12 of a launch error.
+RUN_FILES_REASONS = ("digest_missing", "digest_mismatch", "format_changed", "skill_changed")
+
+
 @dataclass(frozen=True)
 class Mapped:
     """One row of the Outcome mapping: the retro's state and reason and the command's exit.
@@ -400,6 +406,12 @@ class Mapped:
                 "the retro session ended without a finished retro",
                 exit_code=self.exit_code,
                 details={"outcome": self.outcome, "retro_id": retro_id},
+            )
+        if self.error_reason in RUN_FILES_REASONS:
+            return errors.CliError(
+                "refused",
+                "the stored run files of the retro cannot be used",
+                details={"reason": self.error_reason, "retro_id": retro_id},
             )
         details: dict[str, Any] = {
             "reason": self.error_reason or self.reason,
