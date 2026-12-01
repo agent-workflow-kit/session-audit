@@ -17,7 +17,7 @@ from session_audit.pathkey import key
 from session_audit.rollup import Presence, plan_pass
 
 from .fake_gateway import FakeGateway
-from .pathkeyhelp import OTHER, SESSION
+from .pathkeyhelp import OTHER, SESSION, record_roots
 from .rollupfix import DAY, T0, A, Fixture, drop, make, touch
 
 REAL = b"/r/proj/" + SESSION.encode() + b".jsonl"
@@ -292,6 +292,7 @@ def seed_key_session(fx: Fixture) -> Path:
             agent=None if i % 2 == 0 else "ag",
         )
     fx.gone(seq=1, clean=2)
+    record_roots(fx.conn, str(fx.root))
     return real
 
 

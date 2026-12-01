@@ -44,7 +44,7 @@ OLD_REGISTRY = tuple(m for m in MIGRATIONS if m.number != 9100)
 def test_the_number_is_the_issue_times_100_and_the_registry_keeps_its_order() -> None:
     assert M9100.number == 9100 and M9100 in MIGRATIONS
     numbers = [m.number for m in MIGRATIONS]
-    assert numbers == sorted(set(numbers)) and numbers[-1] == 9100 and 4500 in numbers
+    assert numbers == sorted(set(numbers)) and numbers[-2] == 9100 and 4500 in numbers
 
 
 def test_a_fresh_store_is_seeded_and_records_the_migration(tmp_path: Path) -> None:

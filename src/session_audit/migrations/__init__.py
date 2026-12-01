@@ -32,6 +32,7 @@ from .m4300_record_enrichment import MIGRATION as M4300
 from .m4400_retro_resume import MIGRATION as M4400
 from .m4500_rollups import MIGRATION as M4500
 from .m9100_event_path import MIGRATION as M9100
+from .m12700_path_key import MIGRATION as M12700
 
 MIGRATIONS: tuple[Migration, ...] = (
     M800,
@@ -56,6 +57,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     M4500,
     # #91 event path: 9100
     M9100,
+    # #127 path key: 12700
+    M12700,
 )
 
 

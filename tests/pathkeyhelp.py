@@ -98,3 +98,16 @@ def to_key_row(conn: sqlite3.Connection, file_id: int, *, gone: int = 1) -> byte
 
 def paths(conn: sqlite3.Connection) -> dict[int, bytes]:
     return {int(i): bytes(p) for i, p in conn.execute("SELECT id, path FROM files")}
+
+
+def record_roots(conn: sqlite3.Connection, *roots: str) -> None:
+    """The root fence of compaction (``meta.path_key_roots``) as a compaction under ``roots`` would
+    have left it; a test that makes a key row by hand calls it so the gate trusts the key."""
+    import json
+
+    from session_audit.pathcompact import META_ROOTS, root_digest
+
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+        (META_ROOTS, json.dumps(sorted(root_digest(r) for r in roots))),
+    )
