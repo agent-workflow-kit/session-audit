@@ -1265,7 +1265,7 @@ Process tests with `FakeGateway` (clock, `stat`, terminal) and a synthetic store
 
 ## Event path and rolled file rows (1.x, #91, #127)
 
-Issues #91 (stop storing the transcript path on every event row) and #127 (the residual size of a rolled-up store), decided together as D30 because both are the same byte: the transcript path, stored once per event in `events.file_path` and twice per file in `files` (the column and the `UNIQUE` index SQLite builds for it). PR 1 (A, #91: migration 9100, NULL `file_path` on insert, the `_copies` join) is implemented; PR 2 to 4 are not. The normative text of [Ingest rules](interface.md#ingest-rules) changes only where Interface delta below says so.
+Issues #91 (stop storing the transcript path on every event row) and #127 (the residual size of a rolled-up store), decided together as D30 because both are the same byte: the transcript path, stored once per event in `events.file_path` and twice per file in `files` (the column and the `UNIQUE` index SQLite builds for it). PR 1 (A, #91: migration 9100, NULL `file_path` on insert, the `_copies` join) and PR 2 (the key module, the restore and the gate's key walk; no migration, nothing writes a key yet) are implemented; PR 3 and 4 are not. The normative text of [Ingest rules](interface.md#ingest-rules) changes only where Interface delta below says so.
 
 ### What the issues ask and what the live measurement found
 
@@ -1396,6 +1396,7 @@ D30: alternative 1. `events.file_path` is no longer written (A, #91); a rolled f
 - Only rows that no event names are compacted, so the owner order never meets a key.
 - The B2 form clears the progress columns (4 bytes per rolled event, about 15 MB a year at 4 million) at the cost of a reread for an unchanged returning file.
 - No `events` backfill; fences through `meta` seeds; C2 waits for the live re-measurement.
+- PR 2 reporting (internal): a listed file known only by a key it could not be matched to counts in `files.unsafe` with the one fixed warning `path_key_unmatched` (so the run is not a clean full ingest); a skipped referenced conflict logs the fixed warning `path_key_conflict`. `rollup.Presence.key_absent` is the gate's key walk; `pathkey.restore_listed` (live, `retro run` refresh) and `restore_snapshot` (`--dry-run`) are the restore, `run_files_memory` uses `restore_listed` without the gone-mark clearing.
 - Accepted (space only): a rolled file referenced by none of `rollups`, `agents` and `sessions.main_file_id` is never compacted (harmless).
 - Accepted (space only): a rolled file that returns unchanged and leaves again, or is restored and deleted before its reread, keeps `gone_seq` NULL and is never compacted again.
 
