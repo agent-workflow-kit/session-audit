@@ -743,6 +743,8 @@ def run_dry(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
             listed: list[Candidate] = []
             ordered, left_out = plan(discovery, conn, rules, since, None, listed)
             restored = pathkey.restore_snapshot(conn, listed) if conn is not None else None
+            if restored is not None:
+                discovery.stats.unsafe += restored.conflicts
             tally = scan(
                 ctx,
                 args,
@@ -818,6 +820,12 @@ def _snapshot(source: ReadConnection | None) -> sqlite3.Connection | None:
         mem.executemany(
             "INSERT INTO agents VALUES (?, ?)",
             source.execute("SELECT session_id, file_id FROM agents"),
+        )
+        # ``pathkey._referenced`` asks whether any event names a file row: only the ids are copied.
+        mem.execute("CREATE TABLE events (file_id INTEGER)")
+        mem.executemany(
+            "INSERT INTO events VALUES (?)",
+            source.execute("SELECT DISTINCT file_id FROM events WHERE file_id IS NOT NULL"),
         )
         mem.execute("CREATE TABLE rollups (session_id TEXT, file_id INTEGER)")
         mem.execute("CREATE INDEX rollups_session_file ON rollups (session_id, file_id)")
@@ -990,6 +998,7 @@ def _locked(
     # One step matches every listed file by path or key, gives a key row its path back and clears
     # the gone marks; before scan, _rereading, mark_for_rebuild and every other lookup by path.
     restored = pathkey.restore_listed(store, lease, listed)
+    discovery.stats.unsafe += restored.conflicts  # a skipped conflict is no clean full ingest
     if args.rebuild:
         mark_for_rebuild(store, lease, ordered)
         ordered, left_out = stale_first(ordered, stale_rules_paths(conn, rules)), left_out

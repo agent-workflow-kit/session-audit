@@ -1,5 +1,5 @@
-"""The rollup gate and a key row (D30, #127 PR 2). A key cannot be ``lstat``-ed, so the gate walks
-the project directory of the key's session with the reader's discovery and compares keys.
+"""The rollup gate and a key row (D30, #127 PR 2). A key cannot be ``lstat``-ed, so the gate lists
+every project directory of every root once with the reader's discovery and compares keys.
 Only a clean walk of every configured root that finds no match says "gone"; every doubt is
 "present"."""
 
@@ -14,14 +14,14 @@ from pathlib import Path
 import pytest
 
 from session_audit.pathkey import key
-from session_audit.rollup import KeyTarget, Presence, plan_pass
+from session_audit.rollup import Presence, plan_pass
 
 from .fake_gateway import FakeGateway
 from .pathkeyhelp import OTHER, SESSION
 from .rollupfix import DAY, T0, A, Fixture, drop, make, touch
 
 REAL = b"/r/proj/" + SESSION.encode() + b".jsonl"
-TARGET = KeyTarget(key(REAL), SESSION, "proj")
+KEY = key(REAL)
 
 
 def tree(*projects: str) -> FakeGateway:
@@ -33,9 +33,7 @@ def tree(*projects: str) -> FakeGateway:
     return gw
 
 
-def gone(
-    gw: FakeGateway, target: KeyTarget = TARGET, roots: tuple[str, ...] = ("/r",), **kw
-) -> bool:  # noqa: ANN003
+def gone(gw: FakeGateway, target: bytes = KEY, roots: tuple[str, ...] = ("/r",), **kw) -> bool:  # noqa: ANN003
     presence = Presence(gw, roots, **kw)
     presence.refresh()
     return presence.key_absent(target)
@@ -84,12 +82,6 @@ def test_a_project_directory_that_is_a_symlink_is_present() -> None:
 def test_a_project_directory_that_is_gone_from_a_populated_root_is_gone() -> None:
     gw = tree("other")
     assert gone(gw) is True
-
-
-@pytest.mark.parametrize("name", ["", ".", "..", "a/b", "x\x00y", "caf�", "proj/../proj"])
-def test_a_stored_project_name_that_is_not_one_real_directory_is_present(name: str) -> None:
-    gw = tree()
-    assert gone(gw, KeyTarget(TARGET.key, SESSION, name)) is False
 
 
 def test_an_unpopulated_unmounted_missing_or_absent_root_is_present() -> None:
@@ -162,18 +154,72 @@ def test_a_key_is_never_looked_up_on_the_file_system_and_is_never_gone_by_path()
     gw.add_dir("/r/proj", mode=0o700)
     presence = Presence(gw, ("/r",))
     presence.refresh()
-    assert presence.absent(TARGET.key) is False
-    assert presence.key_absent(TARGET) is True
+    assert presence.absent(KEY) is False
+    assert presence.key_absent(KEY) is True
 
 
 def test_a_dry_run_walks_once_and_then_answers_from_memory() -> None:
     gw = tree()
     presence = Presence(gw, ("/r",))
-    presence.freeze([], [TARGET])
+    presence.freeze([], [KEY])
     gw.add_file(REAL.decode(), "now it exists")  # changes nothing for a frozen answer
     presence.refresh()
-    assert presence.key_absent(TARGET) is True
-    assert presence.key_absent(KeyTarget(key(b"/r/proj/zz"), SESSION, "proj")) is False  # unknown
+    assert presence.key_absent(KEY) is True
+    assert presence.key_absent(key(b"/r/proj/zz")) is False  # unknown
+
+
+def test_a_file_in_another_project_directory_of_the_same_session_is_present() -> None:
+    gw = tree("proj", "elsewhere")
+    gw.add_file(f"/r/elsewhere/{SESSION}.jsonl", "x")
+    assert gone(gw, key(b"/r/elsewhere/" + SESSION.encode() + b".jsonl")) is False
+    assert gone(gw, KEY) is True  # the key of a path that is not listed
+
+
+def test_keys_of_different_sessions_are_judged_on_their_own_path() -> None:
+    gw = tree()
+    gw.add_file(f"/r/proj/{OTHER}.jsonl", "x")
+    presence = Presence(gw, ("/r",))
+    presence.refresh()
+    assert presence.key_absent(key(f"/r/proj/{OTHER}.jsonl".encode())) is False
+    assert presence.key_absent(KEY) is True
+
+
+def test_many_key_rows_cause_one_listing_per_root() -> None:
+    class Counting(FakeGateway):
+        opened = 0
+
+        def open_root(self, path: str | bytes):  # noqa: ANN201
+            Counting.opened += 1
+            return super().open_root(path)
+
+    gw = Counting()
+    gw.add_dir("/", uid=0, mode=0o755)
+    gw.add_dir("/r", mode=0o700)
+    gw.add_dir("/r/proj", mode=0o700)
+    presence = Presence(gw, ("/r",))
+    presence.refresh()
+    Counting.opened = 0
+    presence.key_absent(KEY)
+    once = Counting.opened
+    assert once > 0
+    for i in range(50):
+        presence.key_absent(key(b"/r/proj/%d" % i))
+    presence.refresh()
+    assert Counting.opened == once + 1  # the refresh opens the root again, the walk is not repeated
+
+
+def test_a_gateway_that_raises_while_listing_makes_every_key_present() -> None:
+    class Boom(FakeGateway):
+        def list_dir(self, path: str | bytes | os.PathLike[str]) -> list[str]:
+            if os.fsdecode(path) == "/r/proj":  # the root lists; a project directory raises
+                raise RuntimeError("scripted")
+            return super().list_dir(path)
+
+    gw = Boom()
+    gw.add_dir("/", uid=0, mode=0o755)
+    gw.add_dir("/r", mode=0o700)
+    gw.add_dir("/r/proj", mode=0o700)
+    assert gone(gw) is False
 
 
 # --- the pass over a store with key rows -------------------------------------------------------

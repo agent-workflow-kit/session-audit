@@ -29,9 +29,11 @@ from .ingesthelp import (
     messages,
     state_dir_of,
 )
-from .pathkeyhelp import to_key_row
+from .pathkeyhelp import add_file, to_key_row
 from .rollupfix import totals
 from .rolluphelp import roll_up
+from .storehelp import ClockedGateway
+from .test_harness import CS1, fake, world  # noqa: F401 - the fixtures of the ``--session`` run
 
 
 @pytest.fixture
@@ -243,6 +245,137 @@ def conn_meta(rolled: Rolled, name: str) -> object:
         conn.close()
 
 
+def conflict(rolled: Rolled, link: str) -> None:
+    """The main file's key row is referenced only through ``link`` and a second row already holds
+    its real path (a state only an earlier bug reaches)."""
+    conn = rolled.conn()
+    main_id = rolled.ids[bytes(rolled.main)]
+    conn.execute("DELETE FROM rollups")
+    conn.execute("UPDATE sessions SET main_file_id = NULL WHERE session_id = ?", (S1,))
+    if link == "rollups":
+        conn.execute(
+            "INSERT INTO rollups (file_id, session_id, agent_id, slot, kind, model, tool, timed, "
+            "events, input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens, "
+            "cache_write_1h_tokens, seconds_ms, min_ts, max_ts, rolled_at) "
+            "VALUES (?, ?, NULL, 5, 'message', 'm', NULL, 1, 1, 1, 1, 0, 0, 0, NULL, 5, 6, 3)",
+            (main_id, S1),
+        )
+    elif link == "main_file_id":
+        conn.execute("UPDATE sessions SET main_file_id = ? WHERE session_id = ?", (main_id, S1))
+    elif link == "agents":
+        conn.execute(
+            "INSERT INTO agents (session_id, agent_id, file_id) VALUES (?, 'zz', ?)",
+            (S1, main_id),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO events (key, ref, file_id, file_path, line_offset, kind, ts, slot, "
+            "session_id, agent_id, model, tool, input_tokens, output_tokens, cache_read_tokens, "
+            "cache_write_5m_tokens, cache_write_1h_tokens, seconds, native, counted) "
+            "VALUES ('k1k1k1k1k1k1k1k1k1', NULL, ?, NULL, 1, 'message', 5, 0, ?, NULL, 'm', NULL, "
+            "1, 1, 0, 0, 0, "
+            "NULL, 1, 1)",
+            (main_id, S1),
+        )
+    add_file(conn, bytes(rolled.main))  # the second row, at the real path
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("link", ["events", "agents", "main_file_id", "rollups"])
+def test_a_referenced_conflict_is_reported_and_not_clean_in_a_dry_run_and_a_real_run(
+    rolled: Rolled, gw: TickGateway, capsys: pytest.CaptureFixture[str], link: str
+) -> None:
+    conflict(rolled, link)
+    seq = conn_meta(rolled, "clean_ingest_seq")
+    dry = ingest(capsys, gw, "--dry-run")
+    assert dry.code == 0, dry.err  # the snapshot answers _referenced like the store
+    real = ingest(capsys, gw)
+    assert real.code == 0, real.err
+    assert "path_key_conflict" in real.doc["warnings"]
+    assert dry.doc["warnings"] == real.doc["warnings"]
+    assert real.doc["files"]["unsafe"] >= 1  # not a clean full ingest
+    assert dry.doc["files"]["unsafe"] == real.doc["files"]["unsafe"]
+    assert conn_meta(rolled, "clean_ingest_seq") == seq  # the gate cannot advance
+
+
+@pytest.mark.parametrize("link", ["agents", "main_file_id"])
+def test_a_dry_run_matches_the_real_run_when_another_session_holds_the_key_rows_by_one_link(
+    rolled: Rolled, gw: TickGateway, capsys: pytest.CaptureFixture[str], link: str
+) -> None:
+    conn = rolled.conn()
+    conn.execute("DELETE FROM rollups")
+    conn.execute("UPDATE sessions SET main_file_id = NULL WHERE session_id = ?", (S1,))
+    conn.execute("DELETE FROM agents WHERE session_id = ?", (S1,))
+    for n, file_id in enumerate(rolled.ids.values()):
+        other = f"cccccccc-cccc-4ccc-8ccc-ccccccccc{n:03d}"
+        if link == "agents":
+            conn.execute(
+                "INSERT INTO agents (session_id, agent_id, file_id) VALUES (?, ?, ?)",
+                (S2, f"x{n}", file_id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO sessions (session_id, project_dir, main_file_id, first_ingest_at, "
+                "last_ingest_at) VALUES (?, 'proj-a', ?, 1, 2)",
+                (other, file_id),
+            )
+    conn.commit()
+    conn.close()
+    dry = ingest(capsys, gw, "--dry-run").doc
+    real = ingest(capsys, gw).doc
+    assert real["files"]["unsafe"] == 2 and real["warnings"] == ["path_key_unmatched"]
+    assert dry["files"] == real["files"] and dry["warnings"] == real["warnings"]
+
+
+def test_the_scan_check_of_a_key_row_the_restore_missed_counts_the_file_unmatched(
+    rolled: Rolled,
+    gw: TickGateway,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre-check misses (patched), so ``read_file`` raises ``KeyRowNotRestored`` and the
+    handler of ``scan`` counts the file like the pre-check would."""
+    conn = rolled.conn()
+    conn.execute("UPDATE rollups SET session_id = ?", (S2,))
+    conn.execute("UPDATE sessions SET main_file_id = NULL WHERE session_id = ?", (S1,))
+    conn.execute("DELETE FROM agents")
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(ingest_module.pathkey, "key_row_exists", lambda *_a, **_k: False)
+    doc = ingest(capsys, gw).doc
+    assert doc["files"]["unsafe"] == 2 and doc["warnings"] == ["path_key_unmatched"]
+    conn = rolled.conn()
+    assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 3  # nothing inserted
+    conn.close()
+
+
+def test_ingest_of_a_claude_session_restores_the_files_it_lists_and_leaves_the_others(
+    rolled: Rolled,
+    capsys: pytest.CaptureFixture[str],
+    world: Any,  # noqa: F811
+) -> None:
+    gw = ClockedGateway()  # runs the scripted claude-session program
+    gw.clock.advance(30 * 86400)
+    world.add(CS1, [S1]).publish()
+    run = ingest(capsys, gw, "--session", CS1, "--path", str(rolled.corpus.root / "proj-b"))
+    assert run.code == 0, run.err
+    doc = run.doc
+    assert doc["files"]["rewritten"] == 0
+    conn = rolled.conn()
+    keyed = [
+        pathkey.is_key(bytes(p))
+        for (p,) in conn.execute(
+            "SELECT path FROM files WHERE id IN (?, ?)", tuple(rolled.ids.values())
+        )
+    ]
+    conn.close()
+    assert keyed == [True, True]  # the files below ``--path`` are the only ones listed
+    doc = ingest(capsys, gw, "--session", CS1).doc
+    assert doc["files"]["rewritten"] == 2 and doc["files"]["new"] == 0
+    rolled.assert_restored()
+
+
 # --- the refresh of a retro run ---------------------------------------------------------------
 
 
@@ -360,3 +493,35 @@ def test_the_digest_of_a_session_with_a_key_row_skips_it_as_transcript_missing(
     out = digest.build_digest(ctx, DigestScope(max_sessions=500), env={})
     reasons = {s.session_id: s.reason for s in out.skipped}
     assert reasons.get(S1) == "transcript_missing"
+
+
+def test_the_dry_run_of_retro_run_keeps_the_gone_mark_of_a_pathed_row(
+    rolled: Rolled, gw: TickGateway
+) -> None:
+    conn = rolled.conn()
+    conn.execute("UPDATE files SET gone_seq = 7 WHERE path = ?", (bytes(rolled.other),))
+    conn.commit()
+    conn.close()
+    memory = open_memory_copy(gw, str(state_dir_of(rolled.home)))
+    try:
+        discovery = open_discovery(
+            gw,
+            [str(rolled.corpus.root)],
+            excluded=store_excluded(memory),
+            pruned_at=store_pruned_at(memory),
+            closed=store_closed(memory),
+        )
+        with discovery:
+            ingest_module.run_files_memory(
+                ctx_for(gw, rolled.corpus.root),
+                memory,
+                discovery,
+                gw.monotonic() + 600,
+                frozenset({S2}),
+            )
+        mark = memory.conn.execute(
+            "SELECT gone_seq FROM files WHERE path = ?", (bytes(rolled.other),)
+        ).fetchone()[0]
+        assert mark == 7  # a private copy's marks are not the live store's to clear
+    finally:
+        memory.close()
