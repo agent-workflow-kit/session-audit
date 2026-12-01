@@ -41,7 +41,10 @@ it: the signal handling forwards the received signal once, to the exact child.
 Every child, from ``run``, ``run_hook`` or ``spawn``, starts with SIGHUP, SIGINT and SIGTERM at
 their default disposition: a handler is reset by ``exec`` anyway, and an ignored signal (the tool
 was started with ``nohup`` or from a background job) would otherwise be inherited, so a signal sent
-to the child would do nothing. SIGPIPE is reset by ``subprocess`` (``restore_signals``).
+to the child would do nothing. SIGPIPE is reset by ``subprocess`` (``restore_signals``). No child
+is started with ``preexec_fn`` (unsafe next to the lease renewal thread): when one of the three is
+ignored here the child starts through a small launcher interpreter that resets them and ``exec``s
+the argv (``_popen``).
 """
 
 from __future__ import annotations
