@@ -139,7 +139,9 @@ def test_copies_read_the_same_bytes_for_a_null_row_and_a_pathed_row(tmp_path: Pa
     try:
         env.write("a", [message("m", 5, t=10)])
         env.ingest("a")
-        before = eventstore._copies(env.conn, env.conn.execute("SELECT key FROM events").fetchone()[0])
+        before = eventstore._copies(
+            env.conn, env.conn.execute("SELECT key FROM events").fetchone()[0]
+        )
         env.conn.execute("UPDATE events SET file_path = (SELECT path FROM files)")
         key = env.conn.execute("SELECT key FROM events").fetchone()[0]
         after = eventstore._copies(env.conn, key)
@@ -196,7 +198,9 @@ def build_lines(seed: int) -> dict[str, list[bytes]]:
             for line in chosen:
                 if rng.random() < 0.3:
                     sid = rng.choice([SESSION_A, SESSION_B])
-                    line = line.replace(b'"timestamp"', f'"sessionId": "{sid}", "timestamp"'.encode(), 1)
+                    line = line.replace(
+                        b'"timestamp"', f'"sessionId": "{sid}", "timestamp"'.encode(), 1
+                    )
                 lines.append(line)
         lines.append(b"corrupt line\n")
         out[name] = lines
@@ -228,9 +232,7 @@ def snapshot(
     out: dict[str, Any] = {}
     for zone in zones:
         for group in GROUPS[:1] if light else GROUPS:
-            if group.split(",")[0] in ("tool", "session") and (
-                zone != zones[0]
-            ):
+            if group.split(",")[0] in ("tool", "session") and (zone != zones[0]):
                 continue
             code, text, err = cli(gw, capsys, "usage", "--json", "--by", group, "--tz", zone)
             assert code == 0, err
@@ -256,14 +258,21 @@ def dump(state: Path) -> dict[str, Any]:
 
     conn = sqlite3.connect(state / "session-audit" / "state.db")
     try:
-        events = conn.execute(
+        raw = conn.execute(
             "SELECT e.key, f.path, e.line_offset, e.kind, e.ts, e.slot, e.session_id, e.agent_id, "
             "e.model, e.tool, e.input_tokens, e.output_tokens, e.cache_read_tokens, "
             "e.cache_write_5m_tokens, e.cache_write_1h_tokens, e.seconds, e.native, e.counted, "
-            "e.ref FROM events e JOIN files f ON f.id = e.file_id ORDER BY e.key, f.path"
+            "e.ref FROM events e JOIN files f ON f.id = e.file_id"
         ).fetchall()
+        # A key of an event with no id of its own holds its file id, and file ids follow the order
+        # the files were found in, which is not fixed: a key is compared as the set of the copies
+        # it groups (path and offset of each), never as text.
+        groups: dict[str, list[tuple[bytes, int]]] = {}
+        for row in raw:
+            groups.setdefault(row[0], []).append((row[1], row[2]))
+        events = sorted(((tuple(sorted(groups[r[0]])), *r[1:19]) for r in raw), key=repr)
         files = conn.execute(
-            "SELECT path, copies_dropped, rereading, size, \"offset\", parse_errors, unknown_lines "
+            'SELECT path, copies_dropped, rereading, size, "offset", parse_errors, unknown_lines '
             "FROM files ORDER BY path"
         ).fetchall()
         nulls = conn.execute("SELECT count(*) FROM events WHERE file_path IS NULL").fetchone()[0]
@@ -349,9 +358,14 @@ def test_old_new_and_mixed_stores_give_equal_owners_counters_and_outputs(
         for stage in new_out:
             for name in new_out[stage]:
                 assert out[stage][name] == new_out[stage][name], (variant, stage, name)
-        assert {k: v for k, v in tables.items() if k != "nulls"} == {
-            k: v for k, v in new_tables.items() if k != "nulls"
-        }, variant
+        for table in ("events", "files", "rollups"):
+            if tables[table] != new_tables[table]:
+                mine, theirs = tables[table], new_tables[table]
+                if isinstance(mine, list):
+                    only = [r for r in mine if r not in theirs][:3]
+                    other = [r for r in theirs if r not in mine][:3]
+                    raise AssertionError((variant, table, only, other))
+            assert tables[table] == new_tables[table], (variant, table)
     assert 0 < mixed_nulls[0] < mixed_nulls[1]  # both writers took part
 
 
@@ -387,5 +401,7 @@ def test_a_cli_ingest_of_a_corpus_writes_no_path(
     assert out[0] == 0
     from .ingesthelp import scalar
 
-    assert scalar(_private_environment, "SELECT count(*) FROM events WHERE file_path IS NOT NULL") == 0
+    assert (
+        scalar(_private_environment, "SELECT count(*) FROM events WHERE file_path IS NOT NULL") == 0
+    )
     assert scalar(_private_environment, "SELECT count(*) FROM events") == 1

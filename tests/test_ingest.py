@@ -704,7 +704,8 @@ def test_store_size_on_a_scaled_down_synthetic_corpus_stays_bounded(
     gw: TickGateway, tmp_path: Path, _private_environment: Path
 ) -> None:
     # The full measurement is tests/measure_store_size.py (design.md, Live verification); this is
-    # the regression guard: the store holds a few hundred bytes per event, never the lines.
+    # the regression guard: the store holds a few hundred bytes per event, never the lines or the
+    # path.
     from .measure_store_size import write_corpus
 
     corpus = Corpus(_private_environment)
@@ -719,7 +720,9 @@ def test_store_size_on_a_scaled_down_synthetic_corpus_stays_bounded(
     conn.close()
     size = (state_dir_of(_private_environment) / "state.db").stat().st_size
     assert events == 2400
-    assert size / events < 600
+    # Measured 312 bytes per event with the path stored once per file (D30, migration 9100); the
+    # old writer gave about 520 on this corpus, so the bound also guards the path.
+    assert size / events < 400
     assert size < 3 * corpus_bytes
 
 

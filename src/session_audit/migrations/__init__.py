@@ -54,7 +54,6 @@ MIGRATIONS: tuple[Migration, ...] = (
     M4400,
     # #45: 4500
     M4500,
-
     # #91 event path: 9100
     M9100,
 )
