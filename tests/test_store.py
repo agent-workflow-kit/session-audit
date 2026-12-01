@@ -69,7 +69,11 @@ def test_fresh_store_has_the_ledger_meta_and_pragmas(tmp_path: Path) -> None:
         assert conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30_000
         meta = dict(conn.execute("SELECT key, value FROM meta"))
-        assert meta == {"rules_version": 1, "schema_version": MIGRATIONS[-1].number}
+        assert meta == {
+            "rules_version": 1,
+            "event_path": "files",  # migration 9100 (D30)
+            "schema_version": MIGRATIONS[-1].number,
+        }
         row = conn.execute("SELECT number, name, applied_at FROM schema_migrations").fetchone()
         assert row == (800, "initial_schema", 1767225600000)  # the fake clock's epoch, in ms
     assert ledger(directory) == [m.number for m in MIGRATIONS]

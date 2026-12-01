@@ -887,7 +887,9 @@ def test_the_owner_with_more_than_eight_copies_can_depend_on_chunk_boundaries(
         e.write("z", [first, second])
         e.ingest("z", chunk_lines=chunk_lines)
         (file_path, offset, when) = rows(
-            e, "SELECT file_path, line_offset, ts FROM events WHERE counted = 1"
+            e,
+            "SELECT f.path, e.line_offset, e.ts FROM events e JOIN files f ON f.id = e.file_id "
+            "WHERE e.counted = 1",
         )[0]
         assert e.stored() == 8 and len(rows(e, "SELECT 1 FROM events WHERE counted = 1")) == 1
         return (file_path == bytes(e.path("z")), offset, when)

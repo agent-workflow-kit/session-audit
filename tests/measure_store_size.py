@@ -6,8 +6,11 @@ verification: store size). Not part of the default suite; run it by hand:
 With ``--rollup`` it then deletes the corpus, runs the ``ingest`` and ``rollup`` steps that let the
 gate pass, rolls everything up with ``rollup --vacuum`` and adds ``rollup_*`` keys: ``state.db``
 bytes after the vacuum and per rolled event, the rows written and the vacuum's report.
-The scaled-down ``--rollup`` path is exercised by tests/test_measure_rollup_size.py; the real
-measurement is run by hand.
+Since migration 9100 (D30, #91) a new event row holds no transcript path (it is stored once per
+file), so ``db_bytes_per_event`` drops by about the path length plus 7 bytes of row overhead (on
+100 files of 40 lines: about 400 before and 268 after with a short scratch directory, about 470
+and 264 with a 200-byte path). The scaled-down ``--rollup`` path is exercised by
+tests/test_measure_rollup_size.py; the real measurement is run by hand.
 
 It writes a corpus under ``<dir>/home/.claude/projects`` (every id and token count synthetic), runs
 the real ``ingest`` command in process with a private HOME, prints one JSON line (files, lines,
