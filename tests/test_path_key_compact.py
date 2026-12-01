@@ -29,13 +29,8 @@ from .ingesthelp import Corpus, TickGateway, ingest, scalar
 from .pathkeyhelp import record_roots, to_key_row
 from .rollupfix import DAY, T0, A, B, Crash, Fixture, crash_at, make
 from .storehelp import ClockedGateway, ledger, state_path
-from .test_rollup_e2e import (
-    ready,
-    rollup as rollup_cli,
-    snapshot,
-    vanish,
-    wrapped_corpus,
-)
+from .test_rollup_e2e import ready, snapshot, vanish, wrapped_corpus
+from .test_rollup_e2e import rollup as rollup_cli
 
 OLD_REGISTRY = tuple(m for m in MIGRATIONS if m.number != 12700)
 PROGRESS = "dev, inode, size, offset, head_len, head_sha, tail_sha, last_read, skip_to_lf"

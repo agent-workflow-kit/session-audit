@@ -1,8 +1,8 @@
 """The size guard of the rollup (design, Rollup, Tests): a scaled-down corpus rolled up and
-vacuumed stays under 60 bytes per rolled event (schema-dominated at this scale: 44) and every file row of
-the rolled sessions is a path key (D30, #127). The per-event figure at the live shape (about 34
-bytes, 45.2 before the compaction) comes from ``measure_store_size --files 400 --lines 40
---rollup`` by hand, not from this scaled-down guard (the live measurement on a real store is the release gate)."""
+vacuumed stays under 60 bytes per rolled event (schema-dominated at this scale: 44) and every
+file row of the rolled sessions is a path key (D30, #127). The per-event figure at the live shape
+(about 34 bytes, 45.2 before the compaction) is bounded by the second test; the live measurement
+on a real store is the release gate."""
 
 from __future__ import annotations
 
