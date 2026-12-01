@@ -1,7 +1,6 @@
 """The publication rows of ``retro publish`` (interface, Retro publish: Idempotency and
-concurrency, Store; design.md D28, issue #42). This step reads them: ``pair_state`` is the
-read-only form that the dry run and P11 use (the claim, the lease and the final write come with the
-sending step).
+concurrency, Store; design.md D28, issue #42). ``pair_state`` is the read-only form that the dry
+run and P11 use; the claim, the lease and the final write are in this file too.
 
 A row is never trusted: a stored publication that does not fit the layout (a bad id, a state or
 reason outside the closed sets, a hash that is not 64 hex characters, a payload size outside the

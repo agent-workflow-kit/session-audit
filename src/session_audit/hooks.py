@@ -1,4 +1,4 @@
-"""Hooks: the three configured hook lists, their closed payloads and how an entry's result is read
+"""Hooks: the five configured hook lists, their closed payloads and how an entry's result is read
 (interface, Hooks).
 
 ``run_hooks`` runs the entries of one hook in config order (drop-ins appended by the config

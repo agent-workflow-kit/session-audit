@@ -41,7 +41,10 @@ it: the signal handling forwards the received signal once, to the exact child.
 Every child, from ``run``, ``run_hook`` or ``spawn``, starts with SIGHUP, SIGINT and SIGTERM at
 their default disposition: a handler is reset by ``exec`` anyway, and an ignored signal (the tool
 was started with ``nohup`` or from a background job) would otherwise be inherited, so a signal sent
-to the child would do nothing. SIGPIPE is reset by ``subprocess`` (``restore_signals``).
+to the child would do nothing. SIGPIPE is reset by ``subprocess`` (``restore_signals``). No child
+is started with ``preexec_fn`` (unsafe next to the lease renewal thread): when one of the three is
+ignored here the child starts through a small launcher interpreter that resets them and ``exec``s
+the argv (``_popen``).
 """
 
 from __future__ import annotations
@@ -54,6 +57,7 @@ import math
 import os
 import re
 import secrets
+import select
 import selectors
 import signal
 import stat as statmod
@@ -758,17 +762,7 @@ class SystemGateway:
     ) -> ProcessHandle:
         data = _check_call(argv, timeout, stdin, env, stdout_limit, kill_grace, False)
         try:
-            popen = subprocess.Popen(
-                list(argv),
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=None if env is None else dict(env),
-                cwd=cwd,
-                process_group=0,
-                close_fds=True,
-                preexec_fn=_spawn_preexec(),
-            )
+            popen = _popen(argv, stdin is not None, env, cwd, None)
         except OSError as exc:
             failed = CallResult(
                 CallStatus.SPAWN_FAILED,
@@ -828,18 +822,7 @@ class SystemGateway:
                 stdin_complete=not data,
             )
         try:
-            popen = subprocess.Popen(
-                list(argv),
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=None if env is None else dict(env),
-                cwd=cwd,
-                process_group=0,  # the child leads its own process group (pgid == pid)
-                close_fds=True,
-                preexec_fn=_spawn_preexec(),
-                umask=-1 if umask is None else umask,  # set in the child only, thread-safe
-            )
+            popen = _popen(argv, stdin is not None, env, cwd, umask)
         except OSError as exc:
             return CallResult(
                 CallStatus.SPAWN_FAILED,
@@ -1584,23 +1567,189 @@ def _parse_ps_start(text: str) -> str | None:
     return " ".join(parts[1].split())
 
 
-def _reset_terminal_signals() -> None:
-    """``preexec_fn`` of a child (runs after the fork, before the exec): the three terminal signals
-    back to their default. Only signal.signal, no allocation worth the name."""
-    for sig in _TERMINAL_SIGNALS:
+# The program of the launcher a child goes through when SIGHUP, SIGINT or SIGTERM is ignored in
+# this process (``nohup``, a background job): it resets the three to their default and then
+# ``exec``s the real argv, so the child keeps its pid and its process group. A constant: no
+# untrusted text is ever put into it, the argv travels only as separate arguments. Its arguments
+# are the write end of a pipe (``argv[1]``, made close-on-exec by the launcher), ``1`` or ``0``
+# (``argv[2]``: whether ``LC_CTYPE`` is in the child's environment), the value of ``LC_CTYPE``
+# (``argv[3]``, empty when absent) and then the child's argv. The launcher interpreter coerces the
+# C locale (PEP 538) and may rewrite ``LC_CTYPE`` (also a value the locale cannot use), so just
+# before the ``exec`` it restores exactly the original: absent is removed, present is set again.
+# Protocol, read by the parent to EOF: the launcher writes ``R`` just before the ``exec`` (a
+# successful ``exec`` then closes the pipe); when anything fails it writes ``F`` and the errno, the
+# message and the file name (one per line, errno 0 for an exception that is not an ``OSError``) and
+# exits 127. The launcher is started with ``-I`` (which also ignores the ``PYTHON*`` variables of
+# the launcher itself, as intended) and ``-S`` (the standard library only, no ``site``).
+_LAUNCHER = (
+    "import os, signal, sys\n"
+    "fd = int(sys.argv[1])\n"
+    "has_ctype = sys.argv[2] == '1'\n"
+    "ctype = sys.argv[3]\n"
+    "argv = sys.argv[4:]\n"
+    "try:\n"
+    "    os.set_inheritable(fd, False)\n"
+    "    for name in ('SIGHUP', 'SIGINT', 'SIGTERM', 'SIGPIPE', 'SIGXFSZ'):\n"
+    "        if hasattr(signal, name):  # the interpreter ignores SIGPIPE and SIGXFSZ itself\n"
+    "            signal.signal(getattr(signal, name), signal.SIG_DFL)\n"
+    "    if has_ctype:  # undo the locale coercion of the launcher interpreter (PEP 538)\n"
+    "        os.environ['LC_CTYPE'] = ctype\n"
+    "    else:\n"
+    "        os.environ.pop('LC_CTYPE', None)\n"
+    "    os.write(fd, b'R')\n"
+    "    os.execvp(argv[0], argv)\n"
+    "except BaseException as exc:\n"
+    "    code = getattr(exc, 'errno', None) if isinstance(exc, OSError) else None\n"
+    "    message = getattr(exc, 'strerror', None) if isinstance(exc, OSError) else None\n"
+    "    text = '\\n'.join((str(code or 0), (message or str(exc)).replace('\\n', ' '), argv[0]))\n"
+    "    try:\n"
+    "        os.write(fd, b'F' + text.encode('utf-8', 'replace'))\n"
+    "    finally:\n"
+    "        os._exit(127)\n"
+)
+
+# How long the parent waits for the launcher to answer (seconds); read at call time.
+_LAUNCHER_TIMEOUT = 60.0
+
+
+def _terminal_signal_ignored() -> bool:
+    return any(signal.getsignal(sig) is signal.SIG_IGN for sig in _TERMINAL_SIGNALS)
+
+
+def _popen(
+    argv: Sequence[str],
+    has_stdin: bool,
+    env: Mapping[str, str] | None,
+    cwd: str | None,
+    umask: int | None,
+) -> subprocess.Popen[Any]:
+    """Start a child in its own process group with the terminal signals at their default.
+
+    No ``preexec_fn``: Python documents it as unsafe in a process with other threads, and the
+    lease renewal runs in one. An ignored signal survives ``exec``, so when one of the three is
+    ignored here (the ``nohup`` case) the child starts through ``_LAUNCHER``, a fresh interpreter
+    that resets them and ``exec``s the argv (protocol in the comment of ``_LAUNCHER``); a handler
+    needs no reset, ``exec`` does it. The parent waits for the launcher's answer at most
+    ``_LAUNCHER_TIMEOUT`` seconds (then the launcher's group is killed and the call fails with
+    ``ETIMEDOUT``). A launcher that fails, dies early or answers nonsense raises an ``OSError``
+    naming ``argv[0]``, never a live handle. ``umask`` is set in the child only
+    (``Popen(umask=)``, thread-safe). Raises ``OSError`` like ``Popen`` when the program cannot be
+    started."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if has_stdin else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": None if env is None else dict(env),
+        "cwd": cwd,
+        "process_group": 0,  # the child leads its own process group (pgid == pid)
+        "close_fds": True,
+        "umask": -1 if umask is None else umask,
+    }
+    if not _terminal_signal_ignored():
+        return subprocess.Popen(list(argv), **kwargs)  # noqa: S603 - an argv, never a shell
+    if not sys.executable:
+        raise OSError("no interpreter to start the child with its signals reset")
+    read_fd, write_fd = os.pipe()
+    try:
+        # Descriptors 0-2 may be closed in this process: keep both ends clear of them, or Popen
+        # would dup2 a standard stream over the pass-through descriptor.
+        read_fd = _move_above_stdio(read_fd)
+    except BaseException:
+        os.close(write_fd)
+        raise
+    try:
+        write_fd = _move_above_stdio(write_fd)
+    except BaseException:
+        os.close(read_fd)
+        raise
+    try:
+        ctype = (os.environ if env is None else env).get("LC_CTYPE")
+        launcher = [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            _LAUNCHER,
+            str(write_fd),
+            "0" if ctype is None else "1",
+            "" if ctype is None else ctype,
+            *argv,
+        ]
         try:
-            signal.signal(sig, signal.SIG_DFL)
-        except (ValueError, OSError):
-            pass
+            popen = subprocess.Popen(launcher, pass_fds=(write_fd,), **kwargs)  # noqa: S603
+        except OSError as exc:
+            if exc.filename == sys.executable and argv:
+                exc.filename = argv[0]
+            raise
+        finally:
+            os.close(write_fd)
+        try:
+            answer = _read_launcher(read_fd, popen)
+        except BaseException:
+            _discard_launcher(popen)
+            raise
+    finally:
+        os.close(read_fd)
+    if answer == b"R":
+        return popen
+    name = argv[0] if argv else None
+    popen.wait()
+    for stream in (popen.stdin, popen.stdout, popen.stderr):
+        if stream is not None:
+            stream.close()
+    if answer is None:
+        raise OSError(errno.ETIMEDOUT, "the launcher did not start the child in time", name)
+    if answer.startswith(b"RF"):  # the launcher said R, then the exec failed
+        answer = answer[1:]
+    if answer.startswith(b"F"):
+        try:
+            code, message, _ = answer[1:].decode("utf-8", "replace").split("\n", 2)
+            failure = OSError(int(code), message, name)
+        except ValueError:
+            failure = OSError(0, "child launcher failed", name)
+        raise failure
+    raise OSError(0, "the launcher interpreter could not start the child", name)
 
 
-def _spawn_preexec() -> Callable[[], None] | None:
-    """The ``preexec_fn`` of a child: the reset of the terminal signals, but only when one of them
-    is ignored in this process (a handler needs no reset: ``exec`` does it). A ``preexec_fn`` is not
-    safe in a process with other threads, so the common case, where it is not needed, avoids it."""
-    if any(signal.getsignal(sig) is signal.SIG_IGN for sig in _TERMINAL_SIGNALS):
-        return _reset_terminal_signals
-    return None
+def _discard_launcher(popen: subprocess.Popen[Any]) -> None:
+    """Kill the launcher's process group, reap the launcher and close its pipes."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(popen.pid, signal.SIGKILL)
+    popen.wait()
+    for stream in (popen.stdin, popen.stdout, popen.stderr):
+        if stream is not None:
+            stream.close()
+
+
+def _move_above_stdio(fd: int) -> int:
+    """``fd`` itself when it is 3 or more, else a close-on-exec duplicate at 3 or more (``fd`` is
+    closed)."""
+    if fd >= 3:
+        return fd
+    try:
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+    finally:
+        os.close(fd)
+
+
+def _read_launcher(read_fd: int, popen: subprocess.Popen[Any]) -> bytes | None:
+    """Everything the launcher wrote, read to EOF; None when ``_LAUNCHER_TIMEOUT`` ran out (the
+    launcher's group is then killed)."""
+    deadline = time.monotonic() + _LAUNCHER_TIMEOUT
+    chunks: list[bytes] = []
+    # poll, not select: select() raises ValueError for a descriptor of FD_SETSIZE (1024) or more.
+    poller = select.poll()
+    poller.register(read_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not poller.poll(math.ceil(remaining * 1000)):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(popen.pid, signal.SIGKILL)
+            return None
+        data = os.read(read_fd, 4096)
+        if not data:
+            return b"".join(chunks)
+        chunks.append(data)
 
 
 def _signal_group(pgid: int, sig: int) -> None:

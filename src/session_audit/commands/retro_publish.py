@@ -49,8 +49,7 @@ from ..sessionquery import read_store
 
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
-# Hook ids and ``--decision-id`` values together are at most 32 (interface, ``retro publish``);
-# the hooks of a later step add theirs to these.
+# Hook ids and ``--decision-id`` values together are at most 32 (interface, ``retro publish``).
 MAX_DECISION_IDS = 32
 
 
