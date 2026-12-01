@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol
 
-from . import errors
+from . import errors, pathkey
 from .gateway import DirHandle, Gateway
 from .textsafe import fix_surrogates, sanitize
 
@@ -734,7 +734,12 @@ def store_closed(store: _HasConn) -> Callable[[str, bytes], bool]:
 
     def closed(session_id: str, path: bytes) -> bool:
         conn = store.conn
-        if conn.execute("SELECT 1 FROM files WHERE path = ?", (path,)).fetchone() is not None:
+        # Key-aware: the row may be stored under the key of the path (D30), and a restore that was
+        # skipped must still count the file as known.
+        known = conn.execute(
+            "SELECT 1 FROM files WHERE path IN (?, ?) LIMIT 1", pathkey.lookup_paths(path)
+        ).fetchone()
+        if known is not None:
             return False
         row = conn.execute(
             "SELECT rolled_at FROM sessions WHERE session_id = ?", (session_id,)

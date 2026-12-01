@@ -44,7 +44,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .. import args as a
-from .. import errors, harness, hooks, records
+from .. import errors, harness, hooks, pathkey, records
 from ..command import Command, Context
 from ..csversion import Presence, check_version
 from ..eventstore import FileResult, WriteGuard, read_file
@@ -402,8 +402,9 @@ def _probably_unchanged(
     if conn is None or rebuild:
         return False
     row = conn.execute(
-        "SELECT dev, inode, offset, rules_version, rereading FROM files WHERE path = ?",
-        (candidate.path,),
+        "SELECT dev, inode, offset, rules_version, rereading FROM files WHERE path IN (?, ?) "
+        "ORDER BY path DESC LIMIT 1",  # a pathed row wins over a key row
+        pathkey.lookup_paths(candidate.path),
     ).fetchone()
     return (
         row is not None
@@ -441,6 +442,7 @@ def scan(
     known: dict[str, bool] = {}
     touched: set[str] = set()
     rollups_table = conn is not None and has_rollups(conn)
+    unmatched = False
     for index, candidate in enumerate(ordered):
         if gateway.monotonic() >= deadline:
             for rest in ordered[index:]:
@@ -455,6 +457,15 @@ def scan(
             continue
         try:
             previous = load_progress(conn, candidate.path) if conn is not None else None
+            if (
+                previous is None
+                and conn is not None
+                and pathkey.key_row_exists(conn, candidate.path)
+            ):
+                # Known only by its key (a restore was skipped): reading it as new would insert its
+                # events beside the stored buckets. A per-file error: counted, retried next run.
+                unmatched = _unmatched(discovery, tally, unmatched)
+                continue
             rolled = (
                 rollups_table
                 and previous is not None
@@ -483,7 +494,11 @@ def scan(
             session = candidate.session_id
             known.setdefault(session, _session_known(conn, session))
             meta = reader.agent_meta(discovery, candidate) if candidate.kind != "main" else None
-            outcome = reader.read(opened, previous, probe, meta)
+            try:
+                outcome = reader.read(opened, previous, probe, meta)
+            except pathkey.KeyRowNotRestored:
+                unmatched = _unmatched(discovery, tally, unmatched)
+                continue
         finally:
             opened.close()
         touched.add(session)
@@ -510,6 +525,16 @@ def scan(
     tally.sessions_updated = sum(1 for s in touched if known[s])
     tally.warnings.extend(_discovery_warnings(discovery))
     return tally
+
+
+def _unmatched(discovery: Discovery, tally: Tally, warned: bool) -> bool:
+    """A listed file known only by its path key: counted as ``files.unsafe`` (like any listed file
+    that cannot be read, and it keeps the run from being a clean full ingest) with one fixed
+    warning per run. Returns the new "warned" flag."""
+    discovery.stats.unsafe += 1
+    if not warned:
+        tally.warnings.append("path_key_unmatched")
+    return True
 
 
 def _discovery_warnings(discovery: Discovery) -> list[str]:
@@ -564,29 +589,6 @@ def is_clean_full(args: argparse.Namespace, tally: Tally, discovery: Discovery) 
         and discovery.stats.unsafe == 0
         and not discovery.warnings
     )
-
-
-def clear_gone_marks(
-    store: Store, lease: WriteGuard, listed: list[Candidate], chunk: int = 500
-) -> None:
-    """Every file this run listed is present: clear its ``files.gone_seq`` even when it is
-    unchanged, so a file that came back and is deleted again is marked again with a newer counter
-    (design, Rollup, the gate). Only marked rows are written, in short transactions."""
-    if not listed:
-        return
-    present = {c.path for c in listed}
-    marked = [
-        bytes(r[0])
-        for r in store.conn.execute("SELECT path FROM files WHERE gone_seq IS NOT NULL")
-        if bytes(r[0]) in present
-    ]
-    for start in range(0, len(marked), chunk):
-        part = marked[start : start + chunk]
-        with store.transaction() as conn:
-            lease.check_still_holder(conn)
-            conn.executemany(
-                "UPDATE files SET gone_seq = NULL WHERE path = ?", [(p,) for p in part]
-            )
 
 
 def record_success(
@@ -738,7 +740,9 @@ def run_dry(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         with discovery:
             rules = current_rules_version(conn) if conn is not None else FRESH_RULES_VERSION
             since = _since_ns(ctx, args)
-            ordered, left_out = plan(discovery, conn, rules, since)
+            listed: list[Candidate] = []
+            ordered, left_out = plan(discovery, conn, rules, since, None, listed)
+            restored = pathkey.restore_snapshot(conn, listed) if conn is not None else None
             tally = scan(
                 ctx,
                 args,
@@ -754,6 +758,8 @@ def run_dry(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     finally:
         if conn is not None:
             conn.close()
+    if restored is not None:
+        tally.warnings.extend(restored.warnings)
     return build_report(tally, dry_run=True, record_counts=_not_run(ctx))
 
 
@@ -795,14 +801,23 @@ def _snapshot(source: ReadConnection | None) -> sqlite3.Connection | None:
             ).fetchone()
             is not None
         )
-        mem.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, rolled_at INTEGER)")
+        mem.execute(
+            "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, rolled_at INTEGER, "
+            "main_file_id INTEGER)"
+        )
         mem.executemany(
-            "INSERT INTO sessions VALUES (?, ?)",
+            "INSERT INTO sessions VALUES (?, ?, ?)",
             source.execute(
-                "SELECT session_id, rolled_at FROM sessions"
+                "SELECT session_id, rolled_at, main_file_id FROM sessions"
                 if has_rolled_at
-                else "SELECT session_id, NULL FROM sessions"
+                else "SELECT session_id, NULL, main_file_id FROM sessions"
             ),
+        )
+        # ``session_of_file`` (the restore guard) also reads which file each agent has.
+        mem.execute("CREATE TABLE agents (session_id TEXT, file_id INTEGER)")
+        mem.executemany(
+            "INSERT INTO agents VALUES (?, ?)",
+            source.execute("SELECT session_id, file_id FROM agents"),
         )
         mem.execute("CREATE TABLE rollups (session_id TEXT, file_id INTEGER)")
         mem.execute("CREATE INDEX rollups_session_file ON rollups (session_id, file_id)")
@@ -972,7 +987,9 @@ def _locked(
     rules = current_rules_version(conn)
     listed: list[Candidate] = []
     ordered, left_out = plan(discovery, conn, rules, since, only, listed)
-    clear_gone_marks(store, lease, listed)
+    # One step matches every listed file by path or key, gives a key row its path back and clears
+    # the gone marks; before scan, _rereading, mark_for_rebuild and every other lookup by path.
+    restored = pathkey.restore_listed(store, lease, listed)
     if args.rebuild:
         mark_for_rebuild(store, lease, ordered)
         ordered, left_out = stale_first(ordered, stale_rules_paths(conn, rules)), left_out
@@ -992,6 +1009,7 @@ def _locked(
         left_out=left_out,
     )
     lease.raise_if_lost()
+    tally.warnings.extend(restored.warnings)
     if use is not None:
         tally.warnings.extend(use.warnings)
         if use.command is not None:
@@ -1079,9 +1097,12 @@ def run_files_memory(
     args = argparse.Namespace(rebuild=False, path=None, session="files", since=None, dry_run=False)
     conn = store.conn
     rules = current_rules_version(conn)
-    ordered, left_out = plan(discovery, conn, rules, None, session_ids)
+    listed: list[Candidate] = []
+    ordered, left_out = plan(discovery, conn, rules, None, session_ids, listed)
+    lease = _NoLease()
+    pathkey.restore_listed(store, lease, listed, clear_marks=False)
     file_budget = ctx.settings.ingest.file_budget
-    live = _Live(store, _NoLease(), rules, file_budget, deadline)
+    live = _Live(store, lease, rules, file_budget, deadline)
     tally = scan(
         ctx,
         args,

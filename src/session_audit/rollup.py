@@ -36,8 +36,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
+from . import errors, pathkey
 from .eventstore import DELETE_BATCH, WriteGuard, ensure_margin
 from .gateway import Gateway
+from .reader import SCAN_CAP, open_discovery
 from .retention import MARKER, epoch_ms, expired_sessions, ms, parse_marker
 from .store import ReadConnection, Store, has_rollups, read_consistent
 
@@ -132,6 +134,15 @@ class Counts:
 # --- the files on disk ---------------------------------------------------------------------------
 
 
+class KeyTarget(NamedTuple):
+    """A key row the gate must judge: the key, the session it belongs to and that session's project
+    directory name (as stored). A key cannot be ``lstat``-ed."""
+
+    key: bytes
+    session_id: str
+    project_dir: str
+
+
 class Presence:
     """Is a stored transcript path gone from disk? Only ``Gateway.path_absent`` says yes, and only
     for a path below a transcript root that lists at least one project directory: a root that does
@@ -139,9 +150,11 @@ class Presence:
     every file below it present, and so does a path below no configured root. The roots are looked
     at again by ``refresh`` before every gate decision, outside any transaction."""
 
-    def __init__(self, gateway: Gateway, roots: Sequence[str]) -> None:
+    def __init__(self, gateway: Gateway, roots: Sequence[str], scan_cap: int = SCAN_CAP) -> None:
         self._gateway = gateway
         self._roots = tuple(roots)
+        self._scan_cap = scan_cap
+        self._key_memo: dict[bytes, bool] = {}
         self._bases: list[tuple[bytes, bool]] = []  # (root path with a trailing slash, populated)
         self._memo: dict[bytes, bool] | None = None  # set by ``freeze``: a dry run's answers
 
@@ -166,9 +179,61 @@ class Presence:
         self._bases = bases
 
     def absent(self, path: bytes) -> bool:
+        if pathkey.is_key(path):
+            return False  # a key is never looked up (lstat of a NUL path raises): see key_absent
         if self._memo is not None:
             return self._memo.get(path, False)
         return self._lookup(path)
+
+    def key_absent(self, target: KeyTarget) -> bool:
+        """Whether the file a key row stands for is gone from disk. The key has no path to
+        ``lstat``, so the project directory of its session is walked with the reader's own
+        discovery (the same caps and safety as ``ingest``) and ``key(candidate.path)`` of the
+        session's files are compared. Only a clean walk of every configured root that finds no
+        match says absent; every doubt is present."""
+        if self._memo is not None:
+            return self._key_memo.get(target.key, False)
+        return self._walk_absent(target)
+
+    def _walk_absent(self, target: KeyTarget) -> bool:
+        # Every configured root must be usable and populated (an unmounted root lists nothing),
+        # and a key belongs to no root, so there is no "under no configured root" case.
+        if not self._roots or not self._bases or not all(pop for _, pop in self._bases):
+            return False
+        name = target.project_dir
+        if not name or "/" in name or "\0" in name or name in (".", "..") or "\ufffd" in name:
+            return False  # does not name one real directory (a lossy or hostile stored name)
+        try:
+            paths = [os.path.join(os.fsdecode(root), name) for root in self._roots]
+            discovery = open_discovery(
+                self._gateway,
+                self._roots,
+                excluded=lambda _name: False,
+                pruned_at=lambda _id: None,
+                paths=paths,
+                scan_cap=self._scan_cap,
+            )
+        except (errors.CliError, OSError, ValueError, UnicodeError):
+            return False  # a root that does not open, or a symlinked or escaping component
+        try:
+            with discovery:
+                found = list(discovery.candidates())
+                stats = discovery.stats
+                clean = (
+                    not discovery.warnings
+                    and not discovery.unusable_roots
+                    and stats.unsafe == 0
+                    and stats.vanished == 0
+                    and stats.unreadable_dirs == 0
+                    and not stats.capped_roots
+                )
+        except (OSError, ValueError):
+            return False
+        if not clean:
+            return False
+        return not any(
+            c.session_id == target.session_id and pathkey.key(c.path) == target.key for c in found
+        )
 
     def _lookup(self, path: bytes) -> bool:
         best: tuple[int, bool] | None = None
@@ -179,11 +244,13 @@ class Presence:
             return False
         return self._gateway.path_absent(path)
 
-    def freeze(self, paths: Sequence[bytes]) -> None:
-        """Look every path up now and answer from these results from then on (``refresh`` does
-        nothing): the dry run makes all its file-system calls before its read transaction."""
+    def freeze(self, paths: Sequence[bytes], keys: Sequence[KeyTarget] = ()) -> None:
+        """Look every path (and walk for every key row) now and answer from these results from
+        then on (``refresh`` does nothing): the dry run makes all its file-system calls before its
+        read transaction."""
         self.refresh()
-        answers = {path: self._lookup(path) for path in paths}
+        answers = {path: self._lookup(path) for path in paths if not pathkey.is_key(path)}
+        self._key_memo = {t.key: self._walk_absent(t) for t in keys}
         self._memo = answers
 
 
@@ -280,16 +347,30 @@ def row_reason(rows: Sequence[FileRow], wanted: int, clean: int) -> str | None:
     return None
 
 
+def session_project_dir(conn: sqlite3.Connection, session_id: str) -> str:
+    row = conn.execute(
+        "SELECT project_dir FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    return row[0] if row is not None and isinstance(row[0], str) else ""
+
+
 def candidate_paths(
     conn: sqlite3.Connection, cutoff_ms: int, not_before_ms: int | None = None
-) -> list[bytes]:
-    """Every stored path of every candidate session (the dry run looks them up first)."""
+) -> tuple[list[bytes], list[KeyTarget]]:
+    """Every stored path of every candidate session and every key row to walk for (the dry run
+    looks them up first)."""
     modern = has_rollups(conn)
     paths: set[bytes] = set()
+    keys: dict[bytes, KeyTarget] = {}
     for session_id in _candidates(conn, cutoff_ms, not_before_ms):
         ids = sorted(session_file_ids(conn, session_id, modern))
-        paths.update(r.path for r in file_rows(conn, ids, modern))
-    return sorted(paths)
+        project = session_project_dir(conn, session_id)
+        for r in file_rows(conn, ids, modern):
+            if pathkey.is_key(r.path):
+                keys[r.path] = KeyTarget(r.path, session_id, project)
+            else:
+                paths.add(r.path)
+    return sorted(paths), list(keys.values())
 
 
 def _candidates(
@@ -621,7 +702,16 @@ class Pass:
             return "present"
         if any(r.rereading for r in rows):
             return "rereading"
-        present = [r for r in rows if not self.presence.absent(r.path)]
+        project: str | None = None
+        present = []
+        for r in rows:
+            if pathkey.is_key(r.path):
+                if project is None:
+                    project = session_project_dir(self.conn, session_id)
+                if not self.presence.key_absent(KeyTarget(r.path, session_id, project)):
+                    present.append(r)
+            elif not self.presence.absent(r.path):
+                present.append(r)
         if present:
             self._write_marks([r.id for r in present if r.gone_seq is not None], None)
             return "present"
@@ -890,13 +980,13 @@ def plan_pass(
     is taken, and every ``lstat`` and root listing happens before the read transaction that
     classifies (a first read finds the paths to look at)."""
     cutoff_ms = epoch_ms(gateway.now() if now is None else now) - ms(after)
-    paths = read_consistent(
+    paths, keys = read_consistent(
         gateway,
         directory,
-        lambda conn: [] if conn is None else candidate_paths(conn, cutoff_ms, not_before_ms),
+        lambda conn: ([], []) if conn is None else candidate_paths(conn, cutoff_ms, not_before_ms),
     )
     presence = Presence(gateway, roots)
-    presence.freeze(paths)
+    presence.freeze(paths, keys)
     deadline = gateway.monotonic() + budget.total_seconds()
 
     def classify(conn: ReadConnection | None) -> Counts:
