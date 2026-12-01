@@ -3,6 +3,7 @@ root fence. Stores are built directly (fast); the end-to-end round trip uses the
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -217,10 +218,12 @@ def test_a_dry_run_writes_nothing_and_reports_the_same_counts(fx: Fixture) -> No
 # --- crash safety ---------------------------------------------------------------------------------
 
 
-def uncompacted_rolled(fx: Fixture, monkeypatch: pytest.MonkeyPatch, sessions: int = 3) -> None:
+def uncompacted_rolled(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch, sessions: int = 3, agents: int = 2
+) -> None:
     """Sessions rolled by an older release: the pass runs with compaction switched off."""
     for i in range(sessions):
-        seed(fx, f"{i + 1:08x}-aaaa-4aaa-8aaa-aaaaaaaaaaaa", first=1 + i * 10, agents=2, n=4)
+        seed(fx, f"{i + 1:08x}-aaaa-4aaa-8aaa-aaaaaaaaaaaa", first=1 + i * 10, agents=agents, n=4)
     with monkeypatch.context() as m:
         m.setattr(pathcompact, "compact_files", lambda *a, **k: 0)
         m.setattr(pathcompact, "catch_up", lambda *a, **k: 0)
@@ -228,18 +231,28 @@ def uncompacted_rolled(fx: Fixture, monkeypatch: pytest.MonkeyPatch, sessions: i
     assert key_ids(fx) == [] and fx.conn.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
 
 
-def catch_up(fx: Fixture, **kw: int) -> int:
-    presence = rollup.Presence(fx.env.gateway, [str(fx.root)])
+def catch_up_with(fx: Fixture, roots: list[str], **kw: int) -> int:
+    presence = rollup.Presence(fx.env.gateway, roots)
     presence.refresh()
     return pathcompact.catch_up(
         fx.env.store,
         fx.env.lease,
-        presence.root_of,
+        presence.roots_of,
+        presence.absent,
         presence.root_digests(),
         lambda conn, sid: rollup.session_file_ids(conn, sid, True),
         late=lambda: False,
         **kw,
     )
+
+
+def catch_up(fx: Fixture, **kw: int) -> int:
+    return catch_up_with(fx, [str(fx.root)], **kw)
+
+
+def cursor_of(fx: Fixture) -> object:
+    row = fx.conn.execute("SELECT value FROM meta WHERE key = 'path_key_cursor'").fetchone()
+    return None if row is None else row[0]
 
 
 def test_the_catch_up_compacts_earlier_rolled_sessions_in_bounded_resumable_steps(
@@ -261,15 +274,6 @@ def test_the_catch_up_compacts_earlier_rolled_sessions_in_bounded_resumable_step
         "",
     )  # a finished cycle starts over
     assert catch_up(fx) == 0  # nothing left; idempotent
-
-
-def test_a_real_pass_runs_the_catch_up_and_a_budget_stop_resumes(
-    fx: Fixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    uncompacted_rolled(fx, monkeypatch)
-    totals = fx.totals()
-    fx.run()
-    assert len(key_ids(fx)) == 9 and fx.totals() == totals
 
 
 def test_a_crash_at_every_boundary_of_the_catch_up_leaves_a_consistent_rerunnable_store(
@@ -367,13 +371,12 @@ def test_a_root_change_after_compaction_keeps_the_key_rows_present(
     fx: Fixture, tmp_path: Path, roots: str, rolls: bool
 ) -> None:
     other = populated(tmp_path / "other")
-    link = tmp_path / "link"
-    link.symlink_to(fx.root)
+    detour = f"{fx.root}/proj/.."  # the same real directory, spelled through a `..` detour
     configured = {
         "same": [str(fx.root), other],
         "added": [str(fx.root), other, populated(tmp_path / "third")],
         "removed": [other],
-        "respelled": [str(link), other],
+        "respelled": [detour, other],
         "replaced": [populated(tmp_path / "fourth"), other],
     }[roots]
     seed(fx)
@@ -399,19 +402,6 @@ def test_a_blocked_fence_compacts_nothing_new(fx: Fixture, tmp_path: Path) -> No
     fx.conn.execute("DELETE FROM events WHERE session_id = ?", (B,))
     assert catch_up_with(fx, [other]) == 0
     assert not any(is_key(rows(fx)[f][0]) for f in second)  # type: ignore[arg-type]
-
-
-def catch_up_with(fx: Fixture, roots: list[str]) -> int:
-    presence = rollup.Presence(fx.env.gateway, roots)
-    presence.refresh()
-    return pathcompact.catch_up(
-        fx.env.store,
-        fx.env.lease,
-        presence.root_of,
-        presence.root_digests(),
-        lambda conn, sid: rollup.session_file_ids(conn, sid, True),
-        late=lambda: False,
-    )
 
 
 def test_the_record_grows_with_a_new_root_and_restarts_when_no_key_row_is_left(
@@ -466,6 +456,212 @@ def test_a_hand_made_key_row_under_a_matching_record_is_judged_absent(fx: Fixtur
         to_key_row(fx.conn, fid, gone=1)
     record_roots(fx.conn, str(fx.root))
     assert fx.run().rolled == 1
+
+
+# --- root attribution (R1, R2) --------------------------------------------------------------------
+
+
+def test_a_file_under_nested_roots_records_every_root_and_dropping_the_outer_one_blocks_the_keys(
+    fx: Fixture,
+) -> None:
+    inner = fx.root / "proj"  # listed by the outer root as a project directory, by itself as a root
+    (inner / "sub").mkdir()
+    both = [str(fx.root), str(inner)]
+    presence = rollup.Presence(fx.env.gateway, both)
+    presence.refresh()
+    assert presence.roots_of(bytes(inner / "1.jsonl")) == both
+    seed(fx)
+    assert run_with(fx, both).rolled == 1
+    assert len(key_ids(fx)) == 2 and recorded(fx) == pathcompact.root_digests(both)
+    reopen(fx)
+    out = run_with(fx, [str(inner)])  # the outer root alone would never list the file
+    assert out.rolled == 0 and out.waiting["present"] == 1 and len(key_ids(fx)) == 2
+
+
+def test_a_root_configured_as_a_symlink_never_compacts_files_stored_under_its_target(
+    fx: Fixture, tmp_path: Path
+) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(fx.root)
+    presence = rollup.Presence(fx.env.gateway, [str(link)])
+    presence.refresh()
+    assert presence.roots_of(bytes(fx.root / "proj" / "1.jsonl")) == []  # the resolved spelling
+    assert presence.roots_of(bytes(link / "proj" / "1.jsonl")) == [str(link)]
+    ids = seed(fx)
+    before = rows(fx)
+    run_with(fx, [str(link)])
+    assert key_ids(fx) == [] and recorded(fx) == frozenset()
+    assert {i: rows(fx)[i][0] for i in ids} == {i: before[i][0] for i in ids}
+
+
+# --- the catch-up: collisions, the disk, the read-only step (R3, R4, R10) ---------------------
+
+
+def test_a_key_collision_skips_its_session_and_the_pass_goes_on(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch, sessions=2, agents=0)  # files 1 and 11, one per session
+    clash = key(bytes(fx.files[1]))
+    fx.conn.execute(
+        "INSERT INTO files (id, path, dev, inode, gone_seq) VALUES (99, ?, 0, 0, 1)", (clash,)
+    )
+    record_roots(fx.conn, str(fx.root))
+    assert catch_up(fx, chunk=1, transactions=1) == 0  # the first session's only file is refused
+    assert cursor_of(fx) == "00000001-aaaa-4aaa-8aaa-aaaaaaaaaaaa"  # the cursor passed it
+    assert catch_up(fx, chunk=1, transactions=1) == 1  # and the next session is compacted
+    assert key_ids(fx) == [11, 99] and rows(fx)[1][0] == bytes(fx.files[1])
+
+
+def test_a_record_too_large_for_meta_stops_the_catch_up(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch, sessions=2, agents=0)
+    monkeypatch.setattr(pathcompact, "_RECORD_MAX", 5)
+    with crash_at(fx, None) as count:
+        assert catch_up(fx) == 0
+    assert count[0] == 1 and key_ids(fx) == [] and cursor_of(fx) in (None, "")
+
+
+def test_the_catch_up_leaves_a_file_that_is_back_on_disk(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch, sessions=2, agents=0)
+    before = rows(fx)
+    fx.files[1].write_bytes(b"{}\n")  # restored, not ingested yet: gone_seq is still set
+    assert catch_up(fx) == 1
+    assert key_ids(fx) == [11] and rows(fx)[1] == before[1]
+    fx.files[1].unlink()
+    assert catch_up(fx) == 1 and key_ids(fx) == [1, 11]
+
+
+def test_a_catch_up_pass_over_restored_files_leaves_the_next_ingest_nothing_to_reread(
+    gw: TickGateway,
+    corpus: Corpus,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    _private_environment: Path,
+) -> None:
+    home = _private_environment
+    files = wrapped_corpus(corpus)
+    data = {p: p.read_bytes() for p in files}
+    ingest(capsys, gw)
+    vanish(files)
+    ingest(capsys, gw)
+    rollup_cli(gw, capsys)  # the marks
+    ingest(capsys, gw)
+    with monkeypatch.context() as m:  # rolled by an older release: no key anywhere
+        m.setattr(pathcompact, "compact_files", lambda *a, **k: 0)
+        m.setattr(pathcompact, "catch_up", lambda *a, **k: 0)
+        assert rollup_cli(gw, capsys)["sessions"]["rolled"] == 2
+    rollups = scalar(home, "SELECT COUNT(*) FROM rollups")
+    for path, content in data.items():  # every transcript is back, not yet ingested
+        path.write_bytes(content)
+    rollup_cli(gw, capsys)  # the catch-up looks at rows whose gone_seq is stale
+    assert scalar(home, f"SELECT COUNT(*) FROM files WHERE {KEY_ROWS_SQL}") == 0
+    assert scalar(home, "SELECT COUNT(*) FROM rollups") == rollups
+
+
+def test_a_pass_that_has_nothing_to_compact_opens_no_write_transaction(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch, sessions=1)
+    fx.conn.execute("UPDATE files SET path = ? WHERE id = 2", (b"/elsewhere/x.jsonl",))
+    fx.run()  # compacts the two others and ends the cycle (the cursor is the empty string)
+    assert key_ids(fx) == [1, 3] and cursor_of(fx) in (None, "")
+    with crash_at(fx, None) as count:
+        assert fx.run().rolled == 0
+    assert count[0] == 0  # a row that cannot be compacted costs no transaction
+
+
+def test_a_cursor_that_must_move_costs_one_transaction(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch, sessions=2, agents=0)
+    fx.conn.execute("UPDATE files SET path = '/elsewhere/' || id")
+    monkeypatch.setattr(pathcompact, "SESSIONS", 1)
+    with crash_at(fx, None) as count:
+        assert catch_up(fx, transactions=1) == 0  # session one: nothing, but the cursor moves
+    assert count[0] == 1 and cursor_of(fx) == "00000001-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+
+# --- the bounds of a pass (R5) and the roll's own compaction (R6, R7) --------------------------
+
+
+def test_the_bounds_of_a_pass_are_pinned(fx: Fixture) -> None:
+    assert (pathcompact.CHUNK, pathcompact.TRANSACTIONS, pathcompact.SESSIONS) == (500, 20, 100)
+
+
+def test_a_real_pass_compacts_at_most_chunk_files_per_transaction_and_transactions_per_pass(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch)  # 9 files in 3 sessions
+    monkeypatch.setattr(pathcompact, "CHUNK", 3)
+    monkeypatch.setattr(pathcompact, "TRANSACTIONS", 2)
+    seen: list[int] = []
+    for _ in range(2):
+        with crash_at(fx, None) as count:
+            fx.run()
+        assert count[0] <= 2
+        seen.append(len(key_ids(fx)))
+    assert seen == [6, 9]  # three files per transaction, two transactions per pass
+    with crash_at(fx, None) as count:
+        fx.run()
+    assert count[0] <= 2 and len(key_ids(fx)) == 9
+
+
+def test_a_transaction_looks_at_sessions_in_windows_of_sessions(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch)
+    monkeypatch.setattr(pathcompact, "SESSIONS", 1)
+    assert catch_up(fx, transactions=1) == 3  # one session of three, though 500 files fit
+    assert len(key_ids(fx)) == 3
+
+
+def test_the_roll_compacts_in_its_own_transaction_without_the_catch_up(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = seed(fx)
+    monkeypatch.setattr(pathcompact, "catch_up", lambda *a, **k: 0)
+    assert fx.run().rolled == 1
+    assert key_ids(fx) == ids  # every file row is a key in the commit that sets rolled_at
+    assert recorded(fx) == pathcompact.root_digests([str(fx.root)])
+    assert fx.conn.execute("SELECT rolled_at FROM sessions").fetchone()[0] is not None
+
+
+def test_a_budget_stop_ends_the_catch_up_and_the_next_pass_resumes(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch)
+    totals = fx.totals()
+    monkeypatch.setattr(pathcompact, "CHUNK", 3)
+    store = fx.env.store
+    real = store.transaction
+    clock = fx.env.gateway.clock
+
+    @contextlib.contextmanager
+    def spending() -> Iterator[sqlite3.Connection]:
+        with real() as conn:
+            yield conn
+        clock.advance(1000)  # the budget is gone once the first transaction commits
+
+    store.transaction = spending  # type: ignore[method-assign]
+    try:
+        fx.run()
+    finally:
+        store.transaction = real  # type: ignore[method-assign]
+    assert len(key_ids(fx)) == 3 and cursor_of(fx)  # a partial result and a cursor
+    fx.run()
+    assert len(key_ids(fx)) == 9 and fx.totals() == totals
+
+
+def test_a_pass_with_no_budget_left_does_not_start_the_catch_up(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uncompacted_rolled(fx, monkeypatch, sessions=1)
+    with crash_at(fx, None) as count:
+        fx.run(budget=timedelta(0))
+    assert count[0] == 0 and key_ids(fx) == []
 
 
 # --- end to end -----------------------------------------------------------------------------------

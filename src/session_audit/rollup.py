@@ -154,7 +154,7 @@ class Presence:
         self._scan_cap = scan_cap
         self._key_memo: dict[bytes, bool] = {}
         self._bases: list[tuple[bytes, bool]] = []  # (root path with a trailing slash, populated)
-        self._owners: list[tuple[bytes, str]] = []  # (root path, the configured root it names)
+        self._owners: list[tuple[bytes, str]] = []  # (configured spelling, trimmed; the root)
         self._memo: dict[bytes, bool] | None = None  # set by ``freeze``: a dry run's answers
         self._walk_done = False
         self._walk_keys: frozenset[bytes] | None = None
@@ -178,18 +178,19 @@ class Presence:
                 finally:
                     handle.close()
             bases.extend((name, populated) for name in names if name)
-            owners.extend((name, root) for name in names if name)
+            owner = _trim(os.fsencode(root))  # the configured spelling only, never the resolved one
+            if owner:
+                owners.append((owner, root))
         self._bases = bases
         self._owners = owners
 
-    def root_of(self, path: bytes) -> str | None:
-        """The configured root a stored path lies under (the longest match), or None: only such a
-        file may be compacted to a key (pathcompact, the root fence). Needs ``refresh``."""
-        best: tuple[int, str] | None = None
-        for base, root in self._owners:
-            if path.startswith(base + b"/") and (best is None or len(base) > best[0]):
-                best = (len(base), root)
-        return None if best is None else best[1]
+    def roots_of(self, path: bytes) -> list[str]:
+        """Every configured root whose configured spelling (trailing slashes trimmed) is a path
+        prefix of a stored path, never the resolved spelling: only a file under at least one may
+        be compacted to a key (pathcompact, the root fence), and all of them are recorded, so a
+        root that lists the file differently from a nested one is not forgotten. Needs
+        ``refresh``."""
+        return [root for base, root in self._owners if path.startswith(base + b"/")]
 
     def root_digests(self) -> frozenset[str]:
         return pathcompact.root_digests(self._roots)
@@ -723,7 +724,8 @@ class Pass:
         pathcompact.catch_up(
             self.store,
             self.lease,
-            self.presence.root_of,
+            self.presence.roots_of,
+            self.presence.absent,
             self.presence.root_digests(),
             lambda conn, sid: session_file_ids(conn, sid, modern),
             late=self._late,
@@ -846,7 +848,7 @@ class Pass:
                 )
                 # Its events are gone in this transaction: a file no event names keeps only a key.
                 pathcompact.compact_files(
-                    conn, ids, self.presence.root_of, self.presence.root_digests()
+                    conn, ids, self.presence.roots_of, self.presence.root_digests()
                 )
         self._finish(batch, state, written)
         return "done" if batch.done else "more"

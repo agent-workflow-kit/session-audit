@@ -10,16 +10,20 @@ only if the file does (``pathkey.restore_listed``).
 
 Two writers, both under the ingest lease and both idempotent (one guarded ``UPDATE`` per row):
 ``compact_files`` runs in the transaction that finishes a session's rollup, and ``catch_up`` walks
-the sessions rolled earlier, 500 files per transaction, resumable through ``meta.path_key_cursor``.
+the sessions rolled earlier whose files are still absent from the disk, 500 files per transaction,
+resumable through ``meta.path_key_cursor``; a step reads first and writes only when it has
+something to compact or the cursor moves.
 
 The root fence (a coordinator decision of PR 3). A key has no root: the gate finds the file of a
 key by listing every configured root, so a key whose file lives under a root that was removed or
 respelled in the config would be judged absent and its session rolled for good, while a pathed
 row under an unconfigured root stays present. Therefore:
 
-1. only a file whose path lies under a currently configured root is compacted;
-2. ``meta.path_key_roots`` records, as a JSON list of digests, every configured root a compacted
-   file lay under (``root_digest``: a hash, never the root text);
+1. only a file whose stored path lies under a currently configured root, by the configured
+   spelling (never the resolved one), is compacted;
+2. ``meta.path_key_roots`` records, as a JSON list of digests, every configured root whose
+   configured spelling is a prefix of a compacted file's path, nested roots included
+   (``root_digest``: a hash, never the root text);
 3. ``keys_trusted``: while a key row exists, the gate treats every key row as present unless the
    recorded roots are all still configured (the same spelling) now. An added root is harmless (a
    superset is walked); a removed or respelled one, a missing, empty or unreadable record is not;
@@ -61,7 +65,7 @@ _COMPACT = (
     "AND NOT EXISTS (SELECT 1 FROM files WHERE path = :key)"
 )
 
-RootOf = Callable[[bytes], str | None]
+RootsOf = Callable[[bytes], list[str]]
 
 
 def root_digest(root: str) -> str:
@@ -130,11 +134,15 @@ def _allowed(conn: sqlite3.Connection, current: frozenset[str]) -> frozenset[str
 
 
 def _eligible(
-    conn: sqlite3.Connection, ids: Sequence[int], root_of: RootOf
-) -> list[tuple[int, bytes, str]]:
-    """``(id, path, root)`` of the rows of ``ids`` that may be compacted now: a real path (not a
-    key) under a configured root, last seen absent, not being reread, named by no event."""
-    found: list[tuple[int, bytes, str]] = []
+    conn: sqlite3.Connection,
+    ids: Sequence[int],
+    roots_of: RootsOf,
+    absent: Callable[[bytes], bool] | None = None,
+) -> list[tuple[int, bytes, list[str]]]:
+    """``(id, path, roots)`` of the rows of ``ids`` that may be compacted now: a real path (not a
+    key) under at least one configured root, last seen absent, not being reread, named by no
+    event, and (when ``absent`` is given) still absent from the disk now."""
+    found: list[tuple[int, bytes, list[str]]] = []
     for start in range(0, len(ids), CHUNK):
         part = list(ids[start : start + CHUNK])
         marks = ",".join("?" * len(part))
@@ -145,25 +153,27 @@ def _eligible(
             part,
         ).fetchall()
         for file_id, path in rows:
-            root = root_of(bytes(path))
-            if root is not None:
-                found.append((int(file_id), bytes(path), root))
+            roots = roots_of(bytes(path))
+            if roots and (absent is None or absent(bytes(path))):
+                found.append((int(file_id), bytes(path), roots))
     found.sort()
     return found
 
 
 def _compact(
     conn: sqlite3.Connection,
-    rows: Sequence[tuple[int, bytes, str]],
+    rows: Sequence[tuple[int, bytes, list[str]]],
     base: frozenset[str],
-) -> int:
-    """Compact ``rows`` and extend the record with their roots, in the caller's transaction.
+) -> int | None:
+    """Compact ``rows`` and extend the record with every root each lay under, in the caller's
+    transaction; returns the rows compacted (fewer than ``len(rows)`` when a key collides with
+    another row), or None when the record would not fit in ``meta`` (nothing is compacted).
     The record is written in the same transaction as the first key it covers."""
-    used = {root_digest(root) for _, _, root in rows}
+    used = {root_digest(root) for _, _, roots in rows for root in roots}
     record = sorted(base | used)
     text = json.dumps(record)
     if len(text) > _RECORD_MAX:
-        return 0  # more roots than the record can hold: compact nothing (fail closed)
+        return None  # more roots than the record can hold: compact nothing (fail closed)
     done = 0
     for file_id, path, _ in rows:
         done += conn.execute(
@@ -175,16 +185,16 @@ def _compact(
 
 
 def compact_files(
-    conn: sqlite3.Connection, ids: Sequence[int], root_of: RootOf, current: frozenset[str]
+    conn: sqlite3.Connection, ids: Sequence[int], roots_of: RootsOf, current: frozenset[str]
 ) -> int:
     """Compact the eligible rows among ``ids`` (the files of a session that is rolled up) inside
     the caller's open write transaction (the one that sets ``sessions.rolled_at``, after its
-    events were deleted). Returns the rows compacted."""
+    events were deleted; the gate has just found the files absent). Returns the rows compacted."""
     base = _allowed(conn, current)
     if base is None:
         return 0
-    rows = _eligible(conn, ids, root_of)
-    return _compact(conn, rows, base) if rows else 0
+    rows = _eligible(conn, ids, roots_of)
+    return (_compact(conn, rows, base) or 0) if rows else 0
 
 
 # --- the catch-up -------------------------------------------------------------------------------
@@ -201,41 +211,42 @@ def _write_cursor(conn: sqlite3.Connection, session_id: str) -> None:
     )
 
 
-def _step(
+class _Plan:
+    """What one step found, read without a write transaction."""
+
+    def __init__(self, cursor: str) -> None:
+        self.cursor = cursor
+        self.takes: list[tuple[str, list[tuple[int, bytes, list[str]]]]] = []
+        self.next_cursor = cursor  # where the walk goes next ("" at the end of the sessions)
+        self.finished = False
+
+
+def _plan(
     conn: sqlite3.Connection,
-    root_of: RootOf,
-    current: frozenset[str],
+    roots_of: RootsOf,
+    absent: Callable[[bytes], bool],
     file_ids_of: Callable[[sqlite3.Connection, str], Iterable[int]],
     chunk: int,
-) -> tuple[int, bool] | None:
-    """One transaction of the catch-up: at most ``chunk`` files of the rolled sessions after the
-    cursor. Returns ``(compacted, finished)`` (finished: the walk reached the end and the cursor
-    was reset), or None when the fence forbids compacting (nothing was written)."""
-    base = _allowed(conn, current)
-    if base is None:
-        return None
-    cursor = _cursor(conn)
+) -> _Plan:
+    """The files of the rolled sessions after the cursor that can be compacted now, at most
+    ``chunk`` in all. Reads only (the disk is looked at here, with no write transaction open)."""
+    plan = _Plan(_cursor(conn))
     sessions = [
         str(r[0])
         for r in conn.execute(
             "SELECT session_id FROM sessions WHERE rolled_at IS NOT NULL AND session_id > ? "
             "ORDER BY session_id LIMIT ?",
-            (cursor, SESSIONS),
+            (plan.cursor, SESSIONS),
         )
     ]
     room = chunk
-    compacted = 0
-    last = cursor
+    last = plan.cursor
     reached_end = len(sessions) < SESSIONS
     for session_id in sessions:
-        eligible = _eligible(conn, sorted(set(file_ids_of(conn, session_id))), root_of)
+        eligible = _eligible(conn, sorted(set(file_ids_of(conn, session_id))), roots_of, absent)
         take = eligible[:room]
         if take:
-            done = _compact(conn, take, base)
-            if not done:
-                return None  # a refused row (a key collision, a record that is full): stop here
-            compacted += done
-            base = base | {root_digest(r) for _, _, r in take}
+            plan.takes.append((session_id, take))
         room -= len(take)
         if len(take) < len(eligible):
             reached_end = False
@@ -244,32 +255,59 @@ def _step(
         if room <= 0:
             reached_end = False
             break
-    if reached_end:  # the walk reached the end of the sessions: the next cycle starts over
-        _write_cursor(conn, "")
-        return compacted, True
-    if last != cursor:
-        _write_cursor(conn, last)
-    return compacted, False
+    plan.finished = reached_end  # the end of the sessions: the next cycle starts over
+    plan.next_cursor = "" if reached_end else last
+    return plan
+
+
+def _apply(conn: sqlite3.Connection, plan: _Plan, base: frozenset[str]) -> tuple[int, bool, bool]:
+    """Carry out ``plan`` in the caller's transaction and write the cursor when it moves. Returns
+    ``(compacted, finished, stop)``. A session with a refused row (a key collision) keeps that row
+    pathed and the walk passes it; a record too large for ``meta`` stops the pass."""
+    compacted = 0
+    cursor = plan.cursor
+    next_cursor = plan.next_cursor
+    stop = False
+    for session_id, take in plan.takes:
+        done = _compact(conn, take, base)
+        if done is None:
+            next_cursor, stop = cursor, True
+            break
+        compacted += done
+        base = base | {root_digest(r) for _, _, roots in take for r in roots}
+        cursor = session_id
+        if done < len(take) and not plan.finished and session_id > next_cursor:
+            next_cursor = session_id  # a collision: skip the session instead of starving the rest
+    finished = plan.finished and not stop
+    if next_cursor != plan.cursor:
+        _write_cursor(conn, next_cursor)
+    return compacted, finished, stop
 
 
 def catch_up(
     store: Store,
     lease: WriteGuard,
-    root_of: RootOf,
+    roots_of: RootsOf,
+    absent: Callable[[bytes], bool],
     current: frozenset[str],
     file_ids_of: Callable[[sqlite3.Connection, str], Iterable[int]],
     *,
     late: Callable[[], bool],
-    chunk: int = CHUNK,
-    transactions: int = TRANSACTIONS,
+    chunk: int | None = None,
+    transactions: int | None = None,
 ) -> int:
-    """Compact the file rows of sessions rolled up earlier: at most ``chunk`` files per
-    transaction and ``transactions`` transactions per pass, the lease checked in each and
-    ``late()`` (the pass budget) looked at before each. The walk is by session (every lookup is
-    indexed: a file has no session column), resumes from ``meta.path_key_cursor`` and starts over
-    at the end, so a row that cannot be compacted (a file an event still names, a path under no
-    configured root) is looked at once per cycle, not on every pass. Returns the files compacted;
-    a crash between transactions leaves a consistent store and the next pass continues."""
+    """Compact the file rows of sessions rolled up earlier whose file is still absent from the disk
+    (``absent``: a file that came back but was not ingested yet is left alone): at most ``chunk``
+    files per transaction and ``transactions`` transactions per pass (the module's ``CHUNK`` and
+    ``TRANSACTIONS`` when not given), the lease checked in each and ``late()`` (the pass budget)
+    looked at before each. The walk is by session (every lookup is indexed: a file has no session
+    column), resumes from ``meta.path_key_cursor`` and starts over at the end, so a row that
+    cannot be compacted (a file an event still names, a path under no configured root) is looked at
+    once per cycle, not on every pass. Each step reads first and opens a write transaction only
+    when it has files to compact or the cursor must change. Returns the files compacted; a crash
+    between transactions leaves a consistent store and the next pass continues."""
+    chunk = CHUNK if chunk is None else chunk
+    transactions = TRANSACTIONS if transactions is None else transactions
     total = 0
     if (
         store.conn.execute("SELECT 1 FROM sessions WHERE rolled_at IS NOT NULL LIMIT 1").fetchone()
@@ -279,15 +317,20 @@ def catch_up(
     for _ in range(transactions):
         if late():
             break
+        if _allowed(store.conn, current) is None:
+            break  # the fence forbids compacting
+        plan = _plan(store.conn, roots_of, absent, file_ids_of, chunk)
+        if not plan.takes and plan.next_cursor == plan.cursor:
+            break  # nothing to compact and the cursor stays: no write transaction
         ensure_margin(store, lease)
         with store.transaction() as conn:
             lease.check_still_holder(conn)
-            step = _step(conn, root_of, current, file_ids_of, chunk)
-        if step is None:
-            break
-        compacted, finished = step
+            base = _allowed(conn, current)
+            if base is None:
+                break
+            compacted, finished, stop = _apply(conn, plan, base)
         total += compacted
-        if finished:
+        if finished or stop:
             break
     return total
 
