@@ -271,6 +271,11 @@ def catch_up(
     configured root) is looked at once per cycle, not on every pass. Returns the files compacted;
     a crash between transactions leaves a consistent store and the next pass continues."""
     total = 0
+    if (
+        store.conn.execute("SELECT 1 FROM sessions WHERE rolled_at IS NOT NULL LIMIT 1").fetchone()
+        is None
+    ):
+        return 0  # nothing was rolled up: no transaction (read under the lease the caller holds)
     for _ in range(transactions):
         if late():
             break

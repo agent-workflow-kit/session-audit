@@ -664,7 +664,8 @@ def test_the_batch_transaction_reads_the_gate_again_under_the_lease(
         out = fx.run(batch=4)
     finally:
         store.transaction = real  # type: ignore[method-assign]
-    assert count[0] == 1 and out.events_rolled == 0 and out.rolled == 0
+    # the batch transaction, and (a rolled session exists) the catch-up's one transaction
+    assert count[0] == (1 if reason else 2) and out.events_rolled == 0 and out.rolled == 0
     assert fx.rollup_rows() == [] and fx.totals() == original
     expected: dict[str, int] = dict.fromkeys(
         ("present", "first_seen_gone", "no_clean_ingest", "rereading"), 0

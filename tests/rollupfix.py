@@ -182,6 +182,7 @@ class Fixture:
 def make(tmp_path: Path) -> Fixture:
     env = make_env(tmp_path)
     (env.root / "proj").mkdir(parents=True, exist_ok=True)
+    env.root.chmod(0o700)  # a key row is judged by a walk of the root, which doubts a loose one
     env.gateway.clock.advance(1)  # the clock is not at the very start of its life
     return Fixture(env)
 
