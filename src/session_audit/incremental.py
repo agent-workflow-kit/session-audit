@@ -40,6 +40,7 @@ from datetime import timedelta
 from typing import NamedTuple
 
 from .gateway import Gateway
+from .pathkey import key_aware
 from .reader import Candidate, Opened
 
 LINE_CAP = 8 * 1024 * 1024  # content of a line, LF excluded
@@ -380,7 +381,8 @@ def stale_first(candidates: Iterable[Candidate], stale: set[bytes]) -> list[Cand
     """The candidates with the lower-rules files first (each part keeps its order), so a budget
     that runs out spends itself on the rereads before new bytes."""
     items = list(candidates)
-    return [c for c in items if c.path in stale] + [c for c in items if c.path not in stale]
+    is_stale = key_aware(stale)  # plan runs before the restore: a key row of a stale file counts
+    return [c for c in items if is_stale(c.path)] + [c for c in items if not is_stale(c.path)]
 
 
 __all__ = [

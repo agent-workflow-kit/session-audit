@@ -50,6 +50,7 @@ from .incremental import (
     save_progress,
 )
 from .parser import MAX_BLOCKS, Event, FileFacts, Kind, ParseContext, parse_line
+from .pathkey import KeyRowNotRestored, key_row_exists
 from .reader import AgentMeta, Candidate, Opened
 from .store import Store, has_rollups
 from .textsafe import fix_surrogates
@@ -683,6 +684,10 @@ def read_file(
     limits down; production uses the defaults. ``rollups_table`` is whether the store has the
     ``rollups`` table (None: asked here); a scan asks once and passes it for every file."""
     gateway = store.gateway
+    if previous is None and key_row_exists(store.conn, opened.candidate.path):
+        # The file is stored only under its path key: reading it as new would insert its events
+        # beside the stored buckets. ``restore_listed`` runs before the read; fail closed.
+        raise KeyRowNotRestored("the file's row is stored under its path key")
     if rollups_table is None:
         rollups_table = has_rollups(store.conn)
     clock = Budget(store, run_deadline, gateway.monotonic() + file_budget.total_seconds())
