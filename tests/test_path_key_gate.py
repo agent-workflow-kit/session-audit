@@ -184,7 +184,7 @@ def test_keys_of_different_sessions_are_judged_on_their_own_path() -> None:
     assert presence.key_absent(KEY) is True
 
 
-def test_many_key_rows_cause_one_listing_per_root() -> None:
+def test_a_cached_listing_answers_present_without_walking_again() -> None:
     class Counting(FakeGateway):
         opened = 0
 
@@ -196,16 +196,60 @@ def test_many_key_rows_cause_one_listing_per_root() -> None:
     gw.add_dir("/", uid=0, mode=0o755)
     gw.add_dir("/r", mode=0o700)
     gw.add_dir("/r/proj", mode=0o700)
+    gw.add_file(REAL.decode(), "x")
     presence = Presence(gw, ("/r",))
     presence.refresh()
     Counting.opened = 0
-    presence.key_absent(KEY)
+    assert presence.key_absent(KEY) is False
     once = Counting.opened
     assert once > 0
-    for i in range(50):
-        presence.key_absent(key(b"/r/proj/%d" % i))
+    for _ in range(50):
+        assert presence.key_absent(KEY) is False
+    assert Counting.opened == once  # a present answer comes from the cached listing
+
+
+def test_a_file_restored_after_the_first_walk_is_found_by_the_fresh_walk() -> None:
+    gw = tree()
+    presence = Presence(gw, ("/r",))
     presence.refresh()
-    assert Counting.opened == once + 1  # the refresh opens the root again, the walk is not repeated
+    other = key(f"/r/proj/{OTHER}.jsonl".encode())
+    assert presence.key_absent(other) is True  # first walk: nothing there
+    gw.add_file(f"/r/proj/{OTHER}.jsonl", "back")
+    assert presence.key_absent(other) is False  # cached absent, the fresh walk finds it
+    assert presence.key_absent(KEY) is True  # still absent after a fresh walk
+    assert presence.key_absent(other) is False  # and the replaced cache answers present
+
+
+def test_a_fresh_walk_that_doubts_keeps_the_key_present() -> None:
+    gw = tree()
+    presence = Presence(gw, ("/r",))
+    presence.refresh()
+    assert presence.key_absent(KEY) is True
+    gw.add_fifo(f"/r/proj/{OTHER}.jsonl")  # an unsafe entry appears: a doubt
+    assert presence.key_absent(KEY) is False
+
+
+def test_the_frozen_memo_never_walks_again() -> None:
+    gw = tree()
+    presence = Presence(gw, ("/r",))
+    presence.freeze([], [KEY])
+    gw.add_file(REAL.decode(), "x")
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("walked under the frozen memo")
+
+    presence._walk = boom  # type: ignore[method-assign]
+    assert presence.key_absent(KEY) is True
+
+
+def test_every_fresh_walk_calls_the_lease_hook() -> None:
+    calls: list[int] = []
+    gw = tree()
+    presence = Presence(gw, ("/r",), after_walk=lambda: calls.append(1))
+    presence.refresh()
+    presence.key_absent(KEY)  # first walk
+    presence.key_absent(KEY)  # confirming fresh walk
+    assert len(calls) == 2
 
 
 def test_a_gateway_that_raises_while_listing_makes_every_key_present() -> None:

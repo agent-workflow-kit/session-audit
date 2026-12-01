@@ -31,7 +31,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat as statmod
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
@@ -141,8 +141,15 @@ class Presence:
     every file below it present, and so does a path below no configured root. The roots are looked
     at again by ``refresh`` before every gate decision, outside any transaction."""
 
-    def __init__(self, gateway: Gateway, roots: Sequence[str], scan_cap: int = SCAN_CAP) -> None:
+    def __init__(
+        self,
+        gateway: Gateway,
+        roots: Sequence[str],
+        scan_cap: int = SCAN_CAP,
+        after_walk: Callable[[], None] | None = None,
+    ) -> None:
         self._gateway = gateway
+        self._after_walk = after_walk  # called after every whole-root walk (the lease check)
         self._roots = tuple(roots)
         self._scan_cap = scan_cap
         self._key_memo: dict[bytes, bool] = {}
@@ -180,25 +187,33 @@ class Presence:
 
     def key_absent(self, stored: bytes) -> bool:
         """Whether the file a key row stands for is gone from disk. The key has no path to
-        ``lstat``, so every project directory of every configured root is listed once (memoised
-        for the life of this object) with the reader's own discovery (the same caps and safety as
-        ``ingest``) and ``key(candidate.path)`` of every listed file is compared. The hash of the
-        full path identifies the file, so no session or project filter applies. Only a clean walk
-        of every configured root that finds no match says absent; every doubt is present."""
+        ``lstat``, so every project directory of every configured root is listed with the
+        reader's own discovery (the same caps and safety as ``ingest``) and ``key(candidate.path)``
+        of every listed file is compared. The hash of the full path identifies the file, so no
+        session or project filter applies. The cached listing only ever answers present: an
+        absent answer is confirmed by one fresh walk (a file may have come back since the cache was
+        built), which replaces the cache. Only a clean walk of every configured root that finds no
+        match says absent; every doubt is present. Under the frozen memo (dry run) the memo is
+        final and nothing is walked."""
         if self._memo is not None:
             return self._key_memo.get(stored, False)
         return self._walk_absent(stored)
 
     def _walk_absent(self, stored: bytes) -> bool:
-        found = self._walked()
+        if self._walk_done:
+            cached = self._walk_keys
+            if cached is None or stored in cached:
+                return False
+        found = self._walk_now()
         return found is not None and stored not in found
 
-    def _walked(self) -> frozenset[bytes] | None:
-        """The keys of every file of every configured root, or None when any root gives a doubt
-        (every key is then present). Listed lazily, once."""
-        if not self._walk_done:
-            self._walk_done = True
-            self._walk_keys = self._walk()
+    def _walk_now(self) -> frozenset[bytes] | None:
+        """Walk every root now and replace the cache; then let the lease check run, so a slow walk
+        cannot silently outlive the lease."""
+        self._walk_done = True
+        self._walk_keys = self._walk()
+        if self._after_walk is not None:
+            self._after_walk()
         return self._walk_keys
 
     def _walk(self) -> frozenset[bytes] | None:
@@ -247,7 +262,8 @@ class Presence:
         read transaction."""
         self.refresh()
         answers = {path: self._lookup(path) for path in paths if not pathkey.is_key(path)}
-        self._key_memo = {k: self._walk_absent(k) for k in keys}
+        found = self._walk_now() if keys else None  # one walk for all the key rows
+        self._key_memo = {k: found is not None and k not in found for k in keys}
         self._memo = answers
 
 
@@ -935,7 +951,7 @@ def run_pass(
     it raised (batches already committed stay rolled, so they must still be logged).
     ``not_before_ms`` (``prune``: its retention cutoff) leaves out sessions retention deletes."""
     now = gateway.now() if now is None else now
-    presence = Presence(gateway, roots)
+    presence = Presence(gateway, roots, after_walk=lambda: ensure_margin(store, lease))
     work = Pass(
         store.conn,
         gateway,
