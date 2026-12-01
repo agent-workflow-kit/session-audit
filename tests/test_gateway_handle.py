@@ -399,6 +399,19 @@ def test_the_launcher_does_not_change_the_environment_of_the_child(extra: dict[s
 
 
 @pytest.mark.usefixtures("ignoring")
+@pytest.mark.parametrize("ctype", ["xx_XX.UTF-8", "C.UTF-8", "-x"])
+def test_the_launcher_hands_the_child_the_original_lc_ctype(ctype: str) -> None:
+    """A value the locale cannot use is rewritten by the coercion of the launcher interpreter
+    (PEP 538); the child must still see exactly what was given."""
+    env = {"PATH": _guarded_path(), "LC_CTYPE": ctype}
+    result = gateway().run(["/usr/bin/env"], timeout=30, env=env)
+    assert result.ok, result.detail
+    seen = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    assert seen == _plain_env(env)
+    assert seen["LC_CTYPE"] == ctype
+
+
+@pytest.mark.usefixtures("ignoring")
 def test_the_inherited_environment_is_unchanged_too(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LC_CTYPE", raising=False)
     monkeypatch.delenv("LC_ALL", raising=False)

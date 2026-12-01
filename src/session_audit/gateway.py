@@ -1572,7 +1572,10 @@ def _parse_ps_start(text: str) -> str | None:
 # ``exec``s the real argv, so the child keeps its pid and its process group. A constant: no
 # untrusted text is ever put into it, the argv travels only as separate arguments. Its arguments
 # are the write end of a pipe (``argv[1]``, made close-on-exec by the launcher), ``1`` or ``0``
-# (``argv[2]``: whether ``LC_CTYPE`` is in the child's environment) and then the child's argv.
+# (``argv[2]``: whether ``LC_CTYPE`` is in the child's environment), the value of ``LC_CTYPE``
+# (``argv[3]``, empty when absent) and then the child's argv. The launcher interpreter coerces the
+# C locale (PEP 538) and may rewrite ``LC_CTYPE`` (also a value the locale cannot use), so just
+# before the ``exec`` it restores exactly the original: absent is removed, present is set again.
 # Protocol, read by the parent to EOF: the launcher writes ``R`` just before the ``exec`` (a
 # successful ``exec`` then closes the pipe); when anything fails it writes ``F`` and the errno, the
 # message and the file name (one per line, errno 0 for an exception that is not an ``OSError``) and
@@ -1581,14 +1584,17 @@ def _parse_ps_start(text: str) -> str | None:
 _LAUNCHER = (
     "import os, signal, sys\n"
     "fd = int(sys.argv[1])\n"
-    "keep_ctype = sys.argv[2] == '1'\n"
-    "argv = sys.argv[3:]\n"
+    "has_ctype = sys.argv[2] == '1'\n"
+    "ctype = sys.argv[3]\n"
+    "argv = sys.argv[4:]\n"
     "try:\n"
     "    os.set_inheritable(fd, False)\n"
     "    for name in ('SIGHUP', 'SIGINT', 'SIGTERM', 'SIGPIPE', 'SIGXFSZ'):\n"
     "        if hasattr(signal, name):  # the interpreter ignores SIGPIPE and SIGXFSZ itself\n"
     "            signal.signal(getattr(signal, name), signal.SIG_DFL)\n"
-    "    if not keep_ctype:  # undo the locale coercion of the launcher interpreter (PEP 538)\n"
+    "    if has_ctype:  # undo the locale coercion of the launcher interpreter (PEP 538)\n"
+    "        os.environ['LC_CTYPE'] = ctype\n"
+    "    else:\n"
     "        os.environ.pop('LC_CTYPE', None)\n"
     "    os.write(fd, b'R')\n"
     "    os.execvp(argv[0], argv)\n"
@@ -1657,7 +1663,7 @@ def _popen(
         os.close(read_fd)
         raise
     try:
-        keep_ctype = "LC_CTYPE" in (os.environ if env is None else env)
+        ctype = (os.environ if env is None else env).get("LC_CTYPE")
         launcher = [
             sys.executable,
             "-I",
@@ -1665,7 +1671,8 @@ def _popen(
             "-c",
             _LAUNCHER,
             str(write_fd),
-            "1" if keep_ctype else "0",
+            "0" if ctype is None else "1",
+            "" if ctype is None else ctype,
             *argv,
         ]
         try:
