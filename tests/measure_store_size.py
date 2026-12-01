@@ -8,8 +8,8 @@ gate pass, rolls everything up with ``rollup --vacuum`` and adds ``rollup_*`` ke
 bytes after the vacuum and per rolled event, the rows written and the vacuum's report.
 Since migration 9100 (D30, #91) a new event row holds no transcript path (it is stored once per
 file), so ``db_bytes_per_event`` drops by about the path length plus 7 bytes of row overhead (on
-100 files of 40 lines the same store measured 468 bytes per event with the path on every row and
-264 without). The scaled-down ``--rollup`` path is exercised by
+100 files of 40 lines: about 400 before and 268 after with a short scratch directory, about 470
+and 264 with a 200-byte path). The scaled-down ``--rollup`` path is exercised by
 tests/test_measure_rollup_size.py; the real measurement is run by hand.
 
 It writes a corpus under ``<dir>/home/.claude/projects`` (every id and token count synthetic), runs

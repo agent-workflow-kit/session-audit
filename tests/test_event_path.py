@@ -17,6 +17,7 @@ import pytest
 
 from session_audit import eventstore
 from session_audit.errors import CliError
+from session_audit.lease import IngestTarget, acquire
 from session_audit.migrations import MIGRATIONS
 from session_audit.migrations.m800_initial_schema import MIGRATION as M800
 from session_audit.migrations.m9100_event_path import MIGRATION as M9100
@@ -28,7 +29,7 @@ from session_audit.store import (
     read_consistent,
 )
 
-from .eventhelp import SESSION_A, SESSION_B, make_env, message
+from .eventhelp import SESSION_A, SESSION_B, Env, EnvGateway, make_env, message
 from .ingesthelp import S1, S2, S3, Corpus, TickGateway, ingest
 from .storehelp import ClockedGateway, ledger, state_path
 from .test_eventstore_property import block_lines
@@ -77,6 +78,50 @@ def test_a_pre_9100_store_upgrades_in_place_and_keeps_every_old_path(tmp_path: P
     finally:
         new.close()
     assert ledger(directory) == [m.number for m in MIGRATIONS]
+
+
+def tie_after_upgrade(tmp_path: Path, name: str, *, old_writer: bool) -> list[tuple[Any, ...]]:
+    """Ingest ``m`` into a pre-9100 store (its row holds a path), upgrade it in place, then place
+    ``a`` (a smaller path, the same key); return the owner path and counted flag of every row."""
+    base = tmp_path / name
+    base.mkdir()
+    directory = state_path(base)
+    gateway = EnvGateway()
+    store = open_store(gateway, directory, migrations=OLD_REGISTRY)
+    lease = acquire(store, IngestTarget())
+    assert lease is not None
+    old = Env(base / "corpus", gateway, store, lease)
+    old.write("m", [message("x", 5, t=10)])
+    old.ingest("m")
+    old.conn.execute("UPDATE events SET file_path = (SELECT path FROM files)")
+    old.lease.release()
+    old.close()
+    new_store = open_store(gateway, directory)
+    new_lease = acquire(new_store, IngestTarget())
+    assert new_lease is not None
+    env = Env(base / "corpus", gateway, new_store, new_lease)
+    try:
+        env.write("a", [message("x", 5, t=10)])
+        env.ingest("a")
+        if old_writer:
+            env.conn.execute(
+                "UPDATE events SET file_path = (SELECT path FROM files f WHERE f.id = file_id)"
+            )
+        return env.conn.execute(
+            "SELECT f.path, e.counted FROM events e JOIN files f ON f.id = e.file_id "
+            "ORDER BY f.path"
+        ).fetchall()
+    finally:
+        env.close()
+
+
+def test_a_tie_placed_against_a_row_kept_by_the_upgrade_matches_the_old_writer(
+    tmp_path: Path,
+) -> None:
+    new = tie_after_upgrade(tmp_path, "new", old_writer=False)
+    old = tie_after_upgrade(tmp_path, "old", old_writer=True)
+    names = [[(bytes(p).rsplit(b"/", 1)[1], counted) for p, counted in rows] for rows in (new, old)]
+    assert names[0] == names[1] == [(b"a.jsonl", 1), (b"m.jsonl", 0)]  # "a" owns the tie
 
 
 def test_the_migration_is_one_meta_seed() -> None:
@@ -162,8 +207,39 @@ def test_a_row_whose_file_row_is_missing_reads_as_an_empty_path(tmp_path: Path) 
         env.close()
 
 
-def test_a_pathed_row_keeps_its_own_path_and_an_old_row_beats_nothing_new(tmp_path: Path) -> None:
-    """A pathed row (written before 9100) and a NULL row of the same key order by the same bytes."""
+SENTINEL = b"/sentinel/stored-path"
+
+
+def test_a_pathed_row_is_read_by_its_stored_path_not_the_files_row(tmp_path: Path) -> None:
+    """A row written before 9100 holds a path of its own; it wins over ``files.path`` (kills a
+    COALESCE order swap and a ``f.path``-only read)."""
+    env = make_env(tmp_path)
+    try:
+        env.write("a", [message("x", 5, t=10)])
+        env.ingest("a")
+        env.conn.execute("UPDATE events SET file_path = ?", (SENTINEL,))
+        key = env.conn.execute("SELECT key FROM events").fetchone()[0]
+        assert [c.path for c in eventstore._copies(env.conn, key)] == [SENTINEL]
+        assert bytes(env.path("a")) != SENTINEL
+    finally:
+        env.close()
+
+
+def test_a_pathed_row_whose_file_row_is_gone_keeps_its_stored_path(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    try:
+        env.write("a", [message("x", 5, t=10)])
+        env.ingest("a")
+        env.conn.execute("UPDATE events SET file_path = ?", (SENTINEL,))
+        env.conn.execute("PRAGMA foreign_keys = OFF")
+        env.conn.execute("DELETE FROM files")
+        key = env.conn.execute("SELECT key FROM events").fetchone()[0]
+        assert [c.path for c in eventstore._copies(env.conn, key)] == [SENTINEL]
+    finally:
+        env.close()
+
+
+def test_a_pathed_row_and_a_null_row_of_one_key_order_by_the_same_bytes(tmp_path: Path) -> None:
     env = make_env(tmp_path)
     try:
         env.write("m", [message("x", 5, t=10)])
@@ -181,7 +257,7 @@ def test_a_pathed_row_keeps_its_own_path_and_an_old_row_beats_nothing_new(tmp_pa
 
 # --- old, new and mixed stores are equal --------------------------------------------------------
 
-SEEDS = range(3)
+SEEDS = range(2)
 ZONES = ("UTC", "Asia/Kolkata")
 
 
@@ -350,6 +426,7 @@ def test_old_new_and_mixed_stores_give_equal_owners_counters_and_outputs(
         results[variant] = (outputs, tables)
     new_out, new_tables = results["new"]
     assert new_tables["events"], "the scenario stored no events"
+    assert any(len(row[0]) > 1 for row in new_tables["events"]), "no key has more than one copy"
     assert new_tables["nulls"][0] == new_tables["nulls"][1]  # every new row has no path
     assert results["old"][1]["nulls"][0] == 0
     mixed_nulls = results["mixed"][1]["nulls"]

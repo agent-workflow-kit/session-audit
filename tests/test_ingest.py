@@ -720,9 +720,10 @@ def test_store_size_on_a_scaled_down_synthetic_corpus_stays_bounded(
     conn.close()
     size = (state_dir_of(_private_environment) / "state.db").stat().st_size
     assert events == 2400
-    # Measured 312 bytes per event with the path stored once per file (D30, migration 9100); the
-    # old writer gave about 520 on this corpus, so the bound also guards the path.
-    assert size / events < 400
+    # Measured 312 bytes per event with the path stored once per file (D30, migration 9100); with
+    # the path written again it measures about 450 with the path on every row here (the old figure
+    # depends on the path length: path length plus 7 bytes), so the bound also guards the path.
+    assert size / events < 340
     assert size < 3 * corpus_bytes
 
 

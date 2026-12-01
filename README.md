@@ -4,7 +4,7 @@ Analyze Claude Code sessions after the fact: usage analytics from your transcrip
 
 ## Status
 
-0.x. The deterministic commands and the retro commands are implemented. The interface is [`docs/interface.md`](docs/interface.md), the single normative source; this README summarizes it and links to it. Post-v1: not part of the v1 scope. New event rows no longer repeat the transcript path (stored once per file; migration 9100, after which an older version refuses the store with exit 20); outputs are unchanged. Behaviors that need a real claude-session or macOS are listed as unverified in the [live checklist](docs/design.md#unverified-behaviors-live-checklist).
+0.x. The deterministic commands and the retro commands are implemented. The interface is [`docs/interface.md`](docs/interface.md), the single normative source; this README summarizes it and links to it. Post-v1: not part of the v1 scope. Event rows no longer repeat the transcript path (migration 9100); an older version refuses a store that has taken it (exit 20). Outputs are unchanged. Behaviors that need a real claude-session or macOS are listed as unverified in the [live checklist](docs/design.md#unverified-behaviors-live-checklist).
 
 ## Layer
 
