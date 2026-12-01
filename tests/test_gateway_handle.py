@@ -506,3 +506,61 @@ def test_a_launcher_pipe_never_lands_on_a_closed_standard_descriptor(tmp_path: P
     assert status == "SPAWN_FAILED"
     assert "FileNotFoundError" in detail
     assert (good, stdout, stderr) == ("EXITED", "hi\n", "err\n")
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_the_launcher_report_is_read_with_descriptors_above_the_select_limit() -> None:
+    """``select()`` rejects descriptors of 1024 and up; the launcher's pipe can be that high."""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 1400
+    if hard != resource.RLIM_INFINITY and hard < wanted:
+        pytest.skip(f"hard RLIMIT_NOFILE {hard} is below the {wanted} the test needs")
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    opened: list[int] = []
+    try:
+        while len(opened) < 1100:
+            opened.append(os.open(os.devnull, os.O_RDONLY))
+        result = gateway().run(["sh", "-c", "exit 0"], timeout=30)
+    finally:
+        for fd in opened:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert result.ok, result.detail
+
+
+def test_an_unexpected_error_reading_the_report_kills_and_reaps_the_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from session_audit import gateway as module
+
+    pids: list[int] = []
+    real = subprocess.Popen
+
+    def spy(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        popen = real(*args, **kwargs)  # type: ignore[call-overload]
+        pids.append(popen.pid)
+        return popen  # type: ignore[no-any-return]
+
+    def broken(read_fd: int, popen: object) -> bytes:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    monkeypatch.setattr(module, "_LAUNCHER", "import time\ntime.sleep(60)\n")
+    monkeypatch.setattr(module, "_read_launcher", broken)
+    before = len(os.listdir("/dev/fd"))
+    saved = {s: signal.signal(s, signal.SIG_IGN) for s in TERMINAL}
+    try:
+        with pytest.raises(RuntimeError, match="unexpected"):
+            module._popen(["sh", "-c", "exit 0"], True, None, None, None)
+    finally:
+        for sig, old in saved.items():
+            signal.signal(sig, old)
+    assert len(pids) == 1
+    with pytest.raises(ChildProcessError):  # already waited for: no zombie left
+        os.waitpid(pids[0], os.WNOHANG)
+    assert len(os.listdir("/dev/fd")) == before

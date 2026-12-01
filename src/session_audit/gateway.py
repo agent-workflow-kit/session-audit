@@ -1683,7 +1683,11 @@ def _popen(
             raise
         finally:
             os.close(write_fd)
-        answer = _read_launcher(read_fd, popen)
+        try:
+            answer = _read_launcher(read_fd, popen)
+        except BaseException:
+            _discard_launcher(popen)
+            raise
     finally:
         os.close(read_fd)
     if answer == b"R":
@@ -1707,6 +1711,16 @@ def _popen(
     raise OSError(0, "the launcher interpreter could not start the child", name)
 
 
+def _discard_launcher(popen: subprocess.Popen[Any]) -> None:
+    """Kill the launcher's process group, reap the launcher and close its pipes."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(popen.pid, signal.SIGKILL)
+    popen.wait()
+    for stream in (popen.stdin, popen.stdout, popen.stderr):
+        if stream is not None:
+            stream.close()
+
+
 def _move_above_stdio(fd: int) -> int:
     """``fd`` itself when it is 3 or more, else a close-on-exec duplicate at 3 or more (``fd`` is
     closed)."""
@@ -1723,9 +1737,12 @@ def _read_launcher(read_fd: int, popen: subprocess.Popen[Any]) -> bytes | None:
     launcher's group is then killed)."""
     deadline = time.monotonic() + _LAUNCHER_TIMEOUT
     chunks: list[bytes] = []
+    # poll, not select: select() raises ValueError for a descriptor of FD_SETSIZE (1024) or more.
+    poller = select.poll()
+    poller.register(read_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+        if remaining <= 0 or not poller.poll(math.ceil(remaining * 1000)):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(popen.pid, signal.SIGKILL)
             return None
