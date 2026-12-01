@@ -1265,7 +1265,7 @@ Process tests with `FakeGateway` (clock, `stat`, terminal) and a synthetic store
 
 ## Event path and rolled file rows (1.x, #91, #127)
 
-Issues #91 (stop storing the transcript path on every event row) and #127 (the residual size of a rolled-up store), decided together as D30 because both are the same byte: the transcript path, stored once per event in `events.file_path` and twice per file in `files` (the column and the `UNIQUE` index SQLite builds for it). Nothing here is implemented yet; the normative text of [Ingest rules](interface.md#ingest-rules) changes only where Interface delta below says so.
+Issues #91 (stop storing the transcript path on every event row) and #127 (the residual size of a rolled-up store), decided together as D30 because both are the same byte: the transcript path, stored once per event in `events.file_path` and twice per file in `files` (the column and the `UNIQUE` index SQLite builds for it). PR 1 (A, #91: migration 9100, NULL `file_path` on insert, the `_copies` join) is implemented; PR 2 to 4 are not. The normative text of [Ingest rules](interface.md#ingest-rules) changes only where Interface delta below says so.
 
 ### What the issues ask and what the live measurement found
 

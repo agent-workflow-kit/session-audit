@@ -140,11 +140,18 @@ def _order(c: _Copy) -> tuple[int, bool, int, bool, bytes, int]:
     return (-c.output, c.ts is None, c.ts or 0, not c.native, c.path, c.offset)
 
 
-_COPY_COLUMNS = "id, file_id, file_path, line_offset, output_tokens, ts, native, counted"
+# The transcript path of a copy is the one stored once per file (``files.path``, D30): a row
+# written before migration 9100 still holds it in ``file_path`` (the same bytes), a newer one
+# holds NULL. A copy whose file row is gone reads as an empty path, as a NULL did before.
+_COPY_SQL = (
+    "SELECT e.id, e.file_id, COALESCE(e.file_path, f.path), e.line_offset, e.output_tokens, "
+    "e.ts, e.native, e.counted FROM events e LEFT JOIN files f ON f.id = e.file_id "
+    "WHERE e.key = ?"
+)
 
 
 def _copies(conn: sqlite3.Connection, key: str) -> list[_Copy]:
-    rows = conn.execute(f"SELECT {_COPY_COLUMNS} FROM events WHERE key = ?", (key,)).fetchall()
+    rows = conn.execute(_COPY_SQL, (key,)).fetchall()
     return [
         _Copy(r[0], r[1], bytes(r[2] or b""), r[3], r[4], r[5], bool(r[6]), bool(r[7]))
         for r in rows
@@ -271,7 +278,7 @@ def _insert_row(
         key,
         _ref_of(event),
         file.file_id,
-        file.path,
+        None,  # file_path: stored once per file in ``files`` (D30, migration 9100)
         new.offset,
         event.kind.value,
         ts,
