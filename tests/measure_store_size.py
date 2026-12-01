@@ -5,7 +5,9 @@ verification: store size). Not part of the default suite; run it by hand:
 
 With ``--rollup`` it then deletes the corpus, runs the ``ingest`` and ``rollup`` steps that let the
 gate pass, rolls everything up with ``rollup --vacuum`` and adds ``rollup_*`` keys: ``state.db``
-bytes after the vacuum and per rolled event, the rows written and the vacuum's report.
+bytes after the vacuum and per rolled event (about 34 with the file rows compacted to path keys,
+D30 and #127; 45 before), the rows written, the file rows and how many of them are keys, and the
+vacuum's report.
 Since migration 9100 (D30, #91) a new event row holds no transcript path (it is stored once per
 file), so ``db_bytes_per_event`` drops by about the path length plus 7 bytes of row overhead (on
 100 files of 40 lines: about 400 before and 268 after with a short scratch directory, about 470
@@ -93,6 +95,11 @@ def roll_up(gateway: Any, projects: Path, db: Path, events: int) -> dict[str, ob
     conn = sqlite3.connect(db)
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     left = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+    file_rows = conn.execute("SELECT count(*) FROM files").fetchone()[0]
+    key_rows = conn.execute(
+        "SELECT count(*) FROM files WHERE path < x'01' AND typeof(path) = 'blob' "
+        "AND length(path) = 17 AND substr(path, 1, 1) = x'00'"
+    ).fetchone()[0]
     conn.close()
     rolled = report["events"]["rolled"]  # type: ignore[index]
     size = db.stat().st_size
@@ -100,6 +107,8 @@ def roll_up(gateway: Any, projects: Path, db: Path, events: int) -> dict[str, ob
         "rollup_complete": report["complete"],
         "rollup_events_rolled": rolled,
         "rollup_events_left": left,
+        "rollup_file_rows": file_rows,  # D30 (#127): every row of a rolled file is a path key
+        "rollup_key_rows": key_rows,
         "rollup_rows": report["rows"],
         "rollup_vacuum": report["vacuum"],
         "rollup_db_bytes": size,
