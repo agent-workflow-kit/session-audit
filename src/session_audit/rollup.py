@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
-from . import errors, pathkey
+from . import errors, pathcompact, pathkey
 from .eventstore import DELETE_BATCH, WriteGuard, ensure_margin
 from .gateway import Gateway
 from .reader import SCAN_CAP, open_discovery
@@ -154,6 +154,7 @@ class Presence:
         self._scan_cap = scan_cap
         self._key_memo: dict[bytes, bool] = {}
         self._bases: list[tuple[bytes, bool]] = []  # (root path with a trailing slash, populated)
+        self._owners: list[tuple[bytes, str]] = []  # (root path, the configured root it names)
         self._memo: dict[bytes, bool] | None = None  # set by ``freeze``: a dry run's answers
         self._walk_done = False
         self._walk_keys: frozenset[bytes] | None = None
@@ -162,6 +163,7 @@ class Presence:
         if self._memo is not None:
             return
         bases: list[tuple[bytes, bool]] = []
+        owners: list[tuple[bytes, str]] = []
         for root in self._roots:
             names = {_trim(os.fsencode(root))}
             populated = False
@@ -176,7 +178,21 @@ class Presence:
                 finally:
                     handle.close()
             bases.extend((name, populated) for name in names if name)
+            owners.extend((name, root) for name in names if name)
         self._bases = bases
+        self._owners = owners
+
+    def root_of(self, path: bytes) -> str | None:
+        """The configured root a stored path lies under (the longest match), or None: only such a
+        file may be compacted to a key (pathcompact, the root fence). Needs ``refresh``."""
+        best: tuple[int, str] | None = None
+        for base, root in self._owners:
+            if path.startswith(base + b"/") and (best is None or len(base) > best[0]):
+                best = (len(base), root)
+        return None if best is None else best[1]
+
+    def root_digests(self) -> frozenset[str]:
+        return pathcompact.root_digests(self._roots)
 
     def absent(self, path: bytes) -> bool:
         if pathkey.is_key(path):
@@ -682,6 +698,9 @@ class Pass:
     def _now_ms(self) -> int:
         return epoch_ms(self.gateway.now())
 
+    def late(self) -> bool:
+        return self._late()
+
     def _late(self) -> bool:
         return self._stopped or self.gateway.monotonic() >= self.deadline
 
@@ -693,6 +712,22 @@ class Pass:
                 continue
             self._session(session_id)
         return self.counts
+
+    def catch_up(self) -> None:
+        """Compact the file rows of sessions rolled up earlier (bounded, resumable; a real pass
+        only). The pass's own budget and lease apply."""
+        if self.store is None or self.lease is None:
+            return
+        self.presence.refresh()
+        modern = self._modern
+        pathcompact.catch_up(
+            self.store,
+            self.lease,
+            self.presence.root_of,
+            self.presence.root_digests(),
+            lambda conn, sid: session_file_ids(conn, sid, modern),
+            late=self._late,
+        )
 
     # -- the gate ---------------------------------------------------------------------------
 
@@ -710,7 +745,7 @@ class Pass:
         present = []
         for r in rows:
             if pathkey.is_key(r.path):
-                if not self.presence.key_absent(r.path):
+                if not self._keys_trusted() or not self.presence.key_absent(r.path):
                     present.append(r)
             elif not self.presence.absent(r.path):
                 present.append(r)
@@ -722,6 +757,11 @@ class Pass:
             self._write_marks(unmarked, clean)
             return "first_seen_gone"
         return row_reason(rows, len(ids), clean)
+
+    def _keys_trusted(self) -> bool:
+        """Whether a key row may be judged absent: false (every key is present) while a root a
+        compacted file lay under is no longer configured (pathcompact, the root fence)."""
+        return pathcompact.keys_trusted(self.conn, self.presence.root_digests())
 
     def _write_marks(self, ids: list[int], value: int | None) -> None:
         """Clear (``None``) or stamp ``gone_seq`` of the files, in one short transaction. A stamp
@@ -803,6 +843,10 @@ class Pass:
                 conn.execute(
                     "UPDATE sessions SET rolled_at = ? WHERE session_id = ?",
                     (self._now_ms(), session_id),
+                )
+                # Its events are gone in this transaction: a file no event names keeps only a key.
+                pathcompact.compact_files(
+                    conn, ids, self.presence.root_of, self.presence.root_digests()
                 )
         self._finish(batch, state, written)
         return "done" if batch.done else "more"
@@ -964,7 +1008,10 @@ def run_pass(
         counts=counts,
         not_before_ms=not_before_ms,
     )
-    return work.run()
+    counts = work.run()
+    if not work.late():
+        work.catch_up()
+    return counts
 
 
 def plan_pass(

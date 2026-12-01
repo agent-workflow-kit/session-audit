@@ -72,6 +72,7 @@ def test_fresh_store_has_the_ledger_meta_and_pragmas(tmp_path: Path) -> None:
         assert meta == {
             "rules_version": 1,
             "event_path": "files",  # migration 9100 (D30)
+            "path_key": 1,  # migration 12700 (D30)
             "schema_version": MIGRATIONS[-1].number,
         }
         row = conn.execute("SELECT number, name, applied_at FROM schema_migrations").fetchone()
