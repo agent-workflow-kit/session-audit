@@ -80,17 +80,18 @@ def test_a_pre_9100_store_upgrades_in_place_and_keeps_every_old_path(tmp_path: P
     assert ledger(directory) == [m.number for m in MIGRATIONS]
 
 
-def tie_after_upgrade(tmp_path: Path, name: str, *, old_writer: bool) -> list[tuple[Any, ...]]:
-    """Ingest ``m`` into a pre-9100 store (its row holds a path), upgrade it in place, then place
-    ``a`` (a smaller path, the same key); return the owner path and counted flag of every row."""
-    base = tmp_path / name
-    base.mkdir()
-    directory = state_path(base)
+def test_a_tie_against_a_pathed_row_kept_by_the_upgrade_reads_the_new_rows_path(
+    tmp_path: Path,
+) -> None:
+    """``m`` is a pre-9100 row (it holds its path); ``z`` is written after the upgrade (NULL
+    path, read through ``files.path`` when a later ingest ``n`` ties against it). ``m`` sorts
+    first, so it owns the tie; a NULL read as an empty path would make ``z`` win."""
+    directory = state_path(tmp_path)
     gateway = EnvGateway()
     store = open_store(gateway, directory, migrations=OLD_REGISTRY)
     lease = acquire(store, IngestTarget())
     assert lease is not None
-    old = Env(base / "corpus", gateway, store, lease)
+    old = Env(tmp_path / "corpus", gateway, store, lease)
     old.write("m", [message("x", 5, t=10)])
     old.ingest("m")
     old.conn.execute("UPDATE events SET file_path = (SELECT path FROM files)")
@@ -99,29 +100,20 @@ def tie_after_upgrade(tmp_path: Path, name: str, *, old_writer: bool) -> list[tu
     new_store = open_store(gateway, directory)
     new_lease = acquire(new_store, IngestTarget())
     assert new_lease is not None
-    env = Env(base / "corpus", gateway, new_store, new_lease)
+    env = Env(tmp_path / "corpus", gateway, new_store, new_lease)
     try:
-        env.write("a", [message("x", 5, t=10)])
-        env.ingest("a")
-        if old_writer:
-            env.conn.execute(
-                "UPDATE events SET file_path = (SELECT path FROM files f WHERE f.id = file_id)"
-            )
-        return env.conn.execute(
-            "SELECT f.path, e.counted FROM events e JOIN files f ON f.id = e.file_id "
-            "ORDER BY f.path"
+        env.write("z", [message("x", 5, t=10)])
+        env.ingest("z")
+        env.write("n", [message("x", 5, t=10)])
+        env.ingest("n")
+        rows = env.conn.execute(
+            "SELECT f.path, e.file_path IS NULL, e.counted FROM events e "
+            "JOIN files f ON f.id = e.file_id ORDER BY f.path"
         ).fetchall()
     finally:
         env.close()
-
-
-def test_a_tie_placed_against_a_row_kept_by_the_upgrade_matches_the_old_writer(
-    tmp_path: Path,
-) -> None:
-    new = tie_after_upgrade(tmp_path, "new", old_writer=False)
-    old = tie_after_upgrade(tmp_path, "old", old_writer=True)
-    names = [[(bytes(p).rsplit(b"/", 1)[1], counted) for p, counted in rows] for rows in (new, old)]
-    assert names[0] == names[1] == [(b"a.jsonl", 1), (b"m.jsonl", 0)]  # "a" owns the tie
+    named = [(bytes(p).rsplit(b"/", 1)[1], null, counted) for p, null, counted in rows]
+    assert named == [(b"m.jsonl", 0, 1), (b"n.jsonl", 1, 0), (b"z.jsonl", 1, 0)]
 
 
 def test_the_migration_is_one_meta_seed() -> None:

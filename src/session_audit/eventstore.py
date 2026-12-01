@@ -143,9 +143,10 @@ def _order(c: _Copy) -> tuple[int, bool, int, bool, bytes, int]:
 # The transcript path of a copy is the one stored once per file (``files.path``, D30): a row
 # written before migration 9100 still holds it in ``file_path`` (the same bytes), a newer one
 # holds NULL. A copy whose file row is gone reads as an empty path, as a NULL did before; that
-# state is unreachable, because retention deletes a file row only after the events of its session
-# (``_prune_session`` drops events first, then ``_drop_unreferenced_files``), and a row written
-# before 9100 would keep its stored path through the COALESCE.
+# state is unreachable while an event's session is its file's session (``events.session_id``
+# comes from the file, module docstring), because retention deletes a file row only after the
+# events of its session (``_prune_session`` drops events first, then ``_drop_unreferenced_files``),
+# and a row written before 9100 would keep its stored path through the COALESCE.
 _COPY_SQL = (
     "SELECT e.id, e.file_id, COALESCE(e.file_path, f.path), e.line_offset, e.output_tokens, "
     "e.ts, e.native, e.counted FROM events e LEFT JOIN files f ON f.id = e.file_id "
