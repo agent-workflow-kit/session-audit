@@ -429,12 +429,27 @@ def test_the_child_keeps_no_descriptor_of_the_launcher(monkeypatch: pytest.Monke
     from session_audit import gateway as module
 
     monkeypatch.setattr(module, "_LAUNCHER_TIMEOUT", 20.0)
-    code = "import os; print(sorted(int(n) for n in os.listdir('/proc/self/fd')))"
+    code = (
+        "import os\n"
+        "def target(n):\n"
+        "    try:\n"
+        "        return os.readlink(f'/proc/self/fd/{n}')\n"
+        "    except OSError:\n"
+        "        return None\n"
+        "print([(n, target(n)) for n in sorted(int(n) for n in os.listdir('/proc/self/fd'))])\n"
+    )
     result = gateway().run(python(code), timeout=30)
     assert result.ok, result.detail
-    fds = eval(result.stdout)  # noqa: S307 - a list of ints printed by the child above
-    assert fds[:3] == [0, 1, 2]
-    assert len(fds) == 4  # the three standard ones and the listing's own
+    fds = eval(result.stdout)  # noqa: S307 - a list of pairs printed by the child above
+    assert [n for n, _ in fds[:3]] == [0, 1, 2]
+    # Some interpreter builds keep a startup descriptor on the hugepage setting; it is not
+    # the launcher's pipe. The listing's own descriptor has no target (None).
+    leaked = [
+        (n, t)
+        for n, t in fds[3:]
+        if t is not None and not t.startswith("/sys/kernel/mm/transparent_hugepage/")
+    ]
+    assert leaked == []
 
 
 def test_the_parent_gives_up_on_a_launcher_that_never_answers(
