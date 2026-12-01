@@ -314,3 +314,182 @@ def test_an_output_over_the_cap_that_arrives_with_the_exit_is_an_output_limit() 
         assert h.wait(30) is True
         result = h.result()
     assert result.status is CallStatus.OUTPUT_LIMIT
+
+
+# --- the launcher's protocol ----------------------------------------------------------------------
+
+
+def _plain_env(env: dict[str, str] | None) -> dict[str, str]:
+    import subprocess
+
+    out = subprocess.run(  # noqa: S603 - fixed program
+        ["/usr/bin/env"], env=env, capture_output=True, text=True, check=True
+    ).stdout
+    return dict(line.split("=", 1) for line in out.splitlines())
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_an_empty_program_name_is_a_spawn_failure_not_a_traceback() -> None:
+    result = gateway().run([""], timeout=30)
+    assert result.status is CallStatus.SPAWN_FAILED
+
+
+@pytest.mark.usefixtures("ignoring")
+@pytest.mark.parametrize("interpreter", ["/bin/true", "/bin/false"])
+def test_a_launcher_that_dies_before_the_exec_is_a_spawn_failure(
+    monkeypatch: pytest.MonkeyPatch, interpreter: str
+) -> None:
+    monkeypatch.setattr(sys, "executable", interpreter)
+    result = gateway().run(["sh", "-c", "exit 0"], timeout=30)
+    assert result.status is CallStatus.SPAWN_FAILED
+    assert "launcher" in (result.detail or "")
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_a_missing_bare_name_is_reported_as_given_not_as_a_path_candidate() -> None:
+    result = gateway().run(["session-audit-no-such-program"], timeout=30)
+    assert result.status is CallStatus.SPAWN_FAILED
+    assert "'session-audit-no-such-program'" in (result.detail or "")
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_a_bare_name_is_found_on_the_parent_path() -> None:
+    assert gateway().run(["sh", "-c", "exit 0"], timeout=30).ok
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_a_bare_name_is_searched_on_the_path_of_the_given_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = tmp_path / "sa-probe"
+    script.write_text("#!/bin/sh\necho found\n", encoding="utf-8")
+    script.chmod(0o755)
+    result = gateway().run(["sa-probe"], timeout=30, env={"PATH": _guarded_path(tmp_path)})
+    assert result.ok, result.detail
+    assert result.stdout == "found\n"
+    monkeypatch.setenv("PATH", _guarded_path(tmp_path, os.environ["PATH"]))
+    missing = gateway().run(["sa-probe"], timeout=30, env={"PATH": _guarded_path()})
+    assert missing.status is CallStatus.SPAWN_FAILED  # like a plain Popen: the env's PATH wins
+
+
+def _guarded_path(*more: Path | str) -> str:
+    """A ``PATH`` that starts with the test tripwire directory, which the process guard of the
+    test suite demands of any env given to an interpreter (the launcher is one)."""
+    tripwire = os.environ["PATH"].split(os.pathsep)[0]
+    return os.pathsep.join([tripwire, *map(str, more)])
+
+
+@pytest.mark.usefixtures("ignoring")
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"LANG": "C"},
+        {"LC_CTYPE": "C.UTF-8"},
+        {"LANG": "C", "LC_CTYPE": "C.UTF-8"},
+        {"LC_ALL": "C"},
+    ],
+)
+def test_the_launcher_does_not_change_the_environment_of_the_child(extra: dict[str, str]) -> None:
+    env = {"PATH": _guarded_path(), **extra}
+    result = gateway().run(["/usr/bin/env"], timeout=30, env=env)
+    assert result.ok, result.detail
+    seen = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    assert seen == _plain_env(env)
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_the_inherited_environment_is_unchanged_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LC_CTYPE", raising=False)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    monkeypatch.setenv("LANG", "C")
+    result = gateway().run(["/usr/bin/env"], timeout=30)
+    assert result.ok, result.detail
+    seen = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    assert seen == _plain_env(None)
+    assert "LC_CTYPE" not in seen
+
+
+@pytest.mark.usefixtures("ignoring")
+def test_the_child_keeps_no_descriptor_of_the_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A leaked error pipe would keep the parent waiting: a short deadline makes it an error."""
+    from session_audit import gateway as module
+
+    monkeypatch.setattr(module, "_LAUNCHER_TIMEOUT", 20.0)
+    code = "import os; print(sorted(int(n) for n in os.listdir('/proc/self/fd')))"
+    result = gateway().run(python(code), timeout=30)
+    assert result.ok, result.detail
+    fds = eval(result.stdout)  # noqa: S307 - a list of ints printed by the child above
+    assert fds[:3] == [0, 1, 2]
+    assert len(fds) == 4  # the three standard ones and the listing's own
+
+
+def test_the_parent_gives_up_on_a_launcher_that_never_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    from session_audit import gateway as module
+
+    monkeypatch.setattr(module, "_LAUNCHER_TIMEOUT", 0.5)
+    monkeypatch.setattr(module, "_LAUNCHER", "import time\ntime.sleep(60)\n")
+    saved = {s: signal.signal(s, signal.SIG_IGN) for s in TERMINAL}
+    try:
+        with pytest.raises(OSError, match="in time") as info:
+            module._popen(["sh", "-c", "exit 0"], False, None, None, None)
+    finally:
+        for sig, old in saved.items():
+            signal.signal(sig, old)
+    assert info.value.errno == errno.ETIMEDOUT
+    assert info.value.filename == "sh"
+
+
+def test_a_failed_launcher_start_names_the_program_not_the_interpreter() -> None:
+    from session_audit import gateway as module
+
+    saved = {s: signal.signal(s, signal.SIG_IGN) for s in TERMINAL}
+    try:
+        with pytest.raises(OSError) as info:
+            module._popen(["prog", "x" * 400_000], False, None, None, None)  # E2BIG
+    finally:
+        for sig, old in saved.items():
+            signal.signal(sig, old)
+    assert info.value.filename == "prog"
+
+
+STDIO_CLOSED = """
+import json, os, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+from session_audit.gateway import SystemGateway
+out = sys.argv[1]
+for fd in (0, 1, 2):
+    os.close(fd)
+gw = SystemGateway(kill_grace=1.0)
+missing = gw.run(["/nonexistent/session-audit-probe"], timeout=30)
+good = gw.run(["sh", "-c", "echo hi; echo err >&2"], timeout=30)
+data = json.dumps(
+    [missing.status.name, missing.detail, good.status.name, good.stdout, good.stderr]
+)
+fd = os.open(out, os.O_WRONLY | os.O_CREAT)
+os.write(fd, data.encode())
+"""
+
+
+def test_a_launcher_pipe_never_lands_on_a_closed_standard_descriptor(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    out = tmp_path / "result.json"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    done = subprocess.run(  # noqa: S603 - the test's own interpreter
+        [sys.executable, "-c", STDIO_CLOSED, str(out)],
+        env=env,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    status, detail, good, stdout, stderr = json.loads(out.read_text(encoding="utf-8"))
+    assert status == "SPAWN_FAILED"
+    assert "FileNotFoundError" in detail
+    assert (good, stdout, stderr) == ("EXITED", "hi\n", "err\n")

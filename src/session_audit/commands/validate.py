@@ -1,6 +1,7 @@
 """``validate``: check the installation (interface, Commands, ``validate``).
 
-Offline and read-only: the store is opened through ``inspect_store`` and the read-only reader
+Offline and read-only, except that the publish check creates and removes two dotfiles in each
+file target's directory: the store is opened through ``inspect_store`` and the read-only reader
 (nothing is created, migrated or recovered), the crontab is only read, no prompt is made and no
 hook is ever run. The document is printed on exits 0, 2 and 12 (``run`` returns those codes
 itself), also with a config that does not parse: ``store`` and ``claude_session`` then still run
@@ -10,7 +11,8 @@ Nothing the checks read is printed: a check has a name, a flag and a closed reas
 one closed token.
 
 Exec-bearing config (``harness.claude_session_cmd``, ``harness.agent_spawn_cmd``,
-``harness.review_run_cmd``, ``hooks``, ``retro.plugin_dirs``, ``retro.permission_profile``) is
+``harness.review_run_cmd``, ``hooks``, ``publish.targets``, ``retro.plugin_dirs``,
+``retro.permission_profile``) is
 applied by the loader even when the config is unsafe (``ctx.config_issues`` not empty).
 ``validate`` honors it only while the config is safe: under an unsafe config the ``claude_session``
 check runs the default command and ``--probe`` runs nothing. A record source

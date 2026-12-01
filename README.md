@@ -161,7 +161,7 @@ publish:
 
 - **`command`**: `argv` is run directly, never through a shell, with nothing substituted into it. `argv[0]` is an absolute path or starts with exactly `~/`. The payload is one canonical JSON document on stdin; the child gets only the variables in `env_allowlist` (default `PATH`, `HOME`, `LANG`; names such as `LD_*`, `PYTHON*`, `GIT_*` and `*_proxy` are refused) plus `SESSION_AUDIT_PUBLICATION_ID`, `SESSION_AUDIT_RETRO_ID`, `SESSION_AUDIT_TARGET` and `SESSION_AUDIT_PAYLOAD_SHA256`, working directory `/`, umask 077 and its own process group, which is ended at the timeout, on a signal and after the command exits. The command reads its own credentials; the tool never reads, stores or prints one. Exit 0 with every byte written is `published`. Exit 75 means "nothing delivered" (your command's own word). Any other exit, a timeout, a signal or more than 64 KiB of stdout is `unknown`, because the command may have delivered. The command may print one JSON object with a `ref` string (where the payload landed); anything else is ignored. A command must finish its delivery before it exits.
 - **`file`**: the note `<directory>/<retro id>-<publication id>.md` holds the body text. It is created exclusively and linked into place through a directory descriptor, so it never replaces a file. A file system without hard links ends `failed/link_unsupported`; there is no rename fallback.
-- Both types are checked before any send (and by `validate`): programs and directories must belong to you or root and not be group or other writable, a note directory may not hold a symlink or be `/`, `$HOME`, `~/.claude`, `~/.ssh`, `~/.gnupg`, the state or config directory or a transcript root. A failed check is `target_unsafe` (exit 20).
+- Both types are checked before any send (and by `validate`): programs and directories must belong to you or root and not be group or other writable, a note directory may not hold a symlink, may not be `/` or `$HOME`, may not contain a `.claude` component, and may not be or lie inside `~/.claude`, `$CLAUDE_CONFIG_DIR`, `~/.ssh`, `~/.gnupg`, the state directory, the config directory or a transcript root. A failed check is `target_unsafe` (exit 20).
 - `publish.targets` runs programs, so it is honored only under a safe config (the ownership rules of Configuration apply).
 
 ### What is and is not sent
@@ -186,28 +186,29 @@ session-audit retro publish ra-abcd2345 --target team-chat --again --decision-id
 - A pair (retro, target) is published once: a repeat exits 0 with `already` and sends nothing. `--again` publishes a pair again after `published`, or after an earlier `unknown` outcome (`previous_unknown`, exit 20, until you check the target and pass it). `publish.per_day` bounds the sends per local day (`publish_limit`, exit 20).
 - `--json` prints the document of [`schemas/cli/retro-publish.json`](schemas/cli/retro-publish.json).
 
-### Hooks
+### Publish hooks
 
 `pre-publish` runs after you confirmed (or `--yes` was accepted) and before anything is sent: exit 0 continues, 13 escalates (`canceled/hook_escalated`, exit 13), any other non-zero, a timeout or a spawn failure vetoes (`canceled/hook_vetoed`, exit 11); a vetoed row never gets `send_started_at` and the target is never contacted. `post-publish` runs once for every row this run finished (`published`, `failed`, `unknown` or `canceled`) and cannot undo anything; it does not run for `--dry-run`, `already`, a refusal, or a row whose final write did not happen. Both are listed in [Hooks](#hooks).
 
 ### The audit trail
 
-Every real publication appends two records to `audit.jsonl` in the state directory (mode 0600), paired by `attempt_id` (the publication id `pb-xxxxxxxx`): `attempted`, synced to disk before the send (if it cannot be written, nothing is sent), and the outcome (`ok`, `failed` or `unknown`) after it. Records hold ids, hashes, counts, the actor and decision ids, never payload text, `argv`, a path or a `ref`. A row resolved after a crash gets an outcome record with actor `auto:recover`. `audit.jsonl` is never pruned and is evidence against accident, not tamper-evident. `prune` removes `retro_publications` rows older than 400 days, keeping the newest `published` or `unknown` row of every pair whose retro still exists. The schema is [`schemas/audit.json`](schemas/audit.json); `log.jsonl` is not written by publishing.
+Every publication that reaches the send step appends two records to `audit.jsonl` in the state directory (mode 0600), paired by `attempt_id` (the publication id `pb-xxxxxxxx`): `attempted`, synced to disk before the send (if it cannot be written, nothing is sent), and the outcome (`ok`, `failed` or `unknown`) after it. Records hold ids, hashes, counts, the actor and decision ids, never payload text, `argv`, a path or a `ref`. A row resolved after a crash gets an outcome record with actor `auto:recover`. `audit.jsonl` is never pruned and is evidence against accident, not tamper-evident. `prune` removes `retro_publications` rows older than 400 days, keeping the newest `published` or `unknown` row of every pair whose retro still exists. The schema is [`schemas/audit.json`](schemas/audit.json); `log.jsonl` is not written by publishing.
 
 ### Signals
 
-The first SIGINT, SIGHUP or SIGTERM before the send starts cancels the publication (`canceled/interrupted`, exit 128 plus the signal). After the send starts, a command's process group is ended and the row ends `unknown/interrupted`, while a file write completes; the final write, the outcome record and `post-publish` still run. A second signal unwinds at once: the row stays `sending` and the next run of the pair resolves it. Ctrl-Z does not stop the run from the claim to the final write.
+Before the claim a signal exits 128 plus the signal with nothing stored. The first SIGINT, SIGHUP or SIGTERM before the send starts cancels the publication (`canceled/interrupted`, exit 128 plus the signal). After the send starts, a command's process group is ended and the row ends `unknown/interrupted`, while a file write completes; the final write, the outcome record and `post-publish` still run. A second signal unwinds at once: the row stays `sending` and the next run of the pair resolves it. Ctrl-Z does not stop the run from the claim to the final write. A signal that was ignored when the tool started (`nohup`, a background job) stays ignored for the tool; a command or hook it starts still gets the default dispositions.
 
 ### Troubleshooting a publication
 
 | Exit | `details.reason` | Meaning and next step |
 |---|---|---|
+| 1 | | The confirmation or dry-run body could not be shown safely, or standard error is closed; nothing was sent. |
 | 2 | `confirmation_required` | No terminal and no `--yes`, or the answer was not `yes`. Also `--yes` without `--expect-payload`, an unknown `--target`, or no `--target` with several configured (`details.field` names the flag). |
 | 10 | | Unknown retro, or one `retro show` would refuse. |
 | 11 | `hook_vetoed` | A `pre-publish` hook vetoed; nothing was sent. |
 | 12 | `publish_failed` | The target definitely received nothing (`not_sent`, `spawn_failed`, `write_failed`, `target_exists`, `lease_lost`, `link_unsupported`). `retryable: true`, except `link_unsupported`: pick a directory on a file system with hard links. |
-| 12 | `publish_unknown` | The command may have delivered (`command_failed`, `command_timeout`, `command_signaled`, `output_limit`, `stdin_incomplete`, `interrupted`). Not retried automatically: check the target, then `--again`. |
-| 12 | `store_unwritable` | The `attempted` record or the claim could not be written (nothing was sent), or the final write failed after the send (the row stays `sending` and the next run resolves it). |
+| 12 | `publish_unknown` | The command may have delivered (`command_failed`, `command_timeout`, `command_signaled`, `output_limit`, `stdin_incomplete`, `interrupted`, `runner_lost`). Not retried automatically: check the target, then `--again`. `runner_lost`: the send happened but its final write failed; the row may stay `sending` and the next run of the pair resolves it. |
+| 12 | `store_unwritable` | The attempted audit record or the claim could not be written (nothing was sent, retryable), or the claim could not take the write lock within 5 s (nothing stored). |
 | 13 | `hook_escalated` | A `pre-publish` hook asked for a human. |
 | 20 | `publish_disabled`, `unattended_disabled`, `not_publishable`, `target_unsafe`, `payload_too_large`, `payload_changed`, `previous_unknown`, `publish_limit`, `already_running`, `config_unsafe`, `store_newer` | A refusal; read `details`. `payload_changed` means the retro, the config or the interpreter changed since the preview: preview again. `already_running` names a live `sending` publication of the pair. |
 | 21 | | Ambiguous retro prefix. |
@@ -223,7 +224,7 @@ session-audit validate --probe
 session-audit validate --json
 ```
 
-`validate` is offline and read-only: it never writes (one exception: with a `file` publish target configured it creates and removes two temporary `.session-audit-validate-*` files in that target's directory to test hard links; a hard kill in between can leave one, which you may delete), migrates, recovers or runs a hook. It prints one `name: ok` or `name: failed (reason)` line per check (`config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, `publish`, and with `--probe` also `probe_kinds`, `probe_sandbox` and `probe_records`) and one `warning: NAME` line per warning. It exits 0 when everything passes, 2 for an invalid config and 12 for a failed check.
+`validate` is offline and read-only: it never writes (one exception: with a `file` publish target configured it creates and removes two temporary `.session-audit-validate-*` files in that target's directory to test hard links; a hard kill in between can leave one or both, which you may delete), migrates, recovers or runs a hook. It prints one `name: ok` or `name: failed (reason)` line per check (`config`, `config_ownership`, `transcript_roots`, `store`, `price_table`, `permission_profile`, `plugin`, `claude_session`, `publish`, and with `--probe` also `probe_kinds`, `probe_sandbox` and `probe_records`) and one `warning: NAME` line per warning. It exits 0 when everything passes, 2 for an invalid config and 12 for a failed check.
 
 Besides `claude-session --version` and reading the crontab, only `--probe` runs programs: it asks claude-session (`kinds --json`) whether the `audit` profile resolves and whether a sandbox is available. Under an unsafe config `--probe` runs nothing and the version check uses the default `claude-session`. Hooks never run. Output carries closed tokens only, never config values or paths.
 
@@ -328,7 +329,7 @@ The exit codes and refusal reasons are in [`docs/interface.md`](docs/interface.m
 
 ## Safety
 
-A retro session reads only the digest, in a sandbox with no network, no setting sources, an environment allowlist and a permission profile that denies other awkit tools; it runs in claude-session's own session directory. Retro text is untrusted model output and must be fenced by anything that consumes it. See [Safety](docs/interface.md#safety). The one action that leaves the machine, `retro publish`, sends only a stored, validated retro, re-redacted and neutralized, to a target you configured, after you confirmed the exact bytes; see [Publishing a retro](#publishing-a-retro).
+A retro session reads only the digest, in a sandbox with no network, no setting sources, an environment allowlist and a permission profile that denies other awkit tools; it runs in claude-session's own session directory. Retro text is untrusted model output and must be fenced by anything that consumes it. See [Safety](docs/interface.md#safety). The one action that sends retro text to a place you chose, `retro publish`, sends only a stored, validated retro, re-redacted and neutralized, to a target you configured, after you confirmed the exact bytes (or, with `publish.allow_yes`, passed the hash of a preview you reviewed); see [Publishing a retro](#publishing-a-retro).
 
 ## Residual risks
 

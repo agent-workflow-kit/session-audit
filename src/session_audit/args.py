@@ -41,7 +41,10 @@ def add_dry_run(parser: argparse.ArgumentParser) -> None:
 
 
 def add_yes(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--yes", action="store_true", help="confirm without asking")
+    help_text = (
+        "confirm without asking (for retro publish: needs publish.allow_yes and --expect-payload)"
+    )
+    parser.add_argument("--yes", action="store_true", help=help_text)
 
 
 def add_limit(parser: argparse.ArgumentParser) -> None:
